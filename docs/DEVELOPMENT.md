@@ -4,6 +4,8 @@ This guide covers every path from a fresh checkout to a running local stack — 
 
 For the canonical map of build, test, lint, and smoke-test commands per package — and which package each command actually validates — see [COMMANDS.md](./COMMANDS.md). That contract is enforced in CI by `pnpm validate:commands`.
 
+For the deterministic, credential-free exercise that walks a bridge order through lock, claim, and refund paths — including a failed destination leg and the permissionless source refund — see [`e2e/RECOVERY_EXERCISE.md`](../e2e/RECOVERY_EXERCISE.md) (`pnpm test:recovery`).
+
 ---
 
 ## Table of contents
@@ -135,6 +137,22 @@ rm -f coordinator/wafflefinance.db
 - Private keys or funded wallets
 - Deployed contract addresses
 - PostgreSQL (the coordinator uses SQLite automatically)
+
+### Optional next step — the local recovery exercise
+
+After the quickstart, run the deterministic recovery exercise to see how a
+bridge order behaves when the destination leg fails and the user must
+recover funds permissionlessly. It needs nothing beyond `pnpm install` — no
+SDK build, wallets, RPC endpoints, or environment variables:
+
+```bash
+pnpm test:recovery
+```
+
+Expected output and a per-step troubleshooting table are documented in
+[`e2e/RECOVERY_EXERCISE.md`](../e2e/RECOVERY_EXERCISE.md). The same
+fixed-input scenario runs in CI (Repository Validation workflow), so the
+documented expectations cannot drift from the exercised behavior.
 
 ---
 

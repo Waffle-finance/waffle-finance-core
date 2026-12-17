@@ -70,3 +70,27 @@ jobs:
           find contracts -path '*/proptest-regressions/*.txt' -print -exec cat {} + || true
           echo "::endgroup::"
           echo "Replay a state-machine harness failure with: HARNESS_SEED=<seed> cargo test -p wafflefinance-htlc harness -- --nocapture"
+
+  # ── CI summary (informational only) ───────────────────────────────────────
+  # One row for the cargo test job (unit + harness + property fuzz) with a
+  # link to the run's logs and an explicit note when the workflow was skipped
+  # entirely because soroban/** was untouched. Never converts a failed
+  # required check into a green run.
+  ci-summary:
+    name: CI summary (package-level results)
+    runs-on: ubuntu-latest
+    needs: [test]
+    if: always()
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22
+
+      - name: Publish CI summary
+        env:
+          CI_SUMMARY_JOBS: ${{ toJSON(needs) }}
+          CI_SUMMARY_WORKFLOW: Soroban Contracts
+          CI_SUMMARY_RUN_URL: ${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }}
+        run: node scripts/ci-summary.mjs

@@ -1,17 +1,22 @@
 name: Repository Validation
 
 # Runs the full pnpm validate suite on every push to main and every pull
-# request.  The suite covers four dependency-free quality gates:
+# request.  The suite covers dependency-free quality gates:
 #
 #   validate:manifests — workspace package-manifest contracts
 #   validate:deps      — cross-package dependency version alignment
 #   validate:docs      — relative link resolution and pnpm script references
 #   validate:health    — health route and deployment field reference drift
+#   validate:versions  — toolchain version alignment
 #
-# Because all four validators are dependency-free Node scripts, no
-# pnpm install step is needed — this job stays fast and cannot be broken
-# by a registry outage.  Any validator that requires installed dependencies
-# is invoked through `pnpm validate` and will install as needed.
+# Because those validators are dependency-free Node scripts, the `validate`
+# job needs no `pnpm install` step — it stays fast and cannot be broken by a
+# registry outage.
+#
+# A second job (`recovery-exercise`) runs the deterministic local recovery
+# exercise documented in e2e/RECOVERY_EXERCISE.md: failed destination leg →
+# permissionless source refund, purely in-process. It requires installed
+# dependencies (vitest + viem), so it performs a frozen-lockfile install.
 #
 # See docs/QUALITY_GATE.md for the full check inventory, and
 # scripts/release-checks.json for the release-check manifest.
@@ -36,8 +41,60 @@ jobs:
         with:
           version: 8
 
-      # validate:manifests, validate:deps, validate:docs, and
-      # validate:health are all dependency-free Node scripts — no
+      # validate:manifests, validate:deps, validate:docs, validate:health,
+      # and validate:versions are all dependency-free Node scripts — no
       # pnpm install is needed.
-      - name: Validate repository contracts (manifests, deps, docs, health)
+      - name: Validate repository contracts (manifests, deps, docs, health, versions)
         run: pnpm validate
+
+  # ── Deterministic recovery exercise (e2e/RECOVERY_EXERCISE.md) ────────────
+  # Same fixed-input scenario a contributor runs locally with
+  # `pnpm test:recovery`: source lock → destination failure → invalid-preimage
+  # rejection → NotExpired rejection → Expired late-claim rejection →
+  # permissionless source refund to the terminal Refunded state. No wallets,
+  # no RPC endpoints, no environment variables.
+  recovery-exercise:
+    name: E2E recovery exercise (permissionless refund)
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22
+
+      - uses: pnpm/action-setup@v4
+        with:
+          version: 8
+
+      - name: Install dependencies
+        run: pnpm install --frozen-lockfile
+
+      # The e2e vitest config aliases @wafflefinance/sdk to its TypeScript
+      # source, so no SDK build step is required here.
+      - name: Run local recovery exercise
+        run: pnpm test:recovery
+
+  # ── CI summary (informational only) ───────────────────────────────────────
+  # Runs after every check result above is known. The summary job cannot
+  # convert a failed required check into a green run: failing jobs still
+  # fail this workflow; this job only renders per-check results with a link
+  # to the failing logs and explicit skip reasons for jobs that did not run.
+  ci-summary:
+    name: CI summary (package-level results)
+    runs-on: ubuntu-latest
+    needs: [validate, recovery-exercise]
+    if: always()
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22
+
+      - name: Publish CI summary
+        env:
+          CI_SUMMARY_JOBS: ${{ toJSON(needs) }}
+          CI_SUMMARY_WORKFLOW: Repository Validation
+          CI_SUMMARY_RUN_URL: ${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }}
+        run: node scripts/ci-summary.mjs

@@ -105,6 +105,9 @@ Each row in the authority table has:
 | Topic | Canonical | Supporting | Archival |
 |---|---|---|---|
 | How to write release notes, what categories to cover | [`docs/RELEASE_NOTES_PROCESS.md`](./RELEASE_NOTES_PROCESS.md) | — | — |
+| SDK change taxonomy, migration guidance, and runtime-compatibility requirements in release notes | [`docs/RELEASE_NOTES_PROCESS.md`](./RELEASE_NOTES_PROCESS.md) §6 | [`packages/sdk/RELEASE_NOTE_ENTRY_TEMPLATE.md`](../packages/sdk/RELEASE_NOTE_ENTRY_TEMPLATE.md) (per-PR entry format and class examples) | — |
+| SDK release-notes gate (a release containing SDK changes cannot omit the section) | [`docs/RELEASE_NOTES_PROCESS.md`](./RELEASE_NOTES_PROCESS.md) § SDK change gate | [`docs/COMMANDS.md`](./COMMANDS.md) root-command rows for `validate:release-notes` / `validate:sdk-release-notes` | — |
+| Release-check manifest and which gates CI must keep invoking | [`docs/COMMANDS.md`](./COMMANDS.md) | [`scripts/release-checks.json`](../scripts/release-checks.json) (the manifest itself) | — |
 | Release notes fill-in template | [`.github/RELEASE_NOTES_TEMPLATE.md`](../.github/RELEASE_NOTES_TEMPLATE.md) | [`docs/RELEASE_NOTES_PROCESS.md`](./RELEASE_NOTES_PROCESS.md) | `CHANGES.md` ⚠ archival, `RELEASE_IMPROVEMENTS_SUMMARY.md` ⚠ archival |
 
 ---
@@ -115,6 +118,8 @@ Each row in the authority table has:
 |---|---|---|---|
 | Which `pnpm` command to run per package | [`docs/COMMANDS.md`](./COMMANDS.md) | — | — |
 | Root aggregate commands and what they cover | [`docs/COMMANDS.md`](./COMMANDS.md) § Root aggregate commands | [`RELEASE_POLICY.md`](../RELEASE_POLICY.md) § Pre-Release Checklist | — |
+| Release-check manifest and which local gates CI workflows must keep invoking | [`docs/COMMANDS.md`](./COMMANDS.md) § Root aggregate commands | [`scripts/release-checks.json`](../scripts/release-checks.json) (the manifest itself) | — |
+| Repository Validation workflow scope (validators + recovery exercise + CI summaries) | [`docs/QUALITY_GATE.md`](./QUALITY_GATE.md) § CI wiring | [`docs/COMMANDS.md`](./COMMANDS.md) § CI vs local | — |
 
 ---
 

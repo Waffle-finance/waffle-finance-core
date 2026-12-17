@@ -23,6 +23,17 @@ All packages follow [Semantic Versioning 2.0.0](https://semver.org/):
 - **MINOR**: Backwards-compatible functionality additions
 - **PATCH**: Backwards-compatible bug fixes
 
+For the SDK specifically, the bump is only half the communication: consumer
+migration impact travels in the release notes. Classify every SDK change with
+the taxonomy (`additive` / `behavior-changing` / `breaking` / `internal`) —
+including the behavior-changing class, which can ship as a PATCH or MINOR yet
+alter retries, error handling, or transaction preparation — and record
+migration guidance plus runtime compatibility per
+[docs/RELEASE_NOTES_PROCESS.md](docs/RELEASE_NOTES_PROCESS.md) §6 and
+[packages/sdk/RELEASE_NOTE_ENTRY_TEMPLATE.md](packages/sdk/RELEASE_NOTE_ENTRY_TEMPLATE.md).
+`pnpm validate:sdk-release-notes` enforces the section at release
+preparation.
+
 ### Current Versions
 
 All packages currently at `1.0.0`:

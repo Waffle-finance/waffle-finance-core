@@ -163,6 +163,80 @@ Ensure your local environment matches CI:
 - Ensure dependencies are installed: `pnpm install`
 - Clean build artifacts: `pnpm clean && pnpm install`
 
+## Release-notes and CI-summary scripts
+
+### `check-release-notes.mjs`
+
+Structural release-note format check (sections, risk level, validation table,
+rollback plan, SDK §6 taxonomy rules P2/P3/P4).
+
+```bash
+node scripts/check-release-notes.mjs releases/v1.0.1.md
+pnpm validate:release-notes        # every file under releases/
+```
+
+### `check-sdk-release-notes.mjs`
+
+SDK release-notes gate: compares the git changeset since the last release tag
+against `packages/sdk/` and fails when SDK source changed but the pending
+`releases/vX.Y.Z.md` lacks a compliant §6 SDK changes section. Markdown-only
+SDK changes (README, templates) do not require a consumer-impact section.
+
+```bash
+pnpm validate:sdk-release-notes
+node scripts/check-sdk-release-notes.mjs --version v1.0.1
+```
+
+### `prepare-release.mjs`
+
+Release preparation entry point: version sync/bump across packages, the SDK
+release-notes gate (before tests/builds), tests, builds, provenance (skipped
+with a warning while `scripts/generate-provenance.mjs` is absent), and
+workspace validation.
+
+```bash
+node scripts/prepare-release.mjs patch
+```
+
+### `validate-release-checks.mjs`
+
+Validates `scripts/release-checks.json` — every check command resolves to an
+existing root or package script, conditional checks declare a skip reason,
+and every CI entry still invokes its required local gate.
+
+```bash
+pnpm validate:release-checks
+```
+
+### `verify-release-artifacts.mjs`
+
+Post-build export-artifact checker for the publishable packages listed in
+`scripts/release-checks.json`; also writes/verifies the deterministic root
+`release-manifest.json` digests (see `--verify-manifest`).
+
+```bash
+pnpm --filter @wafflefinance/sdk build && pnpm --filter @wafflefinance/config build
+pnpm validate:release-artifacts
+```
+
+### `ci-summary.mjs`
+
+Publishes the per-workflow CI summary appended to `$GITHUB_STEP_SUMMARY`:
+one row per check with result, logs link, and explicit skip reasons. It runs
+after all check results are known, exits 0 even when jobs failed, and never
+runs a package check — so it cannot convert a failed required check into a
+successful workflow.
+
+### Script unit tests
+
+`scripts/test/` holds hermetic `node:test` suites for the validation and
+release scripts (CI summary rendering, SDK release-notes gate, release-check
+manifest resolution, deployment smoke checker). Run them all:
+
+```bash
+pnpm test:scripts
+```
+
 ## Related Documentation
 
 - [Release Process Documentation](../.github/RELEASE_PROCESS.md) - Complete release workflow documentation (archival — describes a planned workflow)
