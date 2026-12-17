@@ -191,6 +191,8 @@ When you touch any of the following, update the paired surface in the same PR:
 | A health/readiness check (`/health`, `/healthz`, `/readyz`) in any service | `docs/HEALTH_DASHBOARD.md`, `docs/OPERATIONS.md` (Health Check Endpoints table) |
 | A `package.json` script name | Every `*.md` file that tells a contributor to run it (`grep -rn "pnpm <old-name>"` before renaming) |
 | A deployed contract address in `deployments.testnet.json` | `env.example` contract-address section and `docs/OPERATIONS.md` |
+| SDK source under `packages/sdk` (exports, types, chain adapters, dependency/build shape) | A release-note entry classified per the SDK taxonomy (`packages/sdk/RELEASE_NOTE_ENTRY_TEMPLATE.md`), folded into `releases/vX.Y.Z.md` §6 — enforced at release prep by `pnpm validate:sdk-release-notes` |
+| Adding or changing a chain-integration surface (contract, listener, adapter, route, wallet, deployment record) | The matching rows in `docs/NEW_CHAIN_CHECKLIST.md`, including its boundary register for intentionally unsupported components |
 | A CI workflow file under `.github/workflows/` | The docs that describe it (`.github/RELEASE_PROCESS.md`, `.github/RELEASE_QUICK_REFERENCE.md`) — and vice versa: don't describe a workflow you haven't committed |
 
 ## Status
@@ -322,10 +324,27 @@ natural next PRs after the initial documentation pass. Checks 1 and 2
 (env var coverage) are the highest-priority next items given the 16 missing
 `env.example` entries documented in Finding #1 above.
 
-### CI wiring — still manual
+### CI wiring — Repository Validation workflow
 
-There is still no `.github/workflows/` entry that runs `pnpm validate`
-automatically on every push. Until a general CI workflow is added,
-`pnpm validate` must be run locally before merging or tagging. This is the
-same constraint that applied before this pass. Wiring it into CI is the
-prerequisite for the "catches drift before merges" acceptance bar.
+The **Repository Validation** workflow (`.github/workflows/validate.yml`) runs
+`pnpm validate` on every push and pull request, covering the manifest, dep,
+docs, health, and version validators described above — plus a dedicated
+`recovery-exercise` job that runs the deterministic local recovery exercise
+(`pnpm test:recovery`, documented in
+[`e2e/RECOVERY_EXERCISE.md`](../e2e/RECOVERY_EXERCISE.md)).
+
+Two gates documented here remain deliberately outside that workflow because
+they need built artifacts or a git release-tag context:
+`pnpm validate:release-artifacts` (requires `pnpm build`) and
+`pnpm validate:release-notes` / `pnpm validate:sdk-release-notes`
+(release-preparation context — the pending `releases/vX.Y.Z.md`). Run them
+manually during release preparation, exactly as `scripts/verify-release-locally.sh`
+is run.
+
+Every workflow (Repository Validation, Command Contract, Foundry Contracts,
+Frontend, Soroban Contracts, Dependency Review) ends with an informational
+`ci-summary` job that renders package-level results, links to failing logs,
+and states skipped-check reasons (`scripts/ci-summary.mjs`). The summary is
+generated only after all check results are known and preserves the original
+failing exit statuses — it cannot turn a failed required check into a
+successful workflow run.

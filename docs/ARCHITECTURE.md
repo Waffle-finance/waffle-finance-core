@@ -9,7 +9,10 @@ and update it in the same PR that changes a boundary described here.
 
 For "where do I make change X" and per-package validation, see the
 [Contributor Handbook](./CONTRIBUTOR_HANDBOOK.md). This doc is about how the
-pieces fit together, not how to work in any one of them.
+pieces fit together, not how to work in any one of them. For the full
+obligation list when adding another chain — every section of this document
+has a row in it — see the
+[New Chain Integration Checklist](./NEW_CHAIN_CHECKLIST.md).
 
 ---
 

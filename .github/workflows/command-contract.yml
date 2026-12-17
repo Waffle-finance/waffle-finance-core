@@ -24,3 +24,27 @@ jobs:
 
       - name: Audit metric label cardinality budget
         run: node scripts/validate-metric-labels.mjs
+
+  # ── CI summary (informational only) ───────────────────────────────────────
+  # Renders one row per check above (result + explicit skip notes) and links
+  # to the run's logs. It runs only after all check results are known and
+  # never masks a failing required check: failures are still reported by the
+  # failing job itself.
+  ci-summary:
+    name: CI summary (package-level results)
+    runs-on: ubuntu-latest
+    needs: [validate]
+    if: always()
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22
+
+      - name: Publish CI summary
+        env:
+          CI_SUMMARY_JOBS: ${{ toJSON(needs) }}
+          CI_SUMMARY_WORKFLOW: Command Contract
+          CI_SUMMARY_RUN_URL: ${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }}
+        run: node scripts/ci-summary.mjs

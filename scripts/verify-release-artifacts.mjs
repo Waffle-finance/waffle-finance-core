@@ -51,13 +51,18 @@ import { fileURLToPath } from 'url';
 
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
 const ROOT = path.resolve(__dirname, '..');
+
+// Release-check manifest — the single source of truth for release gates,
+// also consumed by scripts/validate-commands.mjs (rule 6) and
+// scripts/validate-release-checks.mjs.
 const MANIFEST_PATH = path.join(__dirname, 'release-checks.json');
 
 const verbose = process.argv.includes('--verbose');
 const verifyManifest = process.argv.includes('--verify-manifest');
 
+// Provenance/digest manifest written after a successful artifact check.
 const MANIFEST_NAME = 'release-manifest.json';
-const MANIFEST_PATH = path.join(ROOT, MANIFEST_NAME);
+const RELEASE_MANIFEST_PATH = path.join(ROOT, MANIFEST_NAME);
 const MANIFEST_SCHEMA_VERSION = 1;
 
 // ---------------------------------------------------------------------------
@@ -150,21 +155,21 @@ function buildManifest() {
 }
 
 function writeManifest(manifest) {
-  fs.writeFileSync(MANIFEST_PATH, JSON.stringify(manifest, null, 2) + '\n');
+  fs.writeFileSync(RELEASE_MANIFEST_PATH, JSON.stringify(manifest, null, 2) + '\n');
   console.log(`\n📝  Wrote ${MANIFEST_NAME}`);
 }
 
 function verifyExistingManifest() {
   console.log('=== Release manifest verification ===\n');
 
-  if (!fs.existsSync(MANIFEST_PATH)) {
-    console.error(`❌  Manifest not found: ${MANIFEST_PATH}`);
+  if (!fs.existsSync(RELEASE_MANIFEST_PATH)) {
+    console.error(`❌  Manifest not found: ${RELEASE_MANIFEST_PATH}`);
     process.exit(1);
   }
 
   let manifest;
   try {
-    manifest = JSON.parse(fs.readFileSync(MANIFEST_PATH, 'utf8'));
+    manifest = JSON.parse(fs.readFileSync(RELEASE_MANIFEST_PATH, 'utf8'));
   } catch (err) {
     console.error(`❌  Manifest is not valid JSON: ${err.message}`);
     process.exit(1);

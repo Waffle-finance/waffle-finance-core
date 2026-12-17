@@ -27,6 +27,12 @@ release and run the appropriate per-package checks from
   `docs/RELEASE_CHECKLIST_MULTI_PACKAGE.md` and identified all affected packages.
 - [ ] For SDK changes: confirmed coordinator, relayer, resolver, and frontend all
   build and test cleanly against the new SDK.
+- [ ] For SDK changes: the pending `releases/vX.Y.Z.md` §6 "SDK changes"
+  section classifies every change (`additive` / `behavior-changing` /
+  `breaking` / `internal`) with migration guidance and runtime
+  compatibility — enforced by `pnpm validate:sdk-release-notes`.
+- [ ] For SDK changes: release-note entries recorded per PR using
+  [`packages/sdk/RELEASE_NOTE_ENTRY_TEMPLATE.md`](../packages/sdk/RELEASE_NOTE_ENTRY_TEMPLATE.md).
 - [ ] For contract changes: confirmed `deployments.testnet.json` and `env.example`
   are consistent; checksums recorded.
 - [ ] For Soroban changes: confirmed TypeScript bindings regenerated (see TD-020).
@@ -41,21 +47,29 @@ release and run the appropriate per-package checks from
 
 ---
 
-## 3. CI — all four workflows green on `main`
+## 3. CI — all six workflows green where applicable
 
-The four workflows that actually run automatically are:
+The six workflows that actually run automatically are:
 
 | Workflow | What it validates | Where to check |
 |---|---|---|
 | `command-contract.yml` | `docs/COMMANDS.md` script contract | Actions → **Command Contract** |
-| `dep-review.yml` | CVE/licence scan, dep-version alignment | Actions → **Dependency Review** |
+| `validate.yml` | Repository contract validators (`pnpm validate`) plus the deterministic E2E recovery exercise (`pnpm test:recovery`) | Actions → **Repository Validation** |
+| `dep-review.yml` | CVE/licence scan, dep-version alignment, critical-deps labelling | Actions → **Dependency Review** |
 | `frontend.yml` | Frontend Vitest (testnet + mainnet matrix), typecheck, ESLint | Actions → **Frontend** |
 | `soroban-contracts.yml` | Soroban `cargo test` (unit + harness + property fuzz) | Actions → **Soroban Contracts** |
+| `foundry-contracts.yml` | Foundry test campaign (unit + fuzz + invariant + security + gas) and Slither static analysis | Actions → **Foundry Contracts** |
+
+Each workflow ends with an informational `ci-summary` job listing every
+check with its result, a link to the failing logs, and explicit skipped-check
+reasons. It cannot mask a failing required check.
 
 - [ ] **Command Contract** — last run on `main` is green.
+- [ ] **Repository Validation** — last run on `main` is green (validators and recovery exercise).
 - [ ] **Dependency Review** — last run on the most recent dependency-touching PR is green.
 - [ ] **Frontend** — both `testnet-only` and `mainnet-enabled` matrix legs are green.
 - [ ] **Soroban Contracts** — last run on `main` is green (if `soroban/` was touched).
+- [ ] **Foundry Contracts** — last run on `main` is green (if `contracts/` was touched), including the Slither gate.
 
 > **Note:** There is no `release.yml`, `ci.yml`, or `contracts.yml`. The EVM
 > contract tests and service builds are not run automatically on every push —
@@ -181,6 +195,9 @@ approval in 5a is confirmed. Verify each before enabling mainnet traffic:
 - [ ] `pnpm validate:commands` passes (script contract still enforced).
 - [ ] `pnpm validate:examples` passes (SDK doc examples type-check clean).
 - [ ] Release notes file `releases/vX.Y.Z.md` passes `node scripts/check-release-notes.mjs releases/vX.Y.Z.md`.
+- [ ] `pnpm validate:sdk-release-notes` passes — a release whose changeset touched `packages/sdk` source cannot omit the §6 SDK changes summary (taxonomy classes, migration guidance, runtime compatibility).
+- [ ] `pnpm validate:release-checks` passes — every release-check manifest command resolves and the CI gates it lists stay wired.
+- [ ] `pnpm test:recovery` passes — the permissionless-refund exercise stays green before tagging.
 - [ ] `soroban/Cargo.toml` workspace version updated if Soroban contracts changed.
 
 ---

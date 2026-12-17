@@ -141,3 +141,27 @@ jobs:
           name: slither-report
           path: contracts/slither-report.json
           if-no-files-found: ignore
+
+  # ── CI summary (informational only) ───────────────────────────────────────
+  # Runs only after every check result above is known. Cannot mask a failing
+  # required check (Forge tests, invariant campaign, security tests, gas
+  # profiling, or Slither still fail this run); it renders one row per check
+  # with a logs link and explicit skip notes.
+  ci-summary:
+    name: CI summary (package-level results)
+    runs-on: ubuntu-latest
+    needs: [foundry, slither]
+    if: always()
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22
+
+      - name: Publish CI summary
+        env:
+          CI_SUMMARY_JOBS: ${{ toJSON(needs) }}
+          CI_SUMMARY_WORKFLOW: Foundry Contracts
+          CI_SUMMARY_RUN_URL: ${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }}
+        run: node scripts/ci-summary.mjs

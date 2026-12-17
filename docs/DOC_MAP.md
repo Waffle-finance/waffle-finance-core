@@ -35,6 +35,7 @@ If you add a new document, add a row here in the same PR.
 |------|--------|-------|---------|
 | `docs/DOC_MAP.md` | current | Engineering | **This file** — canonical index of all documentation |
 | `docs/ARCHITECTURE.md` | current | Engineering | System architecture: package topology, chain integrations, order lifecycle, runtime assumptions, event replay, service restart behavior, cross-chain invariants, degraded network behavior |
+| `docs/NEW_CHAIN_CHECKLIST.md` | current | Engineering | **New-chain integration checklist** — end-to-end obligations from user flow through on-chain recovery, each linked to its current implementation location and validation command, plus the intentionally-unsupported component boundary register |
 | `docs/DEBUGGING_GUIDE.md` | current | Engineering | **Incident triage guide** — per-service debugging paths, diagnostic matrix for network failure, DB drift, and stuck orders; log and telemetry reference |
 | `docs/TECHNICAL_DEBT_MAINTENANCE.md` | current | Engineering | **Debt maintenance strategy** — triage rubric, category definitions, priority model, sprint integration, and full mapping of existing TD items |
 | `docs/RELEASE_AUTHORITY_MAP.md` | current | Engineering | **Release doc authority map** — canonical source per release topic, document inventory, resolved contradictions, cross-reference rules |
@@ -86,16 +87,24 @@ If you add a new document, add a row here in the same PR.
 
 | File | Triggers | What it does |
 |------|----------|--------------|
-| `command-contract.yml` | push to main, all PRs | Runs `node scripts/validate-commands.mjs` — enforces `docs/COMMANDS.md` |
-| `dep-review.yml` | PRs touching `pnpm-lock.yaml` or `package.json` | CVE/licence scan, dep-version alignment, critical-deps labelling |
-| `frontend.yml` | push/PR touching `frontend/`, `packages/sdk/`, `packages/config/` | Vitest (testnet + mainnet matrix), TypeScript typecheck, ESLint |
-| `soroban-contracts.yml` | push/PR touching `soroban/` | `cargo test` — unit, state-machine harness, property fuzz |
+| `command-contract.yml` | push to main, all PRs | Runs `node scripts/validate-commands.mjs` — enforces `docs/COMMANDS.md`; ends with an informational CI-summary job |
+| `validate.yml` | push to main, all PRs | **Repository Validation** — runs `pnpm validate` (manifest, deps, docs, health, versions) plus the deterministic E2E recovery exercise (`pnpm test:recovery`); ends with an informational CI-summary job |
+| `foundry-contracts.yml` | push/PR touching `contracts/**` | Foundry test campaign (unit, fuzz, invariant, security, gas) and Slither static analysis; ends with an informational CI-summary job |
+| `frontend.yml` | push/PR touching `frontend/`, `packages/sdk/`, `packages/config/` | Vitest (testnet + mainnet matrix), TypeScript typecheck, ESLint; ends with an informational CI-summary job |
+| `soroban-contracts.yml` | push/PR touching `soroban/` | `cargo test` — unit, state-machine harness, property fuzz; ends with an informational CI-summary job |
+| `dep-review.yml` | PRs touching `pnpm-lock.yaml` or `package.json` | CVE/licence scan, dep-version alignment, critical-deps labelling; ends with an informational CI-summary job |
 
+> Every workflow above runs a final `ci-summary` job (`if: always()`, after
+> all check results are known) that publishes a package-level results table
+> with links to failing logs and explicit skipped-check reasons via
+> `scripts/ci-summary.mjs`. It is informational only — it cannot convert a
+> failed required check into a successful workflow run.
+>
 > **There is no `release.yml`, `ci.yml`, or `contracts.yml`.** Several archival
 > docs describe these as if they exist. Do not follow instructions in those docs
 > that reference those workflow files. The real release gate is
 > `scripts/verify-release-locally.sh` run manually before tagging, plus the
-> four workflows above running on every push/PR.
+> workflows above running on every push/PR.
 
 ---
 
@@ -123,6 +132,8 @@ If you add a new document, add a row here in the same PR.
 | `frontend/FEATURE_FLAGS.md` | current | Engineering | Frontend feature flag usage |
 | `frontend/MAINTAINABILITY.md` | current | Engineering | Frontend code maintainability guidelines |
 | `scripts/README.md` | current | Engineering | Verification scripts usage and prerequisites |
+| `e2e/RECOVERY_EXERCISE.md` | current | Engineering | **Local recovery exercise** — commands, expected state transitions, and troubleshooting output for the deterministic failed-destination-leg → permissionless source-refund scenario (`pnpm test:recovery`) |
+| `e2e/DEVNET_SETUP.md` | current | Engineering | Live-devnet E2E configuration: env vars, funded accounts, contract addresses, runtimes and costs, troubleshooting |
 | `e2e/` (inline) | current | Engineering | E2E harness docs are inline in source comments |
 
 ---
@@ -139,6 +150,8 @@ If you add a new document, add a row here in the same PR.
 | Technical debt items (the register) | `docs/TECHNICAL_DEBT.md` |
 | Technical debt triage, priority model, sprint planning | `docs/TECHNICAL_DEBT_MAINTENANCE.md` |
 | System architecture, runtime assumptions, cross-chain invariants | `docs/ARCHITECTURE.md` |
+| Adding support for a new chain (user flow → on-chain recovery) | `docs/NEW_CHAIN_CHECKLIST.md` |
+| Local recovery exercise for contributors (lock → failed destination leg → permissionless refund) | `e2e/RECOVERY_EXERCISE.md` |
 | Why a particular protocol or service-boundary decision was made | `docs/adr/README.md` → linked ADR file |
 | Debugging a failing service during an incident | `docs/DEBUGGING_GUIDE.md` |
 | Local development setup | `docs/DEVELOPMENT.md` |
