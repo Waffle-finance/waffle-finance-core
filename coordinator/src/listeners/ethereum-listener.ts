@@ -58,6 +58,22 @@ const DEDUP_CACHE_MAX = 10_000;
 // Internal types
 // ---------------------------------------------------------------------------
 
+/**
+ * Narrow factory for the Ethereum read/event client used by the listener.
+ *
+ * Callers (and tests) may inject a custom factory to supply a controlled fake
+ * client.  The default factory builds a viem `PublicClient` with the same
+ * chain selection and HTTP transport options as before.
+ */
+export type EthereumPublicClientFactory = (cfg: CoordinatorConfig) => PublicClient;
+
+/** Production default: viem PublicClient over HTTP for the configured chain. */
+export const defaultEthereumPublicClientFactory: EthereumPublicClientFactory = (cfg) =>
+  createPublicClient({
+    chain: cfg.ethereum.chainId === 1 ? mainnet : sepolia,
+    transport: http(cfg.ethereum.rpcUrl),
+  });
+
 /** A single pending OrderCreated event waiting for enough confirmations. */
 interface PendingEvent {
   // The raw viem log (typed as any to avoid duplicating the generated type).
@@ -115,13 +131,11 @@ export class EthereumListener {
   constructor(
     private readonly cfg: CoordinatorConfig,
     private readonly orders: OrderService,
-    log: Logger
+    log: Logger,
+    clientFactory: EthereumPublicClientFactory = defaultEthereumPublicClientFactory
   ) {
     this.log = log.child({ component: "EthereumListener" });
-    this.client = createPublicClient({
-      chain: cfg.ethereum.chainId === 1 ? mainnet : sepolia,
-      transport: http(cfg.ethereum.rpcUrl)
-    });
+    this.client = clientFactory(cfg);
   }
 
   // ─── Public interface ────────────────────────────────────────────────────
