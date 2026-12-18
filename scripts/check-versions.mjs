@@ -80,10 +80,11 @@ function readWorkflows() {
     const nodeMatches = [...content.matchAll(/node-version:\s*["']?(\d+)/g)];
     const nodeVersions = nodeMatches.map(m => m[1]);
 
-    // Match pnpm version: 8  or  version: "8"  — but only within
-    // pnpm/action-setup context, not node-version lines.
-    // We look for "version:" that is NOT preceded by "node-".
-    const pnpmMatches = [...content.matchAll(/(?<!node-)version:\s*["']?(\d+)\b/g)];
+    // Match pnpm version: 8  or  version: "8"  — but only a bare `version:`
+    // key (as used by pnpm/action-setup). Anchoring to the start of the line
+    // and requiring the key immediately after the indentation excludes
+    // `node-version:`, `python-version:`, and similar composite keys.
+    const pnpmMatches = [...content.matchAll(/^[ \t]+version:[ \t]*["']?(\d+)\b/gm)];
     const pnpmVersions = pnpmMatches.map(m => m[1]);
 
     if (nodeVersions.length > 0 || pnpmVersions.length > 0) {

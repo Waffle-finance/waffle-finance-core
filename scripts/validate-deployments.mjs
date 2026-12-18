@@ -34,25 +34,27 @@ const SOLANA_PROGRAM = /^[1-9A-HJ-NP-Za-km-z]{32,44}$/;
 
 // Explicit mappings of identifiers that must stay synchronized across sources.
 // Each entry: { chain, label, artifactPath, envKeys, docLabel }
+// Doc labels are deliberately unique per identifier so the EVM and Soroban
+// registries (or escrows) can never collide on one documentation label.
 const SYNCED_IDENTIFIERS = {
   ethereum: [
-    { label: 'HTLCEscrow', artifactPath: ['ethereum', 'contracts', 'HTLCEscrow'], envKeys: ['HTLC_ESCROW_ADDRESS', 'ETH_HTLC_ESCROW'], docLabel: 'HTLCEscrow' },
-    { label: 'ResolverRegistry', artifactPath: ['ethereum', 'contracts', 'ResolverRegistry'], envKeys: ['RESOLVER_REGISTRY_ADDRESS', 'ETH_RESOLVER_REGISTRY'], docLabel: 'ResolverRegistry' },
-    { label: 'deployer', artifactPath: ['ethereum', 'deployer'], envKeys: ['ETH_DEPLOYER'], docLabel: 'EVM deployer' },
+    { label: 'HTLCEscrow', artifactPath: ['ethereum', 'contracts', 'HTLCEscrow'], envKeys: ['HTLC_ESCROW_ADDRESS', 'ETH_HTLC_ESCROW', 'ETH_HTLC_ESCROW_TESTNET'], docLabel: 'EVM HTLCEscrow' },
+    { label: 'ResolverRegistry', artifactPath: ['ethereum', 'contracts', 'ResolverRegistry'], envKeys: ['RESOLVER_REGISTRY_ADDRESS', 'ETH_RESOLVER_REGISTRY', 'ETH_RESOLVER_REGISTRY_TESTNET'], docLabel: 'EVM ResolverRegistry' },
+    { label: 'deployer', artifactPath: ['ethereum', 'deployer'], envKeys: ['ETH_DEPLOYER', 'ETH_DEPLOYER_TESTNET'], docLabel: 'EVM deployer' },
   ],
   stellar: [
-    { label: 'HTLC', artifactPath: ['stellar', 'contracts', 'HTLC'], envKeys: ['STELLAR_HTLC_CONTRACT', 'SOROBAN_HTLC'], docLabel: 'HTLC' },
-    { label: 'ResolverRegistry', artifactPath: ['stellar', 'contracts', 'ResolverRegistry'], envKeys: ['STELLAR_RESOLVER_REGISTRY', 'SOROBAN_RESOLVER_REGISTRY'], docLabel: 'ResolverRegistry' },
-    { label: 'deployer', artifactPath: ['stellar', 'deployer'], envKeys: ['STELLAR_DEPLOYER'], docLabel: 'Soroban deployer' },
-    { label: 'stakeAsset', artifactPath: ['stellar', 'resolverRegistryConfig', 'stakeAsset'], envKeys: ['STELLAR_STAKE_ASSET'], docLabel: 'stakeAsset' },
+    { label: 'HTLC', artifactPath: ['stellar', 'contracts', 'HTLC'], envKeys: ['STELLAR_HTLC_CONTRACT', 'SOROBAN_HTLC', 'SOROBAN_HTLC_TESTNET'], docLabel: 'Stellar HTLC' },
+    { label: 'ResolverRegistry', artifactPath: ['stellar', 'contracts', 'ResolverRegistry'], envKeys: ['STELLAR_RESOLVER_REGISTRY', 'SOROBAN_RESOLVER_REGISTRY', 'SOROBAN_RESOLVER_REGISTRY_TESTNET'], docLabel: 'Stellar ResolverRegistry' },
+    { label: 'deployer', artifactPath: ['stellar', 'deployer'], envKeys: ['STELLAR_DEPLOYER', 'STELLAR_DEPLOYER_TESTNET'], docLabel: 'Soroban deployer' },
+    { label: 'stakeAsset', artifactPath: ['stellar', 'resolverRegistryConfig', 'stakeAsset'], envKeys: ['STELLAR_STAKE_ASSET', 'STELLAR_STAKE_ASSET_TESTNET'], docLabel: 'Stellar stakeAsset' },
   ],
   solana: [
-    { label: 'HTLC', artifactPath: ['solana', 'programs', 'HTLC'], envKeys: ['SOLANA_HTLC_PROGRAM_ID', 'SOLANA_PROGRAM_ID'], docLabel: 'HTLC program' },
-    { label: 'ResolverRegistry', artifactPath: ['solana', 'programs', 'ResolverRegistry'], envKeys: ['SOLANA_RESOLVER_REGISTRY_PROGRAM_ID'], docLabel: 'ResolverRegistry program' },
+    { label: 'HTLC', artifactPath: ['solana', 'programs', 'HTLC'], envKeys: ['SOLANA_HTLC_PROGRAM_ID', 'SOLANA_PROGRAM_ID', 'SOLANA_HTLC_PROGRAM_TESTNET'], docLabel: 'Solana HTLC program' },
+    { label: 'ResolverRegistry', artifactPath: ['solana', 'programs', 'ResolverRegistry'], envKeys: ['SOLANA_RESOLVER_REGISTRY_PROGRAM_ID', 'SOLANA_RESOLVER_REGISTRY_PROGRAM_TESTNET'], docLabel: 'Solana ResolverRegistry program' },
   ],
 };
 
-const ENV_EXAMPLE_CANDIDATES = ['.env.example', '.env.testnet.example', '.env.sepolia.example', '.env.mainnet.example'];
+const ENV_EXAMPLE_CANDIDATES = ['env.example', '.env.example', '.env.testnet.example', '.env.sepolia.example', '.env.mainnet.example'];
 const OPERATIONS_DOC = path.join('docs', 'OPERATIONS.md');
 
 const NETWORKS = {
@@ -174,6 +176,12 @@ function parseEnvFile(filePath) {
     let value = match[2].trim();
     if ((value.startsWith('"') && value.endsWith('"')) || (value.startsWith("'") && value.endsWith("'"))) {
       value = value.slice(1, -1);
+    } else {
+      // Strip an unquoted trailing comment ("KEY=value  # note") so the
+      // documented value is not polluted by annotation text.
+      const commentIndex = value.indexOf(' #');
+      if (commentIndex !== -1) value = value.slice(0, commentIndex).trim();
+      if (value.startsWith('#')) value = '';
     }
     values[match[1]] = value;
   }
