@@ -92,8 +92,69 @@ export type HTLCErrorCode =
    * Increase `safetyDeposit` to at least `minSafetyDeposit`.
    */
   | "safety_deposit_too_small"
+  /**
+   * Preflight rejected the transaction before broadcast because the payer
+   * cannot cover the estimated account rent (plus any required funding).
+   * See `HTLCPreflightMeta` for the estimated rent and payer identity.
+   */
+  | "insufficient_rent"
+  /**
+   * The observed transaction/event has not reached the commitment level
+   * required for irreversible cross-chain processing (e.g. a Solana
+   * `confirmed` observation when `finalized` is required).
+   */
+  | "commitment_not_finalized"
   /** Any other chain-level error. */
   | "chain_error";
+
+// ── Commitment policy ───────────────────────────────────────────────────────
+
+/**
+ * Commitment levels supported by Solana RPC clients.
+ *
+ * Irreversible cross-chain operations (create/claim/refund) must only be
+ * treated as settled once the transaction reaches the configured commitment
+ * level. The default for all irreversible operations is `finalized`.
+ */
+export type SolanaCommitment = "processed" | "confirmed" | "finalized";
+
+/**
+ * Default commitment level for irreversible Solana settlement operations.
+ * A `confirmed`-only observation must never authorize irreversible
+ * cross-chain processing.
+ */
+export const DEFAULT_SOLANA_COMMITMENT: SolanaCommitment = "finalized";
+
+/**
+ * Optional commitment configuration accepted by Solana create/claim/refund
+ * inputs. When omitted, `DEFAULT_SOLANA_COMMITMENT` (`finalized`) is used.
+ */
+export interface SolanaCommitmentConfig {
+  /** Commitment level required before the operation is treated as settled. */
+  commitment?: SolanaCommitment;
+}
+
+// ── Preflight diagnostics ───────────────────────────────────────────────────
+
+/**
+ * Preflight diagnostics surfaced when a Solana transaction is validated
+ * before broadcast. Callers can inspect these values to reject insufficient
+ * rent before submitting a transaction.
+ */
+export interface HTLCPreflightMeta {
+  /** Estimated rent (lamports) for the account(s) touched by the transaction. */
+  estimatedRentLamports?: number;
+  /** Actual serialized account size (bytes) used to derive the rent estimate. */
+  accountSizeBytes?: number;
+  /** Payer identity (base-58 public key) that will fund the account rent. */
+  payer?: string;
+  /** Payer balance (lamports) observed during preflight, if available. */
+  payerBalanceLamports?: number;
+  /** Whether the target account already exists / is initialized. */
+  accountInitialized?: boolean;
+  /** Commitment level required for the operation to be considered settled. */
+  commitment?: SolanaCommitment;
+}
 
 /**
  * Normalised error thrown by all chain-client methods when an expected failure
@@ -111,6 +172,8 @@ export class HTLCError extends Error {
   public readonly cause?: unknown;
   /** Orchestration metadata — populated by the Soroban orchestration layer. */
   public readonly submissionMeta?: HTLCSubmissionMeta;
+  /** Preflight diagnostics — populated by Solana preflight validation. */
+  public readonly preflightMeta?: HTLCPreflightMeta;
 
   constructor(opts: {
     code: HTLCErrorCode;
@@ -118,6 +181,7 @@ export class HTLCError extends Error {
     retryable?: boolean;
     cause?: unknown;
     submissionMeta?: HTLCSubmissionMeta;
+    preflightMeta?: HTLCPreflightMeta;
   }) {
     super(opts.message);
     this.name = "HTLCError";
@@ -125,6 +189,7 @@ export class HTLCError extends Error {
     this.retryable = opts.retryable ?? false;
     this.cause = opts.cause;
     this.submissionMeta = opts.submissionMeta;
+    this.preflightMeta = opts.preflightMeta;
   }
 }
 
@@ -146,7 +211,12 @@ export interface IHTLCClient<TCreateInput = unknown, TSigner = unknown> {
   /**
    * Lock funds on-chain for an HTLC swap.
    *
-   * @throws {HTLCError} with code `wallet_unavailable`, `simulation_failed`, or `tx_rejected`
+   * Solana implementations accept an optional `commitment` on the input
+   * (see `SolanaCommitmentConfig`); it defaults to `finalized` so that a
+   * `confirmed`-only observation cannot authorize irreversible processing.
+   *
+   * @throws {HTLCError} with code `wallet_unavailable`, `simulation_failed`,
+   *   `insufficient_rent` (preflight), `commitment_not_finalized`, or `tx_rejected`
    */
   createOrder(input: TCreateInput, signer?: TSigner): Promise<HTLCCreateResult>;
 
@@ -162,7 +232,8 @@ export interface IHTLCClient<TCreateInput = unknown, TSigner = unknown> {
    * @param signer    Chain-specific signer (omit for EVM clients that
    *                  already hold a walletClient).
    *
-   * @throws {HTLCError} with code `invalid_preimage`, `order_not_found`, or `tx_rejected`
+   * @throws {HTLCError} with code `invalid_preimage`, `order_not_found`,
+   *   `commitment_not_finalized`, or `tx_rejected`
    */
   claimOrder(orderId: string, preimage: `0x${string}`, signer?: TSigner): Promise<HTLCTxResult>;
 
@@ -179,7 +250,8 @@ export interface IHTLCClient<TCreateInput = unknown, TSigner = unknown> {
    * @param orderId  Chain-canonical order identifier.
    * @param signer   Chain-specific signer (omit for EVM clients).
    *
-   * @throws {HTLCError} with code `timelock_not_expired`, `order_not_found`, or `tx_rejected`
+   * @throws {HTLCError} with code `timelock_not_expired`, `order_not_found`,
+   *   `commitment_not_finalized`, or `tx_rejected`
    */
   refundOrder(orderId: string, signer?: TSigner): Promise<HTLCTxResult>;
 }

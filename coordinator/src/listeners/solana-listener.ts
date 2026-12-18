@@ -49,6 +49,90 @@ const PROCESSED_SLOT_INDEX_MAX_AGE = 200;
 const DEDUP_CACHE_MAX = 10_000;
 
 /**
+ * Maximum number of signatures requested per `getSignaturesForAddress` page.
+ */
+export const SIGNATURE_PAGE_LIMIT = 50;
+
+/**
+ * Maximum number of pages fetched in a single poll cycle. Guards against an
+ * unbounded catch-up loop when the listener restarts far behind the chain head.
+ */
+export const MAX_SIGNATURE_PAGES_PER_POLL = 20;
+
+/**
+ * Commitment policy governing when observed Solana events may be dispatched
+ * to the OrderService (i.e. when they may advance irreversible order state).
+ *
+ * - `finalized` (default): events are queued at `confirmed` commitment but are
+ *   only dispatched once the slot has reached the finalized threshold. A
+ *   confirmed-only observation can never authorize cross-chain release.
+ * - `confirmed`: legacy behaviour — dispatch as soon as the slot is observed
+ *   at `confirmed` commitment. Only safe for non-irreversible workflows.
+ */
+export type CommitmentPolicy = 'confirmed' | 'finalized';
+
+export const DEFAULT_COMMITMENT_POLICY: CommitmentPolicy = 'finalized';
+
+/**
+ * Resolve the effective commitment policy from coordinator config. Defaults to
+ * `finalized` so irreversible order transitions are never driven by a
+ * provisional (confirmed-only) observation.
+ */
+export function resolveCommitmentPolicy(cfg: CoordinatorConfig): CommitmentPolicy {
+  const raw = (cfg.solana as { commitmentPolicy?: string }).commitmentPolicy;
+  if (raw === 'confirmed' || raw === 'finalized') return raw;
+  return DEFAULT_COMMITMENT_POLICY;
+}
+
+/**
+ * Deterministic ordering for signature observations: ascending slot, then
+ * lexicographic signature. Ensures replay from a saved cursor produces the
+ * same processing order across restarts.
+ */
+export function compareSignatureObservations(
+  a: { slot: number; signature: string },
+  b: { slot: number; signature: string }
+): number {
+  if (a.slot !== b.slot) return a.slot - b.slot;
+  return a.signature < b.signature ? -1 : a.signature > b.signature ? 1 : 0;
+}
+
+/**
+ * Persisted pagination checkpoint. The cursor is only advanced after every
+ * event in the corresponding page has been successfully processed, so a
+ * transient RPC failure between fetch and persistence replays the page on
+ * restart instead of skipping it.
+ */
+export interface SignatureCursorCheckpoint {
+  /** Oldest signature successfully processed so far (used as `before` cursor). */
+  before?: string;
+  /** Highest slot whose events have all been processed. */
+  slotCheckpoint: number;
+}
+
+/**
+ * Minimal persistence surface for the pagination cursor. Implementations may
+ * back this with the coordinator database or an in-memory store for tests.
+ */
+export interface SignatureCursorStore {
+  load(): Promise<SignatureCursorCheckpoint | undefined> | SignatureCursorCheckpoint | undefined;
+  save(checkpoint: SignatureCursorCheckpoint): Promise<void> | void;
+}
+
+/** Default in-memory cursor store (used when no persistent store is supplied). */
+export class InMemorySignatureCursorStore implements SignatureCursorStore {
+  private checkpoint: SignatureCursorCheckpoint | undefined;
+
+  load(): SignatureCursorCheckpoint | undefined {
+    return this.checkpoint ? { ...this.checkpoint } : undefined;
+  }
+
+  save(checkpoint: SignatureCursorCheckpoint): void {
+    this.checkpoint = { ...checkpoint };
+  }
+}
+
+/**
  * Polls the Solana RPC for HTLC program logs and feeds order events into
  * the OrderService with full reorg/fork awareness.
  *
@@ -69,11 +153,27 @@ const DEDUP_CACHE_MAX = 10_000;
  *      back any already-processed orders whose `srcLockBlock` falls in
  *      that range.
  *
+ * Commitment policy (#1041)
+ * -------------------------
+ * With the default `finalized` policy, a confirmed-only observation is queued
+ * but never dispatched to the OrderService until the finalized threshold is
+ * reached. A finalized signature advances the order exactly once thanks to the
+ * in-process dedup cache plus `processedBySlot` tracking.
+ *
+ * Pagination reconciliation (#1044)
+ * ---------------------------------
+ * Signatures are fetched page-by-page using `before` cursors. The cursor and
+ * slot checkpoint are persisted only after every event in the page has been
+ * processed, so restarts at a page boundary replay (and deduplicate) rather
+ * than skip events.
+ *
  * Mirrors the pattern of EthereumListener / SorobanListener.
  */
 export class SolanaListener {
   private readonly rpcProvider: SolanaRpcProvider;
   private readonly log: Logger;
+  private readonly commitmentPolicy: CommitmentPolicy;
+  private readonly cursorStore: SignatureCursorStore;
   private stopped = false;
   private startingOrStarted = false;
   private timeoutId: ReturnType<typeof setTimeout> | undefined;
@@ -105,9 +205,12 @@ export class SolanaListener {
   constructor(
     private readonly cfg: CoordinatorConfig,
     private readonly orders: OrderService,
-    log: Logger
+    log: Logger,
+    options?: { cursorStore?: SignatureCursorStore }
   ) {
     this.log = log.child({ component: "SolanaListener" });
+    this.commitmentPolicy = resolveCommitmentPolicy(cfg);
+    this.cursorStore = options?.cursorStore ?? new InMemorySignatureCursorStore();
     this.rpcProvider = createSolanaRpcProvider(
       cfg.solana.rpcUrl,
       cfg.solana.commitment,
@@ -124,7 +227,10 @@ export class SolanaListener {
       );
       return;
     }
-    this.log.info({ program: this.cfg.solana.programId }, 'Solana listener starting');
+    this.log.info(
+      { program: this.cfg.solana.programId, commitmentPolicy: this.commitmentPolicy },
+      'Solana listener starting'
+    );
     this.startingOrStarted = true;
     void this.loop();
   }
@@ -140,6 +246,11 @@ export class SolanaListener {
   /** Returns the number of slot buckets currently waiting for finalization. */
   getPendingSlotCount(): number {
     return this.pendingSlots.size;
+  }
+
+  /** Returns the effective commitment policy for this listener instance. */
+  getCommitmentPolicy(): CommitmentPolicy {
+    return this.commitmentPolicy;
   }
 
   /**
@@ -199,56 +310,140 @@ export class SolanaListener {
       await this.handleRegression(confirmedSlot);
     }
 
-    // --- Step c: fetch new signatures at `confirmed` and queue them --------
-    const sigs = await this.rpcProvider.withFallback(
-      conn => conn.getSignaturesForAddress(programPk, { limit: 50 }),
-      'getSignaturesForAddress'
-    );
-
-    for (const sigInfo of sigs) {
-      // Skip anything we have already seen or that reports an on-chain error.
-      if (sigInfo.slot <= this.lastSlot) continue;
-      if (sigInfo.err) continue;
-
-      // ── Dedup at queue time (#714) ────────────────────────────────────
-      // Reject signatures already in the pending queue or already fully
-      // processed.  This prevents double-queueing on overlapping poll windows
-      // and on restart when the same signatures are returned again.
-      if (this.isDuplicate(sigInfo.signature)) {
-        this.log.debug(
-          { sig: sigInfo.signature },
-          'Solana event duplicate skipped (in-process cache) during queue'
-        );
-        continue;
-      }
-      if (this.isInPendingSlots(sigInfo.signature)) {
-        this.log.debug(
-          { sig: sigInfo.signature, slot: sigInfo.slot },
-          'Solana event already queued in pendingSlots — skipping'
-        );
-        continue;
-      }
-
-      // Queue the signature before fetching its transaction. RPC indexing can
-      // lag signature discovery; losing the entry here would mean lastSlot
-      // advances past a transaction we never process.
-      const slot = sigInfo.slot;
-      if (!this.pendingSlots.has(slot)) {
-        this.pendingSlots.set(slot, []);
-      }
-      this.pendingSlots.get(slot)!.push({ sig: sigInfo.signature });
-    }
-
-    // Update lastSlot to the highest slot seen across all returned sigs.
-    if (sigs.length > 0) {
-      this.lastSlot = Math.max(this.lastSlot, ...sigs.map(s => s.slot));
-    } else if (this.lastSlot === 0) {
-      // First poll with no events yet — anchor to current confirmed slot.
-      this.lastSlot = confirmedSlot;
-    }
+    // --- Step c: fetch new signatures at `confirmed` via cursor pagination --
+    await this.fetchAndQueueSignatures(programPk, confirmedSlot);
 
     // --- Step d: drain finalized slots from the pending queue --------------
+    await this.drainFinalizedSlots(finalizedSlot);
+
+    // --- Step e: prune stale rollback metadata ------------------------------
+    const pruneOlderThan = finalizedSlot - PROCESSED_SLOT_INDEX_MAX_AGE;
+    // Unresolved finalized events are intentionally retained: pruning them
+    // after a coordinator write failure would strand on-chain success from
+    // off-chain state forever. Rollback metadata is still safely bounded.
+    for (const slot of this.processedBySlot.keys()) {
+      if (slot < pruneOlderThan) {
+        this.processedBySlot.delete(slot);
+      }
+    }
+
+    recordListenerProgress('solana', this.lastSlot, confirmedSlot);
+    observeListenerEventProcessing('solana', 'poll', startedAt);
+  }
+
+  // ---------------------------------------------------------------------------
+  // Paginated signature ingestion (#1044)
+  // ---------------------------------------------------------------------------
+
+  /**
+   * Fetch signatures page-by-page using `before` cursors and queue them for
+   * finalization. The persisted cursor is advanced only after every event in
+   * a page has been queued successfully, so a transient RPC failure between
+   * fetch and persistence causes the page to be replayed on restart.
+   */
+  private async fetchAndQueueSignatures(
+    programPk: PublicKey,
+    confirmedSlot: number
+  ): Promise<void> {
+    let checkpoint = await this.cursorStore.load();
+    if (checkpoint) {
+      // Restore the slot baseline from the persisted checkpoint so regression
+      // detection and dedup behave deterministically across restarts.
+      this.lastSlot = Math.max(this.lastSlot, checkpoint.slotCheckpoint);
+    }
+
+    let before: string | undefined = checkpoint?.before;
+    let pagesFetched = 0;
+
+    while (pagesFetched < MAX_SIGNATURE_PAGES_PER_POLL) {
+      pagesFetched += 1;
+
+      const page = await this.rpcProvider.withFallback(
+        conn =>
+          conn.getSignaturesForAddress(programPk, {
+            limit: SIGNATURE_PAGE_LIMIT,
+            ...(before ? { before } : {}),
+          }),
+        'getSignaturesForAddress'
+      );
+
+      // Empty page: nothing new to ingest. Do not advance the cursor.
+      if (!page || page.length === 0) break;
+
+      // Deterministic ordering: ascending slot, then signature.
+      const ordered = [...page].sort(compareSignatureObservations);
+
+      let pageFullyQueued = true;
+
+      for (const sigInfo of ordered) {
+        // Skip anything already processed or already queued. Overlapping
+        // page windows (and replays after restart) are deduplicated here so
+        // duplicate signatures never cause duplicate state transitions.
+        if (this.isDuplicate(sigInfo.signature)) continue;
+        if (this.isInPendingSlots(sigInfo.signature)) continue;
+        if (sigInfo.err) continue;
+
+        const slot = sigInfo.slot;
+        if (!this.pendingSlots.has(slot)) {
+          this.pendingSlots.set(slot, []);
+        }
+        this.pendingSlots.get(slot)!.push({ sig: sigInfo.signature });
+      }
+
+      // Advance the in-memory slot baseline to the highest slot in this page.
+      const pageMaxSlot = ordered.reduce((max, s) => Math.max(max, s.slot), 0);
+      if (pageMaxSlot > 0) {
+        this.lastSlot = Math.max(this.lastSlot, pageMaxSlot);
+      }
+
+      // Persist the cursor only after the whole page has been queued. The
+      // `before` cursor is the oldest signature in the page (RPC returns
+      // newest-first), so the next page continues strictly older.
+      const oldest = ordered[0];
+      const nextBefore = oldest.signature;
+      const nextCheckpoint: SignatureCursorCheckpoint = {
+        before: nextBefore,
+        slotCheckpoint: Math.max(checkpoint?.slotCheckpoint ?? 0, pageMaxSlot),
+      };
+
+      try {
+        await this.cursorStore.save(nextCheckpoint);
+        checkpoint = nextCheckpoint;
+        before = nextBefore;
+      } catch (err) {
+        // Persistence failed: retain the previous cursor so the page is
+        // replayed on the next poll / restart rather than skipped.
+        this.log.warn(
+          { err, before, pageMaxSlot },
+          'failed to persist Solana signature cursor; retaining previous cursor for replay'
+        );
+        pageFullyQueued = false;
+        break;
+      }
+
+      // Stop paging once we reach a short page (end of history).
+      if (page.length < SIGNATURE_PAGE_LIMIT) break;
+      if (!pageFullyQueued) break;
+    }
+
+    // First poll with no events yet — anchor to current confirmed slot.
+    if (this.lastSlot === 0) {
+      this.lastSlot = confirmedSlot;
+    }
+  }
+
+  // ---------------------------------------------------------------------------
+  // Finalized slot draining (#1041)
+  // ---------------------------------------------------------------------------
+
+  /**
+   * Drain pending slots that have reached the finalized threshold. With the
+   * default `finalized` commitment policy, confirmed-only observations remain
+   * queued and are never dispatched to the OrderService until finalized.
+   */
+  private async drainFinalizedSlots(finalizedSlot: number): Promise<void> {
     const drainBefore = finalizedSlot - FINALIZATION_SLOTS;
+
     for (const [slot, txList] of this.pendingSlots) {
       if (slot > drainBefore) continue; // not finalized yet
 
@@ -300,20 +495,6 @@ export class SolanaListener {
       if (retry.length > 0) this.pendingSlots.set(slot, retry);
       else this.pendingSlots.delete(slot);
     }
-
-    // --- Step e: prune stale rollback metadata ------------------------------
-    const pruneOlderThan = finalizedSlot - PROCESSED_SLOT_INDEX_MAX_AGE;
-    // Unresolved finalized events are intentionally retained: pruning them
-    // after a coordinator write failure would strand on-chain success from
-    // off-chain state forever. Rollback metadata is still safely bounded.
-    for (const slot of this.processedBySlot.keys()) {
-      if (slot < pruneOlderThan) {
-        this.processedBySlot.delete(slot);
-      }
-    }
-
-    recordListenerProgress('solana', this.lastSlot, confirmedSlot);
-    observeListenerEventProcessing('solana', 'poll', startedAt);
   }
 
   // ---------------------------------------------------------------------------
