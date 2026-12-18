@@ -23,6 +23,7 @@ import {
   PublicKey,
   Transaction,
   type Commitment,
+  type AccountInfo,
 } from "@solana/web3.js";
 import {
   buildCreateOrderInstruction,
@@ -31,6 +32,9 @@ import {
   NATIVE_SOL_MINT,
   deserialiseOrderAccount,
   OrderStatus,
+  TOKEN_PROGRAM_ID,
+  TOKEN_2022_PROGRAM_ID,
+  getAssociatedTokenAddressSync,
   SolanaRpcProvider,
   createSolanaRpcProvider,
   SolanaAccountInitError,
@@ -187,6 +191,155 @@ export class SolanaSubmissionError extends Error {
     super(message);
     this.name = "SolanaSubmissionError";
   }
+}
+
+/**
+ * Stable error codes for token-program compatibility rejections.
+ *
+ * These are raised before any instruction is built or submitted, so an
+ * unsupported mint/program/account combination can never change order state or
+ * token balances. Callers (and the SDK) can branch on `code` rather than
+ * parsing messages.
+ */
+export type SolanaTokenValidationErrorCode =
+  | "UNSUPPORTED_TOKEN_PROGRAM"
+  | "MINT_OWNER_MISMATCH"
+  | "TOKEN_ACCOUNT_OWNER_MISMATCH"
+  | "MISSING_ASSOCIATED_TOKEN_ACCOUNT"
+  | "MINT_MISMATCH";
+
+/** Thrown when a mint/token-account/authority combination is unsupported. */
+export class SolanaTokenValidationError extends SolanaSubmissionError {
+  constructor(
+    public readonly code: SolanaTokenValidationErrorCode,
+    message: string,
+    cause?: unknown
+  ) {
+    super(message, cause);
+    this.name = "SolanaTokenValidationError";
+  }
+}
+
+/**
+ * Token programs the relayer supports for settlement.
+ *
+ * Only the classic SPL Token program is supported. Token-2022 mints (and any
+ * other owner) are rejected explicitly rather than failing deep inside
+ * instruction execution.
+ */
+export const SUPPORTED_TOKEN_PROGRAMS: readonly string[] = [
+  TOKEN_PROGRAM_ID.toBase58(),
+];
+
+/** Returns true when `owner` is a supported token program. */
+export function isSupportedTokenProgram(owner: PublicKey | string): boolean {
+  const ownerStr = typeof owner === "string" ? owner : owner.toBase58();
+  return SUPPORTED_TOKEN_PROGRAMS.includes(ownerStr);
+}
+
+/**
+ * Validate a mint account before settlement.
+ *
+ * Rejects mints owned by an unsupported token program (e.g. Token-2022) and
+ * mints that do not exist. Native SOL is exempt: it has no mint account.
+ */
+export async function validateMintAccount(args: {
+  connection: Connection;
+  commitment: Commitment;
+  mint: PublicKey;
+}): Promise<void> {
+  const mintStr = args.mint.toBase58();
+  if (mintStr === NATIVE_SOL_MINT) return;
+
+  const info = await args.connection.getAccountInfo(args.mint, args.commitment);
+  if (!info) {
+    throw new SolanaTokenValidationError(
+      "MINT_OWNER_MISMATCH",
+      `Solana mint ${mintStr} does not exist or is not owned by a supported token program ` +
+        `(supported: ${SUPPORTED_TOKEN_PROGRAMS.join(", ")})`
+    );
+  }
+  if (!isSupportedTokenProgram(info.owner)) {
+    throw new SolanaTokenValidationError(
+      "UNSUPPORTED_TOKEN_PROGRAM",
+      `Solana mint ${mintStr} is owned by unsupported token program ${info.owner.toBase58()}; ` +
+        `supported: ${SUPPORTED_TOKEN_PROGRAMS.join(", ")}`
+    );
+  }
+}
+
+/**
+ * Validate an associated token account for a mint/authority pair.
+ *
+ * Checks, in order:
+ *  1. The associated token account exists.
+ *  2. Its owner is a supported token program.
+ *  3. Its token-program owner field matches the expected authority.
+ *  4. Its mint matches the expected mint.
+ *
+ * Native SOL is exempt: it has no associated token account.
+ */
+export async function validateAssociatedTokenAccount(args: {
+  connection: Connection;
+  commitment: Commitment;
+  mint: PublicKey;
+  authority: PublicKey;
+  expectedMint?: PublicKey;
+}): Promise<PublicKey> {
+  const mintStr = args.mint.toBase58();
+  if (mintStr === NATIVE_SOL_MINT) return args.authority;
+
+  const ata = getAssociatedTokenAddressSync(args.mint, args.authority);
+  const ataStr = ata.toBase58();
+
+  const info: AccountInfo<Buffer> | null = await args.connection.getAccountInfo(
+    ata,
+    args.commitment
+  );
+  if (!info) {
+    throw new SolanaTokenValidationError(
+      "MISSING_ASSOCIATED_TOKEN_ACCOUNT",
+      `Associated token account ${ataStr} for mint ${mintStr} and authority ` +
+        `${args.authority.toBase58()} does not exist`
+    );
+  }
+  if (!isSupportedTokenProgram(info.owner)) {
+    throw new SolanaTokenValidationError(
+      "UNSUPPORTED_TOKEN_PROGRAM",
+      `Associated token account ${ataStr} is owned by unsupported token program ` +
+        `${info.owner.toBase58()}; supported: ${SUPPORTED_TOKEN_PROGRAMS.join(", ")}`
+    );
+  }
+
+  // SPL Token account layout: mint (32) | owner (32) | amount (8) | ...
+  const data = Buffer.from(info.data);
+  if (data.length < 72) {
+    throw new SolanaTokenValidationError(
+      "TOKEN_ACCOUNT_OWNER_MISMATCH",
+      `Associated token account ${ataStr} has unexpected data length ${data.length}`
+    );
+  }
+  const accountMint = new PublicKey(data.subarray(0, 32));
+  const accountOwner = new PublicKey(data.subarray(32, 64));
+
+  if (!accountOwner.equals(args.authority)) {
+    throw new SolanaTokenValidationError(
+      "TOKEN_ACCOUNT_OWNER_MISMATCH",
+      `Associated token account ${ataStr} is owned by ${accountOwner.toBase58()}, ` +
+        `expected authority ${args.authority.toBase58()}`
+    );
+  }
+
+  const expectedMint = args.expectedMint ?? args.mint;
+  if (!accountMint.equals(expectedMint)) {
+    throw new SolanaTokenValidationError(
+      "MINT_MISMATCH",
+      `Associated token account ${ataStr} holds mint ${accountMint.toBase58()}, ` +
+        `expected ${expectedMint.toBase58()}`
+    );
+  }
+
+  return ata;
 }
 
 export function assertSolanaTransactionSucceeded(
@@ -594,21 +747,39 @@ class ConfiguredSolanaIntegration implements SolanaIntegration {
       "Submitting Solana lock transaction"
     );
 
-    const { instruction, orderPda } = buildCreateOrderInstruction(
-      this.programPk,
-      {
-        payer:         this.requireSigner().publicKey,
-        beneficiary: new PublicKey(params.beneficiary),
-        refundAddress: new PublicKey(params.refundAddress),
-        mint: new PublicKey(mint),
-        amount: params.amount,
-        safetyDeposit: BigInt(0),
-        hashlockBytes,
-        timelockAbsolute,
-      }
-    );
+    const mintPk = new PublicKey(mint);
 
     try {
+      // ── Token-program compatibility ──────────────────────────────────────
+      // Reject unsupported mint/program/account combinations before any
+      // instruction is built or submitted, so no order state or token balance
+      // can change on an unsupported combination.
+      await validateMintAccount({
+        connection: this.connection,
+        commitment: this.commitment,
+        mint: mintPk,
+      });
+      await validateAssociatedTokenAccount({
+        connection: this.connection,
+        commitment: this.commitment,
+        mint: mintPk,
+        authority: new PublicKey(params.beneficiary),
+      });
+
+      const { instruction, orderPda } = buildCreateOrderInstruction(
+        this.programPk,
+        {
+          payer:         this.requireSigner().publicKey,
+          beneficiary: new PublicKey(params.beneficiary),
+          refundAddress: new PublicKey(params.refundAddress),
+          mint: mintPk,
+          amount: params.amount,
+          safetyDeposit: BigInt(0),
+          hashlockBytes,
+          timelockAbsolute,
+        }
+      );
+
       // ── Preflight ────────────────────────────────────────────────────────
       // Nothing is submitted until rent is known, the payer is proven solvent,
       // and the target PDA is proven absent. Runs first so a misconfiguration
@@ -697,6 +868,15 @@ class ConfiguredSolanaIntegration implements SolanaIntegration {
         blockNumber: slot,
       };
     } catch (err) {
+      // Token-program compatibility rejections are stable and must propagate
+      // unchanged so callers can branch on their code.
+      if (err instanceof SolanaTokenValidationError) {
+        this.log.error(
+          { err, code: err.code, hashlock: params.hashlock },
+          "Solana lock rejected: unsupported token-program combination"
+        );
+        throw err;
+      }
       // A rejected simulation carries the program logs; keep them on the error
       // rather than letting the catch block flatten them into a string.
       const simulationLogs = err instanceof SolanaAccountInitError
@@ -736,15 +916,48 @@ class ConfiguredSolanaIntegration implements SolanaIntegration {
       "Submitting Solana claim transaction"
     );
 
-    const ix = buildClaimOrderInstruction(this.programPk, {
-      claimer:         this.requireSigner().publicKey,
-      orderPda,
-      beneficiaryAccount:         this.requireSigner().publicKey,
-      preimageBytes,
-    });
-
     let signature: string | undefined;
     try {
+      // ── Token-program compatibility ──────────────────────────────────────
+      // Validate the order's mint and the beneficiary's associated token
+      // account before building or submitting the claim instruction.
+      const orderInfo = await this.rpcProvider.withFallback(
+        (conn) => conn.getAccountInfo(orderPda, this.commitment),
+        `getAccountInfo(${params.orderId.slice(0, 8)}…)`
+      );
+      if (!orderInfo) {
+        throw new SolanaSubmissionError(
+          `Solana order ${params.orderId} does not exist`
+        );
+      }
+      if (!orderInfo.owner.equals(this.programPk)) {
+        throw new SolanaSubmissionError(
+          `Solana order ${params.orderId} is owned by ${orderInfo.owner.toBase58()}, ` +
+            `not the configured HTLC program`
+        );
+      }
+      const order = deserialiseOrderAccount(Buffer.from(orderInfo.data), params.orderId);
+      const orderMint = new PublicKey(order.mint);
+      await validateMintAccount({
+        connection: this.connection,
+        commitment: this.commitment,
+        mint: orderMint,
+      });
+      await validateAssociatedTokenAccount({
+        connection: this.connection,
+        commitment: this.commitment,
+        mint: orderMint,
+        authority: this.requireSigner().publicKey,
+        expectedMint: orderMint,
+      });
+
+      const ix = buildClaimOrderInstruction(this.programPk, {
+        claimer:         this.requireSigner().publicKey,
+        orderPda,
+        beneficiaryAccount:         this.requireSigner().publicKey,
+        preimageBytes,
+      });
+
       const { blockhash } = await this.rpcProvider.withFallback(
         (conn) => conn.getLatestBlockhash(this.commitment),
         "getLatestBlockhash(claim)"
@@ -787,6 +1000,13 @@ class ConfiguredSolanaIntegration implements SolanaIntegration {
         blockNumber: confirmation.context.slot,
       };
     } catch (err) {
+      if (err instanceof SolanaTokenValidationError) {
+        this.log.error(
+          { err, code: err.code, orderId: params.orderId },
+          "Solana claim rejected: unsupported token-program combination"
+        );
+        throw err;
+      }
       this.log.error({ err, orderId: params.orderId }, "Solana claim submission failed");
       if (err instanceof SolanaSubmissionError) throw err;
       throw new SolanaSubmissionError(
@@ -816,14 +1036,47 @@ class ConfiguredSolanaIntegration implements SolanaIntegration {
       "Submitting Solana refund transaction"
     );
 
-    const ix = buildRefundOrderInstruction(this.programPk, {
-      refunder:         this.requireSigner().publicKey,
-      orderPda,
-      refundAccount:         this.requireSigner().publicKey,
-    });
-
     let signature: string | undefined;
     try {
+      // ── Token-program compatibility ──────────────────────────────────────
+      // Validate the order's mint and the refunder's associated token account
+      // before building or submitting the refund instruction.
+      const orderInfo = await this.rpcProvider.withFallback(
+        (conn) => conn.getAccountInfo(orderPda, this.commitment),
+        `getAccountInfo(${params.orderId.slice(0, 8)}…)`
+      );
+      if (!orderInfo) {
+        throw new SolanaSubmissionError(
+          `Solana order ${params.orderId} does not exist`
+        );
+      }
+      if (!orderInfo.owner.equals(this.programPk)) {
+        throw new SolanaSubmissionError(
+          `Solana order ${params.orderId} is owned by ${orderInfo.owner.toBase58()}, ` +
+            `not the configured HTLC program`
+        );
+      }
+      const order = deserialiseOrderAccount(Buffer.from(orderInfo.data), params.orderId);
+      const orderMint = new PublicKey(order.mint);
+      await validateMintAccount({
+        connection: this.connection,
+        commitment: this.commitment,
+        mint: orderMint,
+      });
+      await validateAssociatedTokenAccount({
+        connection: this.connection,
+        commitment: this.commitment,
+        mint: orderMint,
+        authority: this.requireSigner().publicKey,
+        expectedMint: orderMint,
+      });
+
+      const ix = buildRefundOrderInstruction(this.programPk, {
+        refunder:         this.requireSigner().publicKey,
+        orderPda,
+        refundAccount:         this.requireSigner().publicKey,
+      });
+
       const { blockhash } = await this.rpcProvider.withFallback(
         (conn) => conn.getLatestBlockhash(this.commitment),
         "getLatestBlockhash(refund)"
@@ -866,6 +1119,13 @@ class ConfiguredSolanaIntegration implements SolanaIntegration {
         blockNumber: confirmation.context.slot,
       };
     } catch (err) {
+      if (err instanceof SolanaTokenValidationError) {
+        this.log.error(
+          { err, code: err.code, orderId: params.orderId },
+          "Solana refund rejected: unsupported token-program combination"
+        );
+        throw err;
+      }
       this.log.error({ err, orderId: params.orderId }, "Solana refund submission failed");
       if (err instanceof SolanaSubmissionError) throw err;
       throw new SolanaSubmissionError(

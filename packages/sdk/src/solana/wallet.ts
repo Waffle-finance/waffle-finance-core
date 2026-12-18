@@ -49,6 +49,129 @@ export type SolanaWalletErrorCode =
   | "phantom_connect_failed"
   | "user_rejected";
 
+/**
+ * Stable error codes emitted by the Solana HTLC program for token-program
+ * compatibility validation. These are surfaced verbatim by the SDK so callers
+ * can distinguish unsupported token program / mint ownership failures from
+ * generic transaction errors.
+ */
+export type SolanaTokenProgramErrorCode =
+  | "unsupported_token_program"
+  | "unsupported_mint_owner"
+  | "missing_associated_token_account"
+  | "mismatched_mint";
+
+export const SOLANA_TOKEN_PROGRAM_ERROR_CODES: readonly SolanaTokenProgramErrorCode[] =
+  Object.freeze([
+    "unsupported_token_program",
+    "unsupported_mint_owner",
+    "missing_associated_token_account",
+    "mismatched_mint",
+  ]);
+
+/**
+ * Map a raw program/anchor error (code number, error name, or message) to a
+ * stable token-program error code. Returns null when the error is unrelated to
+ * token-program compatibility so callers can fall back to generic handling.
+ */
+export function mapSolanaTokenProgramError(
+  err: unknown
+): SolanaTokenProgramErrorCode | null {
+  if (!err) return null;
+
+  const candidates: string[] = [];
+  if (typeof err === "string") {
+    candidates.push(err);
+  } else if (typeof err === "object") {
+    const e = err as {
+      code?: unknown;
+      errorCode?: unknown;
+      name?: unknown;
+      message?: unknown;
+      error?: { errorCode?: unknown; errorMessage?: unknown; message?: unknown };
+    };
+    for (const v of [
+      e.errorCode,
+      e.code,
+      e.name,
+      e.message,
+      e.error?.errorCode,
+      e.error?.errorMessage,
+      e.error?.message,
+    ]) {
+      if (typeof v === "string") candidates.push(v);
+      else if (typeof v === "number") candidates.push(String(v));
+    }
+  }
+
+  const normalized = candidates.join(" ").toLowerCase();
+
+  if (
+    normalized.includes("unsupported_token_program") ||
+    normalized.includes("unsupported token program") ||
+    normalized.includes("token program not supported")
+  ) {
+    return "unsupported_token_program";
+  }
+  if (
+    normalized.includes("unsupported_mint_owner") ||
+    normalized.includes("unsupported mint owner") ||
+    normalized.includes("mint owner")
+  ) {
+    return "unsupported_mint_owner";
+  }
+  if (
+    normalized.includes("missing_associated_token_account") ||
+    normalized.includes("missing associated token account") ||
+    normalized.includes("associated token account") &&
+      normalized.includes("missing")
+  ) {
+    return "missing_associated_token_account";
+  }
+  if (
+    normalized.includes("mismatched_mint") ||
+    normalized.includes("mismatched mint") ||
+    normalized.includes("mint mismatch")
+  ) {
+    return "mismatched_mint";
+  }
+
+  return null;
+}
+
+/**
+ * Error thrown by SDK helpers when token-program validation fails. Preserves
+ * the stable code so it is never swallowed or remapped by wallet/signer paths.
+ */
+export class SolanaTokenProgramError extends Error {
+  public readonly code: SolanaTokenProgramErrorCode;
+  public readonly cause?: unknown;
+
+  constructor(code: SolanaTokenProgramErrorCode, message?: string, cause?: unknown) {
+    super(message ?? code);
+    this.name = "SolanaTokenProgramError";
+    this.code = code;
+    this.cause = cause;
+  }
+}
+
+/**
+ * Re-throw token-program errors unchanged; wrap unknown errors only when they
+ * map to a stable token-program code. Returns the original error otherwise.
+ */
+export function rethrowTokenProgramError(err: unknown): never {
+  if (err instanceof SolanaTokenProgramError) {
+    throw err;
+  }
+  const mapped = mapSolanaTokenProgramError(err);
+  if (mapped) {
+    const msg =
+      err instanceof Error ? err.message : typeof err === "string" ? err : mapped;
+    throw new SolanaTokenProgramError(mapped, msg, err);
+  }
+  throw err;
+}
+
 export interface SolanaWalletLifecycleOptions {
   expectedNetwork?: "devnet" | "mainnet-beta" | "testnet";
   autoConnect?: boolean;
@@ -135,8 +258,13 @@ export function createPhantomSigner(
   return {
     publicKey: pk,
     signTransaction: async (tx: Transaction): Promise<Transaction> => {
-      const signed = await provider.signTransaction(tx);
-      return signed as Transaction;
+      try {
+        const signed = await provider.signTransaction(tx);
+        return signed as Transaction;
+      } catch (err) {
+        // Preserve stable token-program error codes; do not remap them.
+        rethrowTokenProgramError(err);
+      }
     },
   };
 }
@@ -380,6 +508,20 @@ export class SolanaWalletLifecycleManager {
       });
       return this.state;
     } catch (err: any) {
+      // Surface token-program validation errors verbatim instead of
+      // collapsing them into a generic phantom_connect_failed error.
+      const tokenProgramCode = mapSolanaTokenProgramError(err);
+      if (tokenProgramCode) {
+        this.updateState({
+          isLoading: false,
+          phase: "error",
+          errorCode: tokenProgramCode,
+          error: err?.message ?? tokenProgramCode,
+          hint: "Verify the token program and mint ownership before retrying.",
+        });
+        return this.state;
+      }
+
       const msg = err?.message ?? String(err);
       const lc = msg.toLowerCase();
 
@@ -410,8 +552,12 @@ export class SolanaWalletLifecycleManager {
     if (this.provider) {
       try {
         await this.provider.disconnect();
-      } catch {
-        // Disconnect failures from the provider are non-fatal for local state reset
+      } catch (err) {
+        // Token-program errors must not be swallowed; rethrow them.
+        if (mapSolanaTokenProgramError(err)) {
+          rethrowTokenProgramError(err);
+        }
+        // Other disconnect failures from the provider are non-fatal for local state reset
       }
     }
 
