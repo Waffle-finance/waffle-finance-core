@@ -60,24 +60,37 @@ jobs:
         run: forge build --sizes
 
       - name: Run unit + fuzz tests
-        run: forge test --match-path "test/foundry/HTLCEscrow.t.sol" -v --color
+        run: forge test --match-path "test/foundry/HTLCEscrow.t.sol" -v --color 2>&1 | tee forge-fuzz-output.txt
         env:
           FOUNDRY_FUZZ_RUNS: 1024
 
       - name: Run invariant tests (stateful fuzz campaign)
-        run: forge test --match-contract "InvariantHTLCEscrowTest" -v --color
+        run: forge test --match-contract "InvariantHTLCEscrowTest" -v --color 2>&1 | tee forge-invariant-output.txt
         env:
           FOUNDRY_INVARIANT_RUNS: 1024
           FOUNDRY_INVARIANT_DEPTH: 50
 
       - name: Run security tests
-        run: forge test --match-contract "HTLCEscrowSecurityTest" -v --color
+        run: forge test --match-contract "HTLCEscrowSecurityTest" -v --color 2>&1 | tee forge-security-output.txt
 
       - name: Run gas profiling benchmarks
         run: forge test --match-contract "InvariantHTLCEscrowTest" --match-test "testGas" -v --color
 
       - name: Show gas snapshot
         run: forge snapshot --match-contract "InvariantHTLCEscrowTest" --match-test "testGas" || true
+
+      # Upload fuzz/invariant output as an artifact so seeds are retrievable on failure.
+      # To replay a failure: FOUNDRY_FUZZ_SEED=0x<seed> forge test --match-test <name>
+      - name: Upload Foundry test output (seed archive)
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: foundry-test-output
+          path: |
+            contracts/forge-fuzz-output.txt
+            contracts/forge-invariant-output.txt
+            contracts/forge-security-output.txt
+          if-no-files-found: ignore
 
       # On any test failure, print the failing sequence and invariant details.
       - name: Print failure details on error

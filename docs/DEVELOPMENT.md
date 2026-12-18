@@ -26,6 +26,7 @@ For the canonical map of build, test, lint, and smoke-test commands per package 
 - [Running the full local stack](#running-the-full-local-stack)
 - [Troubleshooting](#troubleshooting)
 - [Dependency updates](./DEPENDENCY_UPDATES.md) — automated Renovate workflow, review guardrails, and how to pause it for sensitive packages.
+- [Property-test seeds](./PROPERTY_TEST_SEEDS.md) — how fuzz/property failures record their seed and how to replay a recorded failure locally per framework (proptest, Foundry, Vitest).
 
 ---
 
@@ -119,6 +120,52 @@ wallet or deployed contract) — that is expected and correct.
 # Remove the generated SQLite file:
 rm -f coordinator/wafflefinance.db
 ```
+
+### Supported one-command startup (`pnpm dev:up`)
+
+The quick-start steps above deliberately show the manual sequence. For daily
+work there is also a thin orchestration entry point that runs every
+prerequisite check first and then starts only the dependencies the requested
+workflow needs, in a deterministic order:
+
+```bash
+pnpm dev:up --workflow full          # coordinator → relayer → frontend
+pnpm dev:up --workflow frontend      # coordinator → frontend
+pnpm dev:up --workflow coordinator   # coordinator only
+pnpm dev:up --workflow contracts     # compile contracts only (binds no ports)
+```
+
+What it checks before starting anything (failures name the exact fix command):
+
+| Check | Failure message tells you to run |
+|---|---|
+| Node ≥ 22.5, pnpm ≥ 8.15 | `nvm use` / `npm install -g pnpm@8.15.0` |
+| `.env` present | `cp env.example .env` |
+| workspace `node_modules` installed | `pnpm install` |
+| `packages/sdk/dist` built with subpath exports | `pnpm --filter @wafflefinance/sdk build` |
+
+This exists so a first-time contributor gets an actionable error instead of
+the opaque module-resolution failure that appears when a dependent service is
+started before the shared SDK has been built. It is **not** a process manager:
+there is no configuration, no restart policy, and no log rotation.
+
+**Service URLs:** coordinator `http://localhost:3001` (health at `/health`),
+frontend `http://localhost:5173`.
+
+**Shutdown:** press Ctrl-C once — every spawned dev server receives the signal
+and exits. Services you started yourself are unaffected.
+
+**Start a single package independently** when you do not want orchestration:
+
+```bash
+pnpm --filter @wafflefinance/coordinator dev
+pnpm --filter @wafflefinance/relayer dev
+pnpm --filter @wafflefinance/frontend dev
+pnpm --filter @wafflefinance/resolver dev      # optional
+```
+
+Run the checks alone (no services started) with `pnpm dev:preflight`; the
+check logic is unit-tested by `pnpm test:preflight`.
 
 ### What this path proves
 

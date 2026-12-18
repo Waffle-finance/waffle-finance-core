@@ -1,0 +1,58 @@
+{
+  "comment": [
+    "Single source of truth for local release gates (see docs/COMMANDS.md and docs/RELEASE.md).",
+    "Each check references a root script (scope \"root\") or a package script (scope \"package\").",
+    "scripts/validate-commands.mjs fails when a referenced command is missing, so this list",
+    "cannot drift from the manifests it points at."
+  ],
+  "checks": [
+    {
+      "id": "workspace-build",
+      "command": "root:build",
+      "description": "Every package builds (SDK and config build before their dependents)."
+    },
+    {
+      "id": "workspace-test",
+      "command": "root:test",
+      "description": "Every package's test suite passes."
+    },
+    {
+      "id": "command-contract",
+      "command": "root:validate:commands",
+      "description": "Package scripts still match the documented command contract."
+    },
+    {
+      "id": "workspace-manifests",
+      "command": "root:validate:manifests",
+      "description": "Manifest names, versions, and export paths are valid."
+    },
+    {
+      "id": "engine-versions",
+      "command": "root:validate:versions",
+      "description": "Node/pnpm version constraints agree across .nvmrc, engines, and CI."
+    },
+    {
+      "id": "deployment-manifests-static",
+      "command": "root:validate:deployments",
+      "description": "Committed deployment manifests are internally consistent (offline)."
+    },
+    {
+      "id": "sdk-build",
+      "command": "package:build",
+      "package": "@wafflefinance/sdk",
+      "description": "Shared SDK compiles; required before service builds consume dist/."
+    },
+    {
+      "id": "contracts-compile",
+      "command": "package:compile",
+      "package": "@wafflefinance/contracts",
+      "description": "Solidity contracts compile and artifacts are generated."
+    },
+    {
+      "id": "contracts-static-deployment-validation",
+      "command": "package:validate:static",
+      "package": "@wafflefinance/contracts",
+      "description": "Offline deployment manifest/artifact validation — no RPC access."
+    }
+  ]
+}

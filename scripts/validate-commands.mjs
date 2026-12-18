@@ -62,6 +62,10 @@ const CONTRACT = {
     'test:watch': 'vitest',
     clean: '',
   },
+  '@wafflefinance/test-utils': {
+    typecheck: 'tsc',
+    test: 'vitest run',
+  },
   '@wafflefinance/frontend': {
     build: 'vite build',
     test: 'vitest run',
@@ -200,7 +204,7 @@ function validateCommands() {
   // 6. The release-check manifest must stay in sync with the command contract:
   //    every command it references must exist, and the local release
   //    verification entry point must be wired into the root pipeline.
-  const releaseChecksPath = 'release-checks.json';
+  const releaseChecksPath = path.join('scripts', 'release-checks.json');
   if (!fs.existsSync(releaseChecksPath)) {
     errors.push(
       `missing ${releaseChecksPath}; it is the single source of truth for release gates ` +
@@ -219,7 +223,12 @@ function validateCommands() {
           errors.push(`${releaseChecksPath}: check "${check.id}" has no command.`);
           continue;
         }
-        const [scope, script] = check.command.split(':');
+        // Split on the FIRST colon only: script names may themselves contain
+        // colons (e.g. "validate:static"), so "package:validate:static" parses
+        // as scope "package" and script "validate:static".
+        const sep = check.command.indexOf(':');
+        const scope = sep === -1 ? check.command : check.command.slice(0, sep);
+        const script = sep === -1 ? '' : check.command.slice(sep + 1);
         if (scope === 'root') {
           if (!rootScripts[script]) {
             errors.push(

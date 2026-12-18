@@ -110,6 +110,9 @@ the tables below pin down exactly which packages participate in each.
 | `pnpm test:e2e` | Cross-package end-to-end suite only | `e2e` |
 | `pnpm lint` | `pnpm -r lint` | Every package that defines `lint` (`contracts` uses solhint, the rest eslint; `config` currently has no lint script) |
 | `pnpm dev` | `pnpm -r dev` | Long-running dev servers (coordinator, relayer, resolver, dashboard, frontend) |
+| `pnpm dev:preflight` | Verifies prerequisites (Node/pnpm versions, `.env`, `node_modules`, SDK `dist/`) and prints the deterministic startup order — starts nothing | Workspace readiness |
+| `pnpm dev:up [-- --workflow <name>]` | Thin orchestration entry point: runs the preflight above, then spawns only the dependencies the requested workflow needs (`full`, `frontend`, `coordinator`, `contracts`) in order. Not a process manager; Ctrl-C stops everything it started | Local dev stack |
+| `pnpm test:preflight` | Hermetic Node test for the dev-preflight check logic (synthetic workspaces, no service dependencies) | `scripts/test/dev-preflight.test.mjs` |
 | `pnpm clean` | `pnpm -r clean` + removes root `node_modules` | Packages that define `clean` |
 | `pnpm format` / `pnpm format:check` | Prettier write / check across the repo | All TS/TSX/JSON/MD files |
 | `pnpm smoke:deployment` | Probes coordinator/relayer/resolver health after rollout, with redacted diagnostics | Local/stub or deployed service URLs |
@@ -142,10 +145,25 @@ you, and nothing more.
 | `coverage` | `hardhat coverage` | Test coverage report |
 | `clean` | Removes artifacts and cache | — |
 
-Deployment scripts (`deploy:*`, `validate:sepolia`, `validate:mainnet`,
-`verify`) are release tooling, not part of the day-to-day contract; see
-[RELEASE_POLICY.md](../RELEASE_POLICY.md). Foundry fuzz/invariant tests run
-via `scripts/verify-release-locally.{sh,ps1}`, not via a package script.
+Deployment scripts (`deploy:*`, `validate:static`, `validate:live:sepolia`,
+`validate:live:mainnet`, `verify`) are release tooling, not part of the
+day-to-day contract; see [RELEASE_POLICY.md](../RELEASE_POLICY.md). Foundry
+fuzz/invariant tests run via `scripts/verify-release-locally.{sh,ps1}`, not
+via a package script.
+
+Deployment validation is split into two explicit modes:
+
+| Script | Network access | What it verifies | Required when |
+| --- | --- | --- | --- |
+| `validate:static` | **None** (offline) | Every committed `deployments.*.json` manifest: address shapes, chainId consistency, config amounts, bytecode-hash formats; compiled artifact presence | Before every deploy; suitable for pull-request CI |
+| `validate:live:sepolia` / `validate:live:mainnet` | RPC required | On-chain chain ID, deployed bytecode presence and recorded-hash agreement, escrow→registry linkage, registry ownership | After deploying (or against a fork) — never in pull-request CI |
+
+Live output labels each check `EXECUTED` or `NOT RUN`; a check that could not
+run fails the stage, so a partial live pass cannot be mistaken for a complete
+verification. Static output states plainly that live on-chain checks did not
+run. The stage logic lives in `scripts/validate-deployment-core.ts` and is
+unit-tested against a mocked RPC reader
+(`pnpm --filter @wafflefinance/contracts test:validate`).
 
 ### `@wafflefinance/coordinator`, `@wafflefinance/relayer`, `@wafflefinance/resolver` — Node 22 services
 
@@ -198,6 +216,50 @@ is expected to produce a type error — the CI check inverts its exit code.
 SDK extras: `build:analyze` reports bundle size; `verify:subpaths` confirms
 every declared export path exists in `dist/`. Build the SDK before working
 on any package that imports it (`pnpm --filter @wafflefinance/sdk build`).
+
+### `@wafflefinance/test-utils` — shared test-only utilities
+
+Test-only helpers consumed by service and e2e test suites. **No production
+package may depend on it**, and it intentionally ships no `build` script (its
+TypeScript sources are consumed directly by Vitest).
+
+| Script | Command | Validates |
+| --- | --- | --- |
+| `typecheck` | `tsc --noEmit` | Sources type-check |
+| `test` | `vitest run` | Unit tests, including structural validation of the shared scenario catalogue |
+
+Exports:
+
+- `@wafflefinance/test-utils/fake-clock` — controllable clock for timer tests.
+- `@wafflefinance/test-utils/isolation` — env/timer isolation helpers with
+  unconditional restore semantics.
+- `@wafflefinance/test-utils/scenarios` — shared, typed, deterministic order
+  scenario fixtures (`ORDER_SCENARIOS`) with explicit chain units (`wei`,
+  `stroops`, `lamports`), deterministic identifiers, declared observed prefixes
+  (for partially observed orders), and declared terminal statuses. E2E,
+  coordinator, and SDK tests consume the same catalogue so identifiers,
+  amounts, deadlines, and terminal-state expectations cannot drift between
+  packages. See "Adding a scenario" below.
+
+**Adding a scenario** (extend the catalogue without hiding test-specific
+assumptions):
+
+1. Append a fully literal entry to `ORDER_SCENARIOS` in
+   `packages/test-utils/src/scenarios.ts` — no `Date.now()`, no random
+   generation, no RPC-derived values.
+2. Give it a fresh kebab-case `name` and a hashlock pattern not used by any
+   existing scenario (duplicate hashlocks fail validation).
+3. Denominate `srcAmount`/`dstAmount` in the native unit of the leg's chain
+   (`wei` for Ethereum, `stroops` for Stellar, `lamports` for Solana) using
+   the `wei`/`stroops`/`lamports` helpers — conversions are the consumer's
+   explicit job, never an implicit default.
+4. Keep the destination timelock strictly shorter than the source timelock
+   (the refund-window ordering invariant).
+5. Declare `observedPrefix` honestly: `"secret_revealed"` or `"both_locked"`
+   can justify `terminalStatus: "claimed"`; earlier prefixes cannot. Document
+   scenario-specific assumptions in `notes`.
+6. `pnpm --filter @wafflefinance/test-utils test` runs structural validation
+   (`validateScenarioCatalogue`) which fails on any violation above.
 
 ### `@wafflefinance/frontend` — browser app (Vite + React)
 
