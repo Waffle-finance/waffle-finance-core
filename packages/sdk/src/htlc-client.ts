@@ -59,13 +59,30 @@ export interface HTLCSubmissionMeta {
   lastHash?: string;
 }
 
+/**
+ * Stable, chain-agnostic error codes published by all SDK adapters.
+ *
+ * Identical failure classes map to the same code across Ethereum, Soroban and
+ * Solana wherever the semantics match. Codes are stable API: do not rename or
+ * remove them without a migration note.
+ */
 export type HTLCErrorCode =
   /** The signer/wallet rejected the transaction or is unavailable. */
   | "wallet_unavailable"
+  /** The signer/wallet explicitly rejected (denied) the transaction request. */
+  | "wallet_rejected"
+  /** The RPC/node timed out or was unreachable before submission. */
+  | "rpc_timeout"
   /** The on-chain simulation rejected the call (e.g. insufficient allowance). */
   | "simulation_failed"
   /** The transaction was submitted but the chain rejected it. */
   | "tx_rejected"
+  /**
+   * The transaction was submitted but its outcome is unconfirmed (e.g. dropped
+   * from the mempool, confirmation timeout, or unknown status). Callers MUST
+   * perform a status lookup before retrying — resubmission may double-spend.
+   */
+  | "tx_unconfirmed"
   /** The order does not exist or has already been settled. */
   | "order_not_found"
   /** The timelock has not yet expired; refund is premature. */
@@ -92,8 +109,50 @@ export type HTLCErrorCode =
    * Increase `safetyDeposit` to at least `minSafetyDeposit`.
    */
   | "safety_deposit_too_small"
+  /** The operation is not supported by this chain adapter. */
+  | "unsupported_operation"
   /** Any other chain-level error. */
   | "chain_error";
+
+/**
+ * Retryability contract for `HTLCErrorCode`.
+ *
+ * - `retry_safe`             — the operation definitely did not take effect;
+ *                              retrying with the same parameters is safe.
+ * - `requires_status_lookup` — the outcome is ambiguous (e.g. submitted but
+ *                              unconfirmed); callers must query on-chain
+ *                              status before deciding whether to retry.
+ * - `terminal_user_error`    — permanent failure; do not retry without
+ *                              changing inputs or state.
+ */
+export type HTLCRetryability =
+  | "retry_safe"
+  | "requires_status_lookup"
+  | "terminal_user_error";
+
+/** Canonical retryability classification for every stable error code. */
+export const HTLC_ERROR_RETRYABILITY: Readonly<Record<HTLCErrorCode, HTLCRetryability>> = {
+  wallet_unavailable: "retry_safe",
+  wallet_rejected: "terminal_user_error",
+  rpc_timeout: "retry_safe",
+  simulation_failed: "terminal_user_error",
+  tx_rejected: "terminal_user_error",
+  tx_unconfirmed: "requires_status_lookup",
+  order_not_found: "terminal_user_error",
+  timelock_not_expired: "terminal_user_error",
+  invalid_preimage: "terminal_user_error",
+  simulation_mode: "terminal_user_error",
+  insufficient_allowance: "terminal_user_error",
+  resolver_not_authorised: "terminal_user_error",
+  safety_deposit_too_small: "terminal_user_error",
+  unsupported_operation: "terminal_user_error",
+  chain_error: "requires_status_lookup",
+};
+
+/** Return the canonical retryability classification for an error code. */
+export function getHTLCRetryability(code: HTLCErrorCode): HTLCRetryability {
+  return HTLC_ERROR_RETRYABILITY[code];
+}
 
 /**
  * Normalised error thrown by all chain-client methods when an expected failure
@@ -101,12 +160,18 @@ export type HTLCErrorCode =
  * plain `Error` instances.
  *
  * `retryable` is a hint for callers:
- *   - `true`  → transient (RPC timeout, nonce conflict) — safe to retry
- *   - `false` → permanent (order already claimed, wrong preimage) — do not retry
+ *   - `true`  → transient (RPC timeout, wallet unavailable) — safe to retry
+ *   - `false` → permanent or ambiguous — do not retry blindly
+ *
+ * For ambiguous outcomes (`tx_unconfirmed`, `chain_error`) `retryable` is
+ * `false`; callers must consult `retryability` / `getHTLCRetryability(code)`
+ * and perform a status lookup before retrying.
  */
 export class HTLCError extends Error {
   public readonly code: HTLCErrorCode;
   public readonly retryable: boolean;
+  /** Canonical retryability classification for `code`. */
+  public readonly retryability: HTLCRetryability;
   /** Optional lower-level cause (chain SDK error, network error, etc.). */
   public readonly cause?: unknown;
   /** Orchestration metadata — populated by the Soroban orchestration layer. */
@@ -122,7 +187,8 @@ export class HTLCError extends Error {
     super(opts.message);
     this.name = "HTLCError";
     this.code = opts.code;
-    this.retryable = opts.retryable ?? false;
+    this.retryability = getHTLCRetryability(opts.code);
+    this.retryable = opts.retryable ?? this.retryability === "retry_safe";
     this.cause = opts.cause;
     this.submissionMeta = opts.submissionMeta;
   }
@@ -146,7 +212,13 @@ export interface IHTLCClient<TCreateInput = unknown, TSigner = unknown> {
   /**
    * Lock funds on-chain for an HTLC swap.
    *
-   * @throws {HTLCError} with code `wallet_unavailable`, `simulation_failed`, or `tx_rejected`
+   * @throws {HTLCError} with stable codes `wallet_unavailable`,
+   *   `wallet_rejected`, `rpc_timeout`, `simulation_failed`, `tx_rejected`,
+   *   `tx_unconfirmed`, `insufficient_allowance`, `resolver_not_authorised`,
+   *   `safety_deposit_too_small`, `unsupported_operation`, or `chain_error`.
+   *   See `HTLC_ERROR_RETRYABILITY` for the retryability contract: only
+   *   `retry_safe` codes may be retried blindly; `requires_status_lookup`
+   *   codes (including `tx_unconfirmed`) require an on-chain status check.
    */
   createOrder(input: TCreateInput, signer?: TSigner): Promise<HTLCCreateResult>;
 
@@ -162,7 +234,10 @@ export interface IHTLCClient<TCreateInput = unknown, TSigner = unknown> {
    * @param signer    Chain-specific signer (omit for EVM clients that
    *                  already hold a walletClient).
    *
-   * @throws {HTLCError} with code `invalid_preimage`, `order_not_found`, or `tx_rejected`
+   * @throws {HTLCError} with stable codes `invalid_preimage`,
+   *   `order_not_found`, `wallet_rejected`, `rpc_timeout`, `tx_rejected`,
+   *   `tx_unconfirmed`, `unsupported_operation`, or `chain_error`.
+   *   See `HTLC_ERROR_RETRYABILITY` for the retryability contract.
    */
   claimOrder(orderId: string, preimage: `0x${string}`, signer?: TSigner): Promise<HTLCTxResult>;
 
@@ -179,7 +254,10 @@ export interface IHTLCClient<TCreateInput = unknown, TSigner = unknown> {
    * @param orderId  Chain-canonical order identifier.
    * @param signer   Chain-specific signer (omit for EVM clients).
    *
-   * @throws {HTLCError} with code `timelock_not_expired`, `order_not_found`, or `tx_rejected`
+   * @throws {HTLCError} with stable codes `timelock_not_expired`,
+   *   `order_not_found`, `wallet_rejected`, `rpc_timeout`, `tx_rejected`,
+   *   `tx_unconfirmed`, `unsupported_operation`, or `chain_error`.
+   *   See `HTLC_ERROR_RETRYABILITY` for the retryability contract.
    */
   refundOrder(orderId: string, signer?: TSigner): Promise<HTLCTxResult>;
 }

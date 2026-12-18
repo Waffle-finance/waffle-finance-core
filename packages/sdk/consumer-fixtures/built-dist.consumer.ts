@@ -134,6 +134,62 @@ import {
   validateRpcUrl,
 } from "@wafflefinance/sdk/config-validation";
 
+// ── ./errors ──────────────────────────────────────────────────────────────────
+import {
+  SdkError,
+  SdkErrorCode,
+} from "@wafflefinance/sdk/errors";
+import type { SdkErrorDetails } from "@wafflefinance/sdk/errors";
+
+// ── ./stellar ─────────────────────────────────────────────────────────────────
+import {
+  StellarClient,
+} from "@wafflefinance/sdk/stellar";
+import type {
+  StellarClientOptions,
+  StellarAccountBalance,
+} from "@wafflefinance/sdk/stellar";
+
+// ── ./ethereum ────────────────────────────────────────────────────────────────
+import {
+  EthereumClient,
+} from "@wafflefinance/sdk/ethereum";
+import type {
+  EthereumClientOptions,
+  EthereumTxReceipt,
+} from "@wafflefinance/sdk/ethereum";
+
+// ── ./resolver ────────────────────────────────────────────────────────────────
+import {
+  ResolverClient,
+} from "@wafflefinance/sdk/resolver";
+import type {
+  ResolverClientOptions,
+  ResolverQuote,
+} from "@wafflefinance/sdk/resolver";
+
+// ── ./relayer ─────────────────────────────────────────────────────────────────
+import {
+  RelayerClient,
+} from "@wafflefinance/sdk/relayer";
+import type {
+  RelayerClientOptions,
+  RelayerOrder,
+} from "@wafflefinance/sdk/relayer";
+
+// ── ./utils ───────────────────────────────────────────────────────────────────
+import {
+  sleep,
+  withRetry,
+} from "@wafflefinance/sdk/utils";
+import type { RetryOptions } from "@wafflefinance/sdk/utils";
+
+// ── ./version ─────────────────────────────────────────────────────────────────
+import {
+  SDK_VERSION,
+} from "@wafflefinance/sdk/version";
+=======
+
 // ─────────────────────────────────────────────────────────────────────────────
 // Runtime type assertions — these confirm that the imported values have the
 // expected shapes at the TypeScript level, not just that they imported.
@@ -195,5 +251,46 @@ void _url;
 // Confirm the cross-subpath imports are consistent types.
 const _sm: typeof ORDER_STATUS_TRANSITIONS = TRANSITIONS_SM;
 void _sm;
+
+// Error surface.
+const _errCode: SdkErrorCode = SdkErrorCode.UNKNOWN;
+const _errDetails: SdkErrorDetails = {};
+const _err = new SdkError("boom", _errCode, _errDetails);
+void _err;
+
+// Client surfaces.
+const _stellarOpts: StellarClientOptions = { rpcUrl: "https://horizon.example.com" };
+const _stellar = new StellarClient(_stellarOpts);
+void _stellar;
+const _stellarBalance: StellarAccountBalance | undefined = undefined;
+void _stellarBalance;
+
+const _ethOpts: EthereumClientOptions = { rpcUrl: "https://rpc.example.com" };
+const _ethClient = new EthereumClient(_ethOpts);
+void _ethClient;
+const _ethReceipt: EthereumTxReceipt | undefined = undefined;
+void _ethReceipt;
+
+const _resolverOpts: ResolverClientOptions = { baseUrl: "http://localhost:3002" };
+const _resolver = new ResolverClient(_resolverOpts);
+void _resolver;
+const _quote: ResolverQuote | undefined = undefined;
+void _quote;
+
+const _relayerOpts: RelayerClientOptions = { baseUrl: "http://localhost:3003" };
+const _relayer = new RelayerClient(_relayerOpts);
+void _relayer;
+const _relayerOrder: RelayerOrder | undefined = undefined;
+void _relayerOrder;
+
+// Utils surface.
+const _retryOpts: RetryOptions = { retries: 1 };
+const _slept: Promise<void> = sleep(0);
+const _retried: Promise<unknown> = withRetry(async () => 1, _retryOpts);
+void _slept; void _retried;
+
+// Version surface.
+const _version: string = SDK_VERSION;
+void _version;
 
 export {};

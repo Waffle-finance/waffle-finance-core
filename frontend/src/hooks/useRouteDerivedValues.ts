@@ -19,6 +19,11 @@
 
 import { useMemo } from 'react';
 import { validateRouteWallets } from '../utils/validation';
+import { formatAmount } from '../lib/formatAmount';
+import {
+  resolveAssetStrict,
+  type StrictAssetResolution,
+} from '../lib/assetNormalization';
 
 export type BridgeDirection =
   | 'eth_to_xlm'
@@ -78,6 +83,43 @@ export interface UseRouteDerivedValuesResult {
   unsupportedReasonsByRoute: Partial<Record<BridgeDirection, string>>;
 }
 
+/**
+ * Strictly resolves the asset pair backing a bridge direction.
+ *
+ * Transaction flows must never silently fall back to a native asset when a
+ * token or chain is unsupported, so resolution failures are surfaced as a
+ * typed error instead of a substituted asset.
+ */
+export function resolveRouteTokensStrict(
+  direction: BridgeDirection,
+): StrictAssetResolution<{ from: BridgeToken; to: BridgeToken }> {
+  const pair = BRIDGE_DIRECTION_MAP[direction];
+  if (!pair) {
+    return {
+      ok: false,
+      error: {
+        code: 'UNSUPPORTED_ASSET',
+        message: `Unsupported bridge direction: ${String(direction)}`,
+        asset: String(direction),
+      },
+    };
+  }
+
+  const from = resolveAssetStrict(pair.from.chain, pair.from.symbol);
+  if (!from.ok) return from;
+
+  const to = resolveAssetStrict(pair.to.chain, pair.to.symbol);
+  if (!to.ok) return to;
+
+  return {
+    ok: true,
+    asset: {
+      from: { ...pair.from, chain: from.asset.chain },
+      to: { ...pair.to, chain: to.asset.chain },
+    },
+  };
+}
+
 function deriveEstimatedAmount(
   amount: string,
   direction: BridgeDirection,
@@ -88,8 +130,11 @@ function deriveEstimatedAmount(
   const { ethUsd, xlmUsd, solUsd } = prices;
   if (!ethUsd || !xlmUsd || !solUsd) return '';
 
-  const from = BRIDGE_DIRECTION_MAP[direction].from.symbol;
-  const to   = BRIDGE_DIRECTION_MAP[direction].to.symbol;
+  const resolved = resolveRouteTokensStrict(direction);
+  if (!resolved.ok) return '';
+
+  const from = resolved.asset.from.symbol;
+  const to   = resolved.asset.to.symbol;
 
   const usdOf = (sym: string): number =>
     sym === 'ETH' ? ethUsd : sym === 'XLM' ? xlmUsd : solUsd;
@@ -98,11 +143,10 @@ function deriveEstimatedAmount(
   const toUsd   = usdOf(to);
   if (!fromUsd || !toUsd) return '';
 
-  const output   = (num * fromUsd) / toUsd;
-  // Prefer UI-friendly formatting using shared util
-  const { formatAmount } = await import('../lib/formatAmount');
-  const asset = to === 'ETH' ? (await import('../lib/assetNormalization')).getNativeAsset('ethereum') : to === 'SOL' ? (await import('../lib/assetNormalization')).getNativeAsset('solana') : (await import('../lib/assetNormalization')).getNativeAsset('stellar');
-  return formatAmount(output, asset, { showSymbol: false });
+  const output = (num * fromUsd) / toUsd;
+  const toAsset = resolveAssetStrict(resolved.asset.to.chain, to);
+  if (!toAsset.ok) return '';
+  return formatAmount(output, toAsset.asset, { showSymbol: false });
 }
 
 export function useRouteDerivedValues({
@@ -113,10 +157,12 @@ export function useRouteDerivedValues({
   solanaAddress,
   prices,
 }: UseRouteDerivedValuesParams): UseRouteDerivedValuesResult {
-  const { from: fromToken, to: toToken } = useMemo(
-    () => BRIDGE_DIRECTION_MAP[direction],
-    [direction],
-  );
+  const { from: fromToken, to: toToken } = useMemo(() => {
+    const resolved = resolveRouteTokensStrict(direction);
+    // Fall back to the static pair only for display; order construction uses
+    // resolveRouteTokensStrict directly and never substitutes assets.
+    return resolved.ok ? resolved.asset : BRIDGE_DIRECTION_MAP[direction];
+  }, [direction]);
 
   const walletsReady = useMemo(
     () => validateRouteWallets(direction, ethAddress, stellarAddress, solanaAddress).isValid,
@@ -126,6 +172,11 @@ export function useRouteDerivedValues({
   const unsupportedReasonsByRoute = useMemo(() => {
     const out: Partial<Record<BridgeDirection, string>> = {};
     for (const route of BRIDGE_ROUTE_OPTIONS) {
+      const resolved = resolveRouteTokensStrict(route);
+      if (!resolved.ok) {
+        out[route] = resolved.error.message;
+        continue;
+      }
       const r = validateRouteWallets(route, ethAddress, stellarAddress, solanaAddress);
       if (!r.isValid) out[route] = r.message;
     }
