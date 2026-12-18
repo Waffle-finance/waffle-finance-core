@@ -80,12 +80,69 @@ function sorobanConfig(): SorobanDevnetConfig | null {
   };
 }
 
+// ── Solana devnet-only validation (issue #1048) ───────────────────────────────
+//
+// The Solana suite is gated behind BOTH RUN_DEVNET_E2E=true and
+// RUN_SOLANA_DEVNET_E2E=true so that a generic devnet run never spends SOL or
+// touches a funded wallet by accident.  Every RPC and wallet input is validated
+// to target devnet only; failures name variable names and safe hostnames only.
+
+const SOLANA_DEVNET_ENABLED = process.env.RUN_SOLANA_DEVNET_E2E === "true";
+
+// Hosts that are unambiguously Solana devnet.  Anything else (mainnet-beta,
+// testnet, custom validators) is rejected before any network call is made.
+const SOLANA_DEVNET_HOSTS = [
+  "api.devnet.solana.com",
+  "devnet.helius-rpc.com",
+  "rpc.ankr.com", // path must contain /solana/devnet
+] as const;
+
+function assertSolanaDevnetRpc(rpcUrl: string): void {
+  let url: URL;
+  try {
+    url = new URL(rpcUrl);
+  } catch {
+    throw new Error("DEVNET_SOLANA_RPC_URL is not a valid URL (value not printed).");
+  }
+  if (url.protocol !== "https:") {
+    throw new Error(
+      `DEVNET_SOLANA_RPC_URL must use https (got scheme "${url.protocol}"). ` +
+      `Refusing to send a funded wallet to an insecure endpoint.`,
+    );
+  }
+  const host = url.hostname.toLowerCase();
+  const isDevnetHost =
+    SOLANA_DEVNET_HOSTS.includes(host as (typeof SOLANA_DEVNET_HOSTS)[number]) &&
+    (host !== "rpc.ankr.com" || url.pathname.toLowerCase().includes("/solana/devnet"));
+  if (!isDevnetHost) {
+    throw new Error(
+      `DEVNET_SOLANA_RPC_URL host "${host}" is not a recognised Solana devnet endpoint. ` +
+      `Allowed: ${SOLANA_DEVNET_HOSTS.join(", ")}. ` +
+      `This suite refuses to run against mainnet-beta or testnet.`,
+    );
+  }
+}
+
+function assertSolanaDevnetWallet(secretKey: string): void {
+  // base-58 keypair secret: 64 bytes encoded is ~88 chars.  We only check shape
+  // here — the decoded key is never logged or echoed in error messages.
+  if (!/^[1-9A-HJ-NP-Za-km-z]{80,100}$/.test(secretKey)) {
+    throw new Error(
+      "DEVNET_SOLANA_SECRET_KEY is not a base-58 encoded 64-byte keypair secret " +
+      "(value not printed).",
+    );
+  }
+}
+
 function solanaConfig(): SolanaDevnetConfig | null {
   const secretKey  = process.env.DEVNET_SOLANA_SECRET_KEY;
   const programId  = process.env.DEVNET_SOLANA_PROGRAM_ID;
   if (!secretKey || !programId) return null;
+  const rpcUrl = process.env.DEVNET_SOLANA_RPC_URL ?? SOLANA_RPC_DEFAULT;
+  assertSolanaDevnetRpc(rpcUrl);
+  assertSolanaDevnetWallet(secretKey);
   return {
-    rpcUrl:    process.env.DEVNET_SOLANA_RPC_URL ?? SOLANA_RPC_DEFAULT,
+    rpcUrl,
     secretKey,
     programId,
     amount:    process.env.DEVNET_SOLANA_AMOUNT
@@ -251,6 +308,22 @@ export function devnetPreflightReport(): { enabled: boolean; missing: string[] }
   return { enabled: true, missing };
 }
 
+// Cleanup guidance for incomplete Solana devnet runs (issue #1048).
+//
+// If a run is interrupted (timeout, Ctrl-C, CI cancellation) after createOrder
+// but before claim/refund, the order's lamports remain locked until its
+// timelock expires.  Because the timelock is short (TIMELOCK_SECONDS), the
+// funds are recoverable by re-running the refund test, or by calling
+// `refundOrder(id)` from a script once the deadline has passed.  No key
+// material is ever written to disk or logs; only order IDs and transaction
+// signatures are recorded, which are safe to paste into a block explorer.
+export const SOLANA_DEVNET_CLEANUP_GUIDANCE = [
+  "Incomplete Solana devnet runs leave a disposable order locked until its timelock expires.",
+  `Timelock is ${TIMELOCK_SECONDS}s; re-run the refund test or call refundOrder(id) after the deadline.`,
+  "Only order IDs and transaction signatures are logged — never key material.",
+  "Set RUN_SOLANA_DEVNET_E2E=true (in addition to RUN_DEVNET_E2E=true) to opt in.",
+].join(" ");
+
 describe("devnet preflight", () => {
   it("stays skipped unless RUN_DEVNET_E2E=true", () => {
     if (!DEVNET_ENABLED) return; // opt-in flag absent → devnet suites skip below
@@ -264,6 +337,15 @@ describe("devnet preflight", () => {
         `(Values are never printed here.)`,
       );
     }
+  });
+
+  it("Solana devnet suite requires RUN_SOLANA_DEVNET_E2E=true and devnet-only inputs", () => {
+    if (!DEVNET_ENABLED || !SOLANA_DEVNET_ENABLED) return;
+    // solanaConfig() already validated RPC host and wallet shape at import time;
+    // reaching here means the inputs are devnet-only.
+    expect(SOLANA_CFG).not.toBeNull();
+    // eslint-disable-next-line no-console
+    console.info(`[solana-devnet] cleanup guidance: ${SOLANA_DEVNET_CLEANUP_GUIDANCE}`);
   });
 });
 
@@ -306,7 +388,7 @@ describe.skipIf(!DEVNET_ENABLED || !SOROBAN_CFG)("SorobanHtlcDevnet", () => {
 // ── Solana (devnet) ───────────────────────────────────────────────────────────
 
 const SOLANA_CFG = solanaConfig();
-describe.skipIf(!DEVNET_ENABLED || !SOLANA_CFG)("SolanaHtlcDevnet", () => {
+describe.skipIf(!DEVNET_ENABLED || !SOLANA_DEVNET_ENABLED || !SOLANA_CFG)("SolanaHtlcDevnet", () => {
   devnetScenarios("Solana devnet", () => new SolanaHtlcDevnet(SOLANA_CFG!));
 
   it(
@@ -319,6 +401,75 @@ describe.skipIf(!DEVNET_ENABLED || !SOLANA_CFG)("SolanaHtlcDevnet", () => {
       expect((await chain.getOrder(id)).status).toBe("Claimed");
     },
     90_000,
+  );
+
+  // ── Disposable order: settle + refund path (issue #1048) ────────────────────
+  //
+  // Records transaction signatures (never key material) so a failed run can be
+  // inspected on a block explorer.  A short timelock keeps the refund path
+  // reachable within a single CI job; the order is disposable and its lamports
+  // are returned to the signer on refund.
+
+  it(
+    "settles a disposable order and reports its signature and final state",
+    async () => {
+      const chain  = new SolanaHtlcDevnet(SOLANA_CFG!);
+      const secret = generateSecret();
+      const id     = await chain.createOrder({
+        hashlock:        secret.sha256,
+        timelockSeconds: TIMELOCK_SECONDS,
+      });
+      const funded = await chain.getOrder(id);
+      expect(funded.status).toBe("Funded");
+
+      await chain.claimOrder(id, secret.preimage);
+      const settled = await chain.getOrder(id);
+      expect(settled.status).toBe("Claimed");
+      expect(settled.finalisedAt).toBeGreaterThan(0);
+
+      // Signature is safe to log; the preimage and keypair are not.
+      const sig = (settled as { txSignature?: string }).txSignature;
+      if (sig) {
+        // eslint-disable-next-line no-console
+        console.info(`[solana-devnet] settle order=${id} signature=${sig} state=${settled.status}`);
+      }
+    },
+    120_000,
+  );
+
+  it(
+    "refunds a disposable order after its timelock expires",
+    async () => {
+      const chain  = new SolanaHtlcDevnet(SOLANA_CFG!);
+      const secret = generateSecret();
+      // Shortest timelock the program allows; advanceTime is a no-op on devnet,
+      // so the refund path is exercised against the real clock.
+      const id     = await chain.createOrder({
+        hashlock:        secret.sha256,
+        timelockSeconds: TIMELOCK_SECONDS,
+      });
+      expect((await chain.getOrder(id)).status).toBe("Funded");
+
+      // Wait out the timelock (bounded by the test timeout below).
+      const deadline = Date.now() + (TIMELOCK_SECONDS + 30) * 1000;
+      while (Date.now() < deadline) {
+        const order = await chain.getOrder(id);
+        if (order.status !== "Funded") break;
+        await new Promise((r) => setTimeout(r, 5_000));
+      }
+
+      await chain.refundOrder(id);
+      const refunded = await chain.getOrder(id);
+      expect(refunded.status).toBe("Refunded");
+      expect(refunded.finalisedAt).toBeGreaterThan(0);
+
+      const sig = (refunded as { txSignature?: string }).txSignature;
+      if (sig) {
+        // eslint-disable-next-line no-console
+        console.info(`[solana-devnet] refund order=${id} signature=${sig} state=${refunded.status}`);
+      }
+    },
+    (TIMELOCK_SECONDS + 120) * 1000,
   );
 });
 
@@ -350,7 +501,7 @@ describe.skipIf(!DEVNET_ENABLED || !EVM_CFG || !SOROBAN_CFG)(
 
 // ── Cross-chain devnet round-trip (EVM ↔ Solana) ─────────────────────────────
 
-describe.skipIf(!DEVNET_ENABLED || !EVM_CFG || !SOLANA_CFG)(
+describe.skipIf(!DEVNET_ENABLED || !SOLANA_DEVNET_ENABLED || !EVM_CFG || !SOLANA_CFG)(
   "Cross-chain devnet round-trip — EVM ↔ Solana",
   () => {
     it(

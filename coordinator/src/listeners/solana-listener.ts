@@ -7,6 +7,8 @@ import { runWithContext } from "../request-context.js";
 import {
   observeListenerEventProcessing,
   recordListenerProgress,
+  recordSolanaRateLimitResponse,
+  recordSolanaReplayLag,
   workflowDispatchDecisions,
 } from '../metrics.js';
 import { isSolanaPlaceholder } from '../config.js';
@@ -49,6 +51,45 @@ const PROCESSED_SLOT_INDEX_MAX_AGE = 200;
 const DEDUP_CACHE_MAX = 10_000;
 
 /**
+ * Bounded retry policy for Solana RPC rate-limit (429) responses.
+ * Retries are capped in both attempt count and delay so a temporary quota
+ * response can never turn into an unbounded request burst.
+ */
+const RATE_LIMIT_MAX_RETRIES = 3;
+const RATE_LIMIT_BASE_DELAY_MS = 250;
+const RATE_LIMIT_MAX_DELAY_MS = 5_000;
+
+/** Extracts a retry-after delay (ms) from an RPC error, if the provider gave one. */
+function extractRetryAfterMs(err: unknown): number | undefined {
+  const candidates: unknown[] = [
+    (err as { retryAfterMs?: unknown } | null)?.retryAfterMs,
+    (err as { retry_after?: unknown } | null)?.retry_after,
+    (err as { retryAfter?: unknown } | null)?.retryAfter,
+    (err as { data?: { retryAfter?: unknown } } | null)?.data?.retryAfter,
+    (err as { response?: { headers?: Record<string, unknown> } } | null)?.response?.headers?.['retry-after'],
+    (err as { headers?: Record<string, unknown> } | null)?.headers?.['retry-after'],
+  ];
+  for (const raw of candidates) {
+    if (raw === undefined || raw === null) continue;
+    const num = typeof raw === 'number' ? raw : Number(raw);
+    if (Number.isFinite(num) && num >= 0) {
+      // Heuristic: values below 1000 are treated as seconds (HTTP header style).
+      return num < 1000 ? num * 1000 : num;
+    }
+  }
+  return undefined;
+}
+
+/** Returns true when an RPC error represents a provider rate-limit response. */
+function isRateLimitError(err: unknown): boolean {
+  if (!err) return false;
+  const e = err as { status?: unknown; code?: unknown; message?: unknown; response?: { status?: unknown } };
+  if (e.status === 429 || e.code === 429 || e.response?.status === 429) return true;
+  const msg = typeof e.message === 'string' ? e.message.toLowerCase() : '';
+  return msg.includes('429') || msg.includes('too many requests') || msg.includes('rate limit');
+}
+
+/**
  * Polls the Solana RPC for HTLC program logs and feeds order events into
  * the OrderService with full reorg/fork awareness.
  *
@@ -77,6 +118,10 @@ export class SolanaListener {
   private stopped = false;
   private startingOrStarted = false;
   private timeoutId: ReturnType<typeof setTimeout> | undefined;
+  /** Pending retry timer, cleared on stop() so cancellation halts retries. */
+  private retryTimeoutId: ReturnType<typeof setTimeout> | undefined;
+  /** Abort signal used to cancel in-flight retry waits. */
+  private readonly abortController = new AbortController();
 
   /** Last confirmed slot we observed — used to detect regressions. */
   private lastSlot = 0;
@@ -131,9 +176,14 @@ export class SolanaListener {
 
   stop(): void {
     this.stopped = true;
+    this.abortController.abort();
     if (this.timeoutId !== undefined) {
       clearTimeout(this.timeoutId);
       this.timeoutId = undefined;
+    }
+    if (this.retryTimeoutId !== undefined) {
+      clearTimeout(this.retryTimeoutId);
+      this.retryTimeoutId = undefined;
     }
   }
 
@@ -161,12 +211,81 @@ export class SolanaListener {
       try {
         await this.poll(programPk);
       } catch (err) {
+        if (isRateLimitError(err)) {
+          // Rate-limit failure: checkpoint state (lastSlot / pendingSlots) is
+          // left untouched so recovery resumes from the last durable checkpoint.
+          recordSolanaRateLimitResponse('poll');
+          const delayMs = this.computeRateLimitDelay(err, 0);
+          this.log.warn(
+            { err, delayMs },
+            'Solana RPC rate-limited during poll — backing off without advancing cursor'
+          );
+          await this.sleep(delayMs);
+          continue;
+        }
         this.log.warn({ err }, 'Solana poll failed');
       }
 
-      await new Promise<void>(r => {
-        this.timeoutId = setTimeout(r, this.cfg.pollIntervalMs);
-      });
+      if (this.stopped) break;
+      await this.sleep(this.cfg.pollIntervalMs);
+    }
+  }
+
+  /** Bounded backoff delay for a rate-limit response, honoring retry-after. */
+  private computeRateLimitDelay(err: unknown, attempt: number): number {
+    const retryAfter = extractRetryAfterMs(err);
+    if (retryAfter !== undefined) {
+      return Math.min(retryAfter, RATE_LIMIT_MAX_DELAY_MS);
+    }
+    const exponential = RATE_LIMIT_BASE_DELAY_MS * 2 ** attempt;
+    return Math.min(exponential, RATE_LIMIT_MAX_DELAY_MS);
+  }
+
+  /** Cancellable sleep used for poll intervals and rate-limit backoff. */
+  private sleep(ms: number): Promise<void> {
+    if (this.stopped) return Promise.resolve();
+    return new Promise<void>((resolve) => {
+      const onAbort = () => {
+        if (this.retryTimeoutId !== undefined) {
+          clearTimeout(this.retryTimeoutId);
+          this.retryTimeoutId = undefined;
+        }
+        resolve();
+      };
+      this.abortController.signal.addEventListener('abort', onAbort, { once: true });
+      this.retryTimeoutId = setTimeout(() => {
+        this.abortController.signal.removeEventListener('abort', onAbort);
+        this.retryTimeoutId = undefined;
+        resolve();
+      }, ms);
+    });
+  }
+
+  /**
+   * Runs an RPC call with bounded 429/retry-after retry handling.
+   * Retries are capped at RATE_LIMIT_MAX_RETRIES and stop immediately on
+   * cancellation.  On exhaustion the last error is rethrown so the caller
+   * can leave checkpoint state unchanged.
+   */
+  private async withRateLimitRetry<T>(label: string, fn: () => Promise<T>): Promise<T> {
+    let attempt = 0;
+    for (;;) {
+      try {
+        return await fn();
+      } catch (err) {
+        if (!isRateLimitError(err) || attempt >= RATE_LIMIT_MAX_RETRIES || this.stopped) {
+          throw err;
+        }
+        recordSolanaRateLimitResponse(label);
+        const delayMs = this.computeRateLimitDelay(err, attempt);
+        attempt += 1;
+        this.log.warn(
+          { label, attempt, delayMs },
+          'Solana RPC rate-limited — retrying after bounded backoff'
+        );
+        await this.sleep(delayMs);
+        if (this.stopped) throw err;
+      }
     }
   }
 
@@ -177,8 +296,12 @@ export class SolanaListener {
     // All RPC calls are routed through the provider so a degraded primary
     // endpoint transparently falls back to a configured secondary (#713).
     const [finalizedSlot, confirmedSlot] = await Promise.all([
-      this.rpcProvider.withFallback(conn => conn.getSlot('finalized'), 'getSlot(finalized)'),
-      this.rpcProvider.withFallback(conn => conn.getSlot('confirmed'), 'getSlot(confirmed)'),
+      this.withRateLimitRetry('getSlot(finalized)', () =>
+        this.rpcProvider.withFallback(conn => conn.getSlot('finalized'), 'getSlot(finalized)')
+      ),
+      this.withRateLimitRetry('getSlot(confirmed)', () =>
+        this.rpcProvider.withFallback(conn => conn.getSlot('confirmed'), 'getSlot(confirmed)')
+      ),
     ]);
 
     // Report RPC provider health for degraded-mode detection.
@@ -200,9 +323,11 @@ export class SolanaListener {
     }
 
     // --- Step c: fetch new signatures at `confirmed` and queue them --------
-    const sigs = await this.rpcProvider.withFallback(
-      conn => conn.getSignaturesForAddress(programPk, { limit: 50 }),
-      'getSignaturesForAddress'
+    const sigs = await this.withRateLimitRetry('getSignaturesForAddress', () =>
+      this.rpcProvider.withFallback(
+        conn => conn.getSignaturesForAddress(programPk, { limit: 50 }),
+        'getSignaturesForAddress'
+      )
     );
 
     for (const sigInfo of sigs) {
@@ -258,13 +383,15 @@ export class SolanaListener {
 
         let tx;
         try {
-          tx = await this.rpcProvider.withFallback(
-            (conn) =>
-              conn.getParsedTransaction(sig, {
-                commitment: "confirmed",
-                maxSupportedTransactionVersion: 0,
-              }),
-            `getParsedTransaction(${sig.slice(0, 8)}…)`
+          tx = await this.withRateLimitRetry(`getParsedTransaction(${sig.slice(0, 8)}…)`, () =>
+            this.rpcProvider.withFallback(
+              (conn) =>
+                conn.getParsedTransaction(sig, {
+                  commitment: "confirmed",
+                  maxSupportedTransactionVersion: 0,
+                }),
+              `getParsedTransaction(${sig.slice(0, 8)}…)`
+            )
           );
         } catch (txErr) {
           this.log.warn({ sig, err: txErr }, "failed to fetch finalized Solana transaction; keeping it queued");
@@ -313,6 +440,7 @@ export class SolanaListener {
     }
 
     recordListenerProgress('solana', this.lastSlot, confirmedSlot);
+    recordSolanaReplayLag(Math.max(0, confirmedSlot - this.lastSlot));
     observeListenerEventProcessing('solana', 'poll', startedAt);
   }
 
