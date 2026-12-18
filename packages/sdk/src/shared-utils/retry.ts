@@ -3,6 +3,18 @@
  *
  * This module consolidates retry logic used across packages to ensure
  * consistent behavior and reduce maintenance cost.
+ *
+ * Retryability contract for SDK transaction failures:
+ * - `retry_safe` errors (e.g. RPC timeouts, transient network failures) may be
+ *   retried directly.
+ * - `requires_status_lookup` errors (ambiguous outcomes such as a submitted but
+ *   unconfirmed transaction) must NOT be retried blindly; callers must first
+ *   look up the transaction status before deciding to resubmit.
+ * - `terminal_user_error` errors (e.g. wallet rejection, contract rejection)
+ *   are not retryable and should be surfaced to the user.
+ *
+ * Use {@link isRetrySafeError} inside a `RetryPolicy.shouldRetry` callback to
+ * enforce this contract consistently across chain adapters.
  */
 
 export interface RetryPolicy {
@@ -171,6 +183,38 @@ function validateRetryPolicy(policy: {
   if (jitterMs < 0) {
     throw new RangeError(`jitterMs must be non-negative, got ${jitterMs}`);
   }
+}
+
+/**
+ * Retryability classification for SDK transaction failures.
+ */
+export type RetryabilityClass =
+  | "retry_safe"
+  | "requires_status_lookup"
+  | "terminal_user_error";
+
+/**
+ * Minimal shape of an HTLCError-like error carrying a retryability class.
+ */
+export interface RetryabilityCarrier {
+  retryability?: RetryabilityClass;
+  code?: string;
+}
+
+/**
+ * Determine whether an error is safe to retry without a status check.
+ *
+ * Returns `true` only for errors classified as `retry_safe`. Returns `false`
+ * for `terminal_user_error` and `requires_status_lookup` errors, forcing a
+ * status lookup before any retry for ambiguous transaction outcomes. Unknown
+ * errors are treated as not retry-safe.
+ */
+export function isRetrySafeError(err: unknown): boolean {
+  if (err === null || typeof err !== "object") {
+    return false;
+  }
+  const retryability = (err as RetryabilityCarrier).retryability;
+  return retryability === "retry_safe";
 }
 
 /**

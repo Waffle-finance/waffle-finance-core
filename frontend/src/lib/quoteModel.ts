@@ -21,6 +21,75 @@ export interface AssetIdentity {
   decimals: number;
 }
 
+/**
+ * Strict asset resolution result (issue #1054).
+ *
+ * Transaction flows must never fall back to a native asset when a token or
+ * route is unsupported. Callers that construct orders must use this result
+ * type and refuse to proceed on the `unsupported` branch.
+ */
+export type StrictAssetResolution =
+  | { ok: true; asset: AssetIdentity; resolvedChain: SupportedChain }
+  | { ok: false; error: UnsupportedAssetError };
+
+export interface UnsupportedAssetError {
+  code: 'unsupported_asset';
+  chain: SupportedChain;
+  symbol: string;
+  message: string;
+}
+
+export function unsupportedAssetError(
+  chain: SupportedChain,
+  symbol: string,
+  message = `Asset ${symbol} is not supported on ${chain}.`,
+): UnsupportedAssetError {
+  return { code: 'unsupported_asset', chain, symbol, message };
+}
+
+const SUPPORTED_CHAINS: readonly SupportedChain[] = ['ethereum', 'stellar', 'solana'];
+
+export function isSupportedChain(chain: unknown): chain is SupportedChain {
+  return typeof chain === 'string' && (SUPPORTED_CHAINS as readonly string[]).includes(chain);
+}
+
+/**
+ * Strictly resolve an asset identity for transaction construction. Unlike the
+ * lenient read-path helpers, this never substitutes a native asset: an unknown
+ * chain, empty symbol, or invalid decimals yields a typed error.
+ */
+export function resolveAssetStrict(
+  candidate: Partial<AssetIdentity> | null | undefined,
+): StrictAssetResolution {
+  const chain = candidate?.chain;
+  const symbol = candidate?.symbol;
+  if (!isSupportedChain(chain)) {
+    return {
+      ok: false,
+      error: unsupportedAssetError(
+        (chain as SupportedChain) ?? 'ethereum',
+        typeof symbol === 'string' ? symbol : '',
+        'Unsupported or missing chain for asset resolution.',
+      ),
+    };
+  }
+  if (typeof symbol !== 'string' || symbol.trim() === '') {
+    return { ok: false, error: unsupportedAssetError(chain, '', 'Missing asset symbol.') };
+  }
+  const decimals = candidate?.decimals;
+  if (typeof decimals !== 'number' || !Number.isInteger(decimals) || decimals < 0) {
+    return {
+      ok: false,
+      error: unsupportedAssetError(chain, symbol, `Invalid decimals for asset ${symbol} on ${chain}.`),
+    };
+  }
+  return {
+    ok: true,
+    asset: { chain, symbol, decimals },
+    resolvedChain: chain,
+  };
+}
+
 export interface BridgeQuote {
   srcChain: SupportedChain;
   dstChain: SupportedChain;
@@ -71,7 +140,12 @@ export function createQuote(params: {
   };
 }
 
-export type QuoteInvalidReason = 'expired' | 'chain_mismatch' | 'amount_mismatch' | 'missing';
+export type QuoteInvalidReason =
+  | 'expired'
+  | 'chain_mismatch'
+  | 'amount_mismatch'
+  | 'missing'
+  | 'unsupported_asset';
 
 export interface QuoteValidationResult {
   valid: boolean;
@@ -96,6 +170,17 @@ export function validateQuote(
   }
   if (quote.fromAmount !== currentAmount) {
     return { valid: false, reason: 'amount_mismatch', message: 'Amount changed since the quote was generated. Please wait for the rate to update.' };
+  }
+  const fromResolution = resolveAssetStrict(quote.fromAsset);
+  if (!fromResolution.ok) {
+    return { valid: false, reason: 'unsupported_asset', message: fromResolution.error.message };
+  }
+  const toResolution = resolveAssetStrict(quote.toAsset);
+  if (!toResolution.ok) {
+    return { valid: false, reason: 'unsupported_asset', message: toResolution.error.message };
+  }
+  if (fromResolution.resolvedChain !== quote.srcChain || toResolution.resolvedChain !== quote.dstChain) {
+    return { valid: false, reason: 'unsupported_asset', message: 'Quote assets do not match the quoted route.' };
   }
   return { valid: true };
 }
@@ -122,7 +207,22 @@ export function deserializeQuote(): BridgeQuote | null {
     ) {
       return null;
     }
-    return parsed as BridgeQuote;
+    if (!isSupportedChain(parsed.srcChain) || !isSupportedChain(parsed.dstChain)) {
+      return null;
+    }
+    const fromResolution = resolveAssetStrict(parsed.fromAsset);
+    const toResolution = resolveAssetStrict(parsed.toAsset);
+    if (!fromResolution.ok || !toResolution.ok) {
+      return null;
+    }
+    if (fromResolution.resolvedChain !== parsed.srcChain || toResolution.resolvedChain !== parsed.dstChain) {
+      return null;
+    }
+    return {
+      ...(parsed as BridgeQuote),
+      fromAsset: fromResolution.asset,
+      toAsset: toResolution.asset,
+    };
   } catch {
     return null;
   }
