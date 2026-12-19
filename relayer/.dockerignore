@@ -1,6 +1,15 @@
 node_modules
 dist
 event-history
+event-history/archives
+.idempotency-store
+.tx-state-store
+.settlement-failures
+.refund-ledger
+.stellar-proof-ledger
+.cursor
+test
+coverage
 *.log
 .env
 .env.*

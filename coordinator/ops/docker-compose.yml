@@ -9,8 +9,26 @@ services:
     command:
       - "--config.file=/etc/prometheus/prometheus.yml"
       - "--storage.tsdb.retention.time=7d"
+      # Size cap keeps the TSDB bounded even when scrape cardinality grows.
+      # Lower it temporarily during a disk-pressure incident (see
+      # docs/DISK_PRESSURE_RUNBOOK.md) and let compaction reclaim space.
+      - "--storage.tsdb.retention.size=8GB"
     ports:
       - "9090:9090"
+    restart: unless-stopped
+
+  # Host filesystem metrics for the host_disk_pressure alert group and the
+  # disk-pressure runbook. Mounts are read-only; the exporter writes nothing.
+  node-exporter:
+    image: prom/node-exporter:v1.8.1
+    container_name: wafflefinance_node_exporter
+    command:
+      - "--path.rootfs=/host"
+    pid: host
+    volumes:
+      - "/:/host:ro,rslave"
+    ports:
+      - "9100:9100"
     restart: unless-stopped
 
   grafana:

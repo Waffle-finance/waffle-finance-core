@@ -91,6 +91,7 @@ docker compose up -d
 | Listener lag stuck high | [RUNBOOK > ListenerLagHigh](./RUNBOOK.md#alert-listenerlaghigh) |
 | Reconciliation stale | [RUNBOOK > ReconciliationStale](./RUNBOOK.md#alert-reconciliationstale) |
 | Memory growing | [RUNBOOK > Troubleshooting](./RUNBOOK.md#memory-growing-over-time) |
+| Host disk low (`HostDiskSpace*` / `HostDiskFillingFast` alerts) | [docs/DISK_PRESSURE_RUNBOOK.md](../../docs/DISK_PRESSURE_RUNBOOK.md) — inventory, safe cleanup boundaries, remediation order |
 
 ---
 

@@ -8,3 +8,15 @@ scrape_configs:
       # Point at the coordinator. When running outside Docker, use host.docker.internal.
       - targets: ["host.docker.internal:3001"]
     metrics_path: /metrics
+
+  # Host-level metrics backing the host_disk_pressure alert group in
+  # coordinator-alerts.yml and the disk-pressure runbook signals. Requires the
+  # node-exporter service from coordinator/ops/docker-compose.yml (or a host
+  # node_exporter on port 9100). Relayer and resolver hosts: duplicate this
+  # job with labels {service: "relayer"|"resolver"} pointing at their exporters.
+  - job_name: "wafflefinance-host"
+    static_configs:
+      - targets: ["host.docker.internal:9100"]
+        labels:
+          service: host
+          component: disk
