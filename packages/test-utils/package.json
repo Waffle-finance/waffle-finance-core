@@ -6,7 +6,8 @@
   "type": "module",
   "exports": {
     "./fake-clock": "./src/fake-clock.ts",
-    "./isolation": "./src/isolation.ts"
+    "./isolation": "./src/isolation.ts",
+    "./resource-lifecycle": "./src/resource-lifecycle.ts"
   },
   "scripts": {
     "typecheck": "tsc --noEmit"

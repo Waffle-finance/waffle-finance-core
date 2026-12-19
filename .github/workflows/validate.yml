@@ -1,17 +1,19 @@
 name: Repository Validation
 
 # Runs the full pnpm validate suite on every push to main and every pull
-# request.  The suite covers four dependency-free quality gates:
+# request.  The suite covers these quality gates:
 #
-#   validate:manifests — workspace package-manifest contracts
-#   validate:deps      — cross-package dependency version alignment
-#   validate:docs      — relative link resolution and pnpm script references
-#   validate:health    — health route and deployment field reference drift
+#   validate:manifests      — workspace package-manifest contracts
+#   validate:deps           — cross-package dependency version alignment
+#   validate:docs           — relative link resolution and pnpm script references
+#   validate:health         — health route and deployment field reference drift
+#   validate:import-boundaries — cross-package private path import detection
+#   lockfile-integrity      — pnpm-lock.yaml consistent with workspace manifests
 #
-# Because all four validators are dependency-free Node scripts, no
-# pnpm install step is needed — this job stays fast and cannot be broken
-# by a registry outage.  Any validator that requires installed dependencies
-# is invoked through `pnpm validate` and will install as needed.
+# The manifest, deps, docs, health, and import-boundary validators are all
+# dependency-free Node scripts that run without a pnpm install step.
+# The lockfile-integrity job runs pnpm install --frozen-lockfile to prove
+# the committed lockfile exactly matches the workspace manifests.
 #
 # See docs/QUALITY_GATE.md for the full check inventory, and
 # scripts/release-checks.json for the release-check manifest.
@@ -22,6 +24,7 @@ on:
   pull_request:
 
 jobs:
+  # ── Dependency-free repository contract checks ─────────────────────────────
   validate:
     name: Validate repository contracts
     runs-on: ubuntu-latest
@@ -41,3 +44,57 @@ jobs:
       # pnpm install is needed.
       - name: Validate repository contracts (manifests, deps, docs, health)
         run: pnpm validate
+
+      # Static cross-package import boundary check — also dependency-free.
+      - name: Check cross-package import boundaries
+        run: node scripts/check-import-boundaries.mjs
+
+  # ── Lockfile integrity ─────────────────────────────────────────────────────
+  # Runs on every PR that touches manifests or the lockfile and on every push
+  # to main.  Proves that the committed pnpm-lock.yaml exactly describes the
+  # workspace manifests as of the current commit.
+  #
+  # Why this matters:
+  #   Manual package.json edits (e.g. bumping a version range) that are not
+  #   followed by `pnpm install` leave the lockfile stale.  A stale lockfile
+  #   means CI installs different versions than the developer tested with,
+  #   silently undermining reproducibility.
+  #
+  # To fix a lockfile drift:
+  #   1. Run `pnpm install` locally.
+  #   2. Commit the updated pnpm-lock.yaml alongside the manifest change.
+  lockfile-integrity:
+    name: Lockfile integrity (frozen install)
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22
+
+      - uses: pnpm/action-setup@v4
+        with:
+          # Must match package.json#packageManager so the lockfile format
+          # and resolution algorithm are identical to what developers use locally.
+          version: 8
+
+      - name: Install with frozen lockfile
+        # --frozen-lockfile: abort if pnpm-lock.yaml would need to be updated.
+        # On failure pnpm prints:
+        #   ERR_PNPM_OUTDATED_LOCKFILE: Cannot install with frozen-lockfile
+        #   because pnpm-lock.yaml is not up to date with package.json
+        #
+        # To fix: run `pnpm install` locally and commit the updated lockfile.
+        run: pnpm install --frozen-lockfile
+
+      - name: Confirm lockfile was not silently rewritten
+        # Guards against pnpm edge cases where --frozen-lockfile still rewrites
+        # the file (should not happen, but detects tooling regressions).
+        run: |
+          if ! git diff --exit-code pnpm-lock.yaml; then
+            echo "::error::pnpm-lock.yaml was modified by 'pnpm install --frozen-lockfile'."
+            echo "::error::Ensure you are using pnpm@8 (declared in package.json#packageManager)."
+            exit 1
+          fi
+          echo "✅ pnpm-lock.yaml is consistent with workspace manifests."
