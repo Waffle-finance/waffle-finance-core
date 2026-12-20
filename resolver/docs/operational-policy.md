@@ -651,3 +651,104 @@ Related configuration: restart limits are code defaults (`SupervisorOptions`
 via `RESOLVER_HEALTH_PORT` / `RESOLVER_METRICS_PORT`; polling and chain
 settings via the standard resolver config (`NETWORK_MODE`, RPC URLs, keys,
 `pollIntervalMs`, see `packages/config`).
+
+---
+
+## Fee and balance threshold units
+
+Every fee or balance threshold in the resolver configuration is denominated in
+the **chain's smallest indivisible unit**. Using the wrong unit is a silent
+misconfiguration: a threshold that looks reasonable in ETH (e.g. `1`) is
+either catastrophically large or effectively zero when applied to a Soroban
+balance denominated in stroops.
+
+### Native unit reference
+
+| Chain    | Currency | Smallest unit | Decimal places | 1 whole unit in base units |
+|----------|----------|---------------|----------------|----------------------------|
+| Ethereum | ETH      | wei           | 18             | `1_000_000_000_000_000_000` |
+| Soroban  | XLM      | stroop        | 7              | `10_000_000`               |
+| Solana   | SOL      | lamport       | 9              | `1_000_000_000`            |
+
+### Configuration rules
+
+1. **Always state the unit next to the value.** When documenting a threshold
+   in comments, runbooks, or `.env.example` files, write the unit explicitly:
+
+   ```
+   # Minimum resolver stake — denominated in WEI (1 ETH = 1e18 wei)
+   RESOLVER_ETH_MIN_STAKE=1000000000000000000
+
+   # Minimum Soroban balance — denominated in STROOPS (1 XLM = 1e7 stroops)
+   RESOLVER_SOROBAN_MIN_BALANCE=10000000
+
+   # Minimum Solana balance — denominated in LAMPORTS (1 SOL = 1e9 lamports)
+   RESOLVER_SOLANA_MIN_BALANCE=1000000000
+   ```
+
+2. **Never copy a threshold from one chain section to another** without
+   converting the value. A threshold value that is correct for Ethereum wei
+   is wrong for Soroban stroops by eleven orders of magnitude.
+
+3. **Use `parseChainNativeAmount` from `resolver/src/chain-currency.ts`** for
+   any programmatic threshold comparison. This function:
+   - Accepts both integer strings (already in base units) and decimal strings
+     (whole-unit notation, e.g. `"0.5"` for half a unit).
+   - Rejects fractional values whose precision exceeds the chain's decimal
+     count — this catches copy-paste errors that would silently truncate.
+   - Returns a `ChainNativeAmount` whose `.currency` field names the chain, so
+     a comparison between ETH amounts and XLM amounts throws
+     `CrossChainComparisonError` at runtime before any incorrect decision is made.
+
+   ```ts
+   import { parseChainNativeAmount, isAtLeast, ETH, XLM } from "./chain-currency.js";
+
+   // Correct: each threshold is explicitly paired with its chain currency
+   const ethMinBalance = parseChainNativeAmount("1000000000000000000", "ethMinBalance", ETH);
+   const sorobanMinBalance = parseChainNativeAmount("10000000", "sorobanMinBalance", XLM);
+
+   // Incorrect: this throws CrossChainComparisonError, preventing the bug
+   // isAtLeast(ethMinBalance, sorobanMinBalance); // ← throws
+   ```
+
+4. **For registry stake checks**, use `stakeWithCurrency(raw, chain)` to wrap
+   the on-chain bigint values before comparing:
+
+   ```ts
+   import { stakeWithCurrency, isAtLeast } from "./chain-currency.js";
+
+   const stake    = stakeWithCurrency(info.stake,    "ethereum");
+   const minStake = stakeWithCurrency(info.minStake, "ethereum");
+   if (!isAtLeast(stake, minStake)) {
+     // stake is below minimum — log with formatChainAmount for clarity
+   }
+   ```
+
+5. **Decimal shorthand is accepted** when the value fits within the chain's
+   precision. `"0.5"` is valid for all three chains. `"0.000000001"` is valid
+   for ETH (18 decimals) and SOL (9 decimals) but **rejected** for XLM
+   (only 7 decimals) — `parseChainNativeAmount` throws `InvalidChainAmountError`
+   with an actionable message naming the offending field.
+
+### Validation at startup
+
+`resolver/src/chain-currency.ts` exports `parseChainNativeAmount` and
+`InvalidChainAmountError`. Any resolver startup path that reads fee or
+balance thresholds from configuration should call `parseChainNativeAmount`
+immediately after loading the config, before any listener is started. This
+ensures a misconfigured threshold fails fast with a clear error rather than
+silently operating with the wrong unit at runtime.
+
+### Alerting notes
+
+The `formatChainAmount` function renders both the decimal representation and
+the base-unit count in log messages:
+
+```
+0.5 ETH (500000000000000000 wei)
+1 XLM (10000000 stroop)
+0.1 SOL (100000000 lamport)
+```
+
+Always use this format in threshold-related log lines so operators can
+immediately verify the unit without mental arithmetic.

@@ -1,5 +1,4 @@
 import express, { type Express } from "express";
-import cors from "cors";
 import pinoHttp from "pino-http";
 import type { Logger } from "pino";
 import { healthRoutes } from "./routes/health.js";
@@ -32,6 +31,8 @@ import type { AuditRepository } from "../audit/audit-repo.js";
 import type { OrdersRepository } from "../persistence/orders-repo.js";
 import { AuditExporter } from "../audit/audit-exporter.js";
 import { assertRouteAuthorizationCoverage } from "./authorization-policy.js";
+import { requireJsonContentType, rejectMalformedJson } from "./middleware/content-type.js";
+import { makeCorsMiddlewares } from "./cors-policy.js";
 
 export interface AppDeps {
   log: Logger;
@@ -121,17 +122,44 @@ export function createApp(deps: AppDeps): Express {
   // attempt to parse the body.
   const express_json_limit_8k = express.json({ limit: `${8_192}b` });
   const express_json_limit_2k = express.json({ limit: `${2_048}b` });
-  app.use("/api/orders/announce", express_json_limit_8k);
-  app.use("/api/secrets/reveal", express_json_limit_2k);
-  app.use("/api/orders/:id/src-locked", express_json_limit_2k);
-  app.use("/api/orders/:id/dst-locked", express_json_limit_2k);
+  app.use("/api/orders/announce", requireJsonContentType, express_json_limit_8k);
+  app.use("/api/secrets/reveal", requireJsonContentType, express_json_limit_2k);
+  app.use("/api/orders/:id/src-locked", requireJsonContentType, express_json_limit_2k);
+  app.use("/api/orders/:id/dst-locked", requireJsonContentType, express_json_limit_2k);
+  app.use("/api/export/orders", requireJsonContentType);
   app.use(express.json({ limit: "1mb" }));
-  app.use(
-    cors({
-      origin: deps.corsOrigin === "*" ? true : deps.corsOrigin.split(","),
-      credentials: true
-    })
-  );
+
+  // ── CORS policy ─────────────────────────────────────────────────────────
+  // Three distinct policies keyed on route group so that:
+  //  - Public endpoints (health, quotes) allow any origin without credentials.
+  //  - User-facing and operator endpoints only allow explicitly listed origins
+  //    with credentials — a wildcard "*" in production becomes same-origin only
+  //    for these groups, preventing administrative surfaces from being reached
+  //    by arbitrary third-party sites.
+  //
+  // The combination of origin: true (reflect) + credentials: true is never
+  // produced — browsers reject it, and it creates a false sense of security.
+  const { publicCors, userCors, operatorCors } = makeCorsMiddlewares(deps.corsOrigin);
+
+  // Public read endpoints — health probes, public price quotes.
+  app.use(["/health", "/healthz", "/readyz", "/metrics"], publicCors);
+  app.use("/api/quotes", publicCors);
+  app.use("/api/prices", publicCors);
+
+  // User-facing endpoints — order lifecycle and secret retrieval.
+  app.use("/api/orders", userCors);
+  app.use("/api/secrets", userCors);
+
+  // Operator-only endpoints — export, audit export, admin maintenance.
+  app.use("/api/export", operatorCors);
+  app.use("/api/audit", operatorCors);
+  app.use("/admin", operatorCors);
+
+  // Handle preflight OPTIONS for all routes with the appropriate policy.
+  // express-cors already handles OPTIONS for each mounted prefix above;
+  // the catch-all below ensures any unlisted route still gets CORS headers
+  // rather than a bare 404 that browsers may misinterpret.
+  app.options("*", publicCors);
 
   // Prometheus HTTP duration instrumentation
   app.use((req, res, next) => {
@@ -190,6 +218,11 @@ export function createApp(deps: AppDeps): Express {
   if (deps.sseBroker) {
     app.use("/api", sseRoutes(deps.orders, deps.sseBroker, deps.log));
   }
+
+  // JSON parse-error handler — converts express.json() SyntaxErrors into the
+  // standard error envelope before the global handler sees them.  Must come
+  // after all routes so it only fires for route-matched parse failures.
+  app.use(rejectMalformedJson);
 
   // Final error handler - never leak a stack trace to clients.
   app.use(
