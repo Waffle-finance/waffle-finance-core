@@ -225,7 +225,480 @@ vi.mock("../soroban-events.js", () => ({
   },
 }));
 
-// ─── OrderService stub ───────────────────────────────────────────────────────
+  /** Build the dedup cache key: `"<kind>:<txHash>[:<discriminator>]"`. */
+  private dedupKey(kind: string, txHash: string, discriminator: string = ""): string {
+    return discriminator ? `${kind}:${txHash}:${discriminator}` : `${kind}:${txHash}`;
+  }
+
+  /**
+   * Deterministically order a batch of RPC events by ledger, then event index,
+   * then id / txHash.  RPC pages can overlap, arrive out of order, or contain
+   * gaps; sorting before dispatch ensures replay never regresses order state.
+   */
+  private sortEventsDeterministically(events: SorobanRpcEvent[]): SorobanRpcEvent[] {
+    return [...events].sort((a, b) => {
+      if (a.ledger !== b.ledger) return a.ledger - b.ledger;
+      const ai = a.eventIndex ?? Number.MAX_SAFE_INTEGER;
+      const bi = b.eventIndex ?? Number.MAX_SAFE_INTEGER;
+      if (ai !== bi) return ai - bi;
+      const aid = a.id ?? "";
+      const bid = b.id ?? "";
+      if (aid !== bid) return aid < bid ? -1 : 1;
+      if (a.txHash !== b.txHash) return a.txHash < b.txHash ? -1 : 1;
+      return 0;
+    });
+  }
+
+  /** Returns true if this (kind, txHash, discriminator) tuple was already processed in-process. */
+  isDuplicate(kind: string, txHash: string, discriminator: string = ""): boolean {
+    return this.processedEventKeys.has(this.dedupKey(kind, txHash, discriminator));
+  }
+
+  /** Mark (kind, txHash, discriminator) as processed; evicts oldest entry on overflow. */
+  private markProcessed(kind: string, txHash: string, discriminator: string = ""): void {
+    const key = this.dedupKey(kind, txHash, discriminator);
+    if (this.processedEventKeys.has(key)) return;
+    if (this.processedEventKeys.size >= DEDUP_CACHE_MAX) {
+      const oldest = this.processedEventKeys.keys().next().value;
+      if (oldest !== undefined) this.processedEventKeys.delete(oldest);
+    }
+    this.processedEventKeys.set(key, true);
+  }
+
+  // ─── Durable checkpointing ────────────────────────────────────────────────
+
+  /**
+   * Load the persisted checkpoint and resume from the last safe point.
+   *
+   *  - No checkpoint (fresh install, or re-pointed at a new contract): start
+   *    just behind the chain tip; the reconciler backfills any older history.
+   *  - Clean checkpoint with a cursor: resume the live stream directly from the
+   *    cursor — the RPC returns every event after it, including those that
+   *    occurred while the coordinator was offline.
+   *  - Checkpoint marked for replay, or clean without a cursor: run a bounded
+   *    replay of the missed range from the last safe ledger before going live.
+   */
+  private async bootstrap(contractId: string): Promise<void> {
+    const cp = await this.orders.getSorobanCheckpoint(contractId);
+    if (!cp) {
+      this.log.info(
+        { contract: contractId },
+        "no Soroban checkpoint found — starting near chain tip"
+      );
+      return;
+    }
+
+    this.lastProcessedLedger = cp.lastSafeLedger;
+    listenerCheckpointLedger.set({ chain: "stellar" }, cp.lastSafeLedger);
+    this.log.info(
+      {
+        contract: contractId,
+        lastSafeLedger: cp.lastSafeLedger,
+        hasCursor: cp.effectiveCursor !== null,
+        recoveryMarker: cp.recoveryMarker,
+      },
+      "resuming Soroban listener from persisted checkpoint"
+    );
+
+    if (cp.recoveryMarker !== "clean") {
+      // A prior run flagged a gap/stale cursor/restart and did not finish
+      // reconciling it (possibly crashed mid-replay). Replay before going live.
+      listenerCursorResetsTotal.inc({ chain: "stellar", reason: "restart" });
+      this.cursor = undefined;
+      await this.runBoundedReplay(contractId, cp.lastSafeLedger, "restart");
+      return;
+    }
+
+    if (cp.effectiveCursor) {
+      // Fast path: continue the live stream straight from the cursor.
+      this.cursor = cp.effectiveCursor;
+      return;
+    }
+
+    if (cp.lastSafeLedger > 0) {
+      // Clean, but no cursor to resume from — replay the offline gap so we
+      // don't silently skip events that landed since the last safe ledger.
+      await this.runBoundedReplay(contractId, cp.lastSafeLedger, "restart");
+    }
+  }
+
+  /**
+   * Persist the current listener position as a durable checkpoint.  Never
+   * throws: a persistence failure is counted and logged but must not stall
+   * event ingestion (the reconciler remains a safety net).
+   */
+  private async persistCheckpoint(marker: SorobanRecoveryMarker): Promise<void> {
+    if (!this.contractId) return;
+    try {
+      await this.orders.saveSorobanCheckpoint({
+        contractId: this.contractId,
+        lastSafeLedger: this.lastProcessedLedger,
+        effectiveCursor: this.cursor ?? null,
+        recoveryMarker: marker,
+      });
+      listenerCheckpointPersistTotal.inc({ chain: "stellar", result: "success" });
+      listenerCheckpointLedger.set({ chain: "stellar" }, this.lastProcessedLedger);
+    } catch (err) {
+      listenerCheckpointPersistTotal.inc({ chain: "stellar", result: "failure" });
+      this.log.warn(
+        { err, contract: this.contractId },
+        "Soroban checkpoint persist failed — resume will fall back to the reconciler"
+      );
+    }
+  }
+
+  private async bootstrapAndLoop(contractId: string): Promise<void> {
+    try {
+      await this.bootstrap(contractId);
+    } catch (err) {
+      // A bootstrap failure must not prevent the listener from running; fall
+      // back to a tip-relative start and let the reconciler backfill.
+      this.cursor = undefined;
+      this.log.warn(
+        { err, contract: contractId },
+        "Soroban listener bootstrap failed — starting from chain tip"
+      );
+    }
+    await this.loop(contractId);
+  }
+
+  // ─── Bounded replay / recovery ────────────────────────────────────────────
+
+  /**
+   * Scan a bounded ledger range from `fromLedger` up to the current chain tip
+   * and reconcile every HTLC event through the same idempotent dispatch path
+   * used by the live stream.  Adopts the RPC cursor returned by the final page
+   * so the listener can continue the live stream seamlessly afterwards.
+   *
+   * Marks the checkpoint `recovering` for the duration so a crash mid-replay
+   * re-runs it on the next start, and `clean` on success.
+   */
+  private async runBoundedReplay(
+    contractId: string,
+    fromLedger: number,
+    reason: "restart" | "ledger_gap" | "stale_cursor"
+  ): Promise<number> {
+    const startedAt = Date.now();
+    let applied = 0;
+    try {
+      await this.persistCheckpoint("recovering");
+
+      const latest = await this.server.getLatestLedger();
+      const tip = latest.sequence;
+      const boundedFrom = Math.max(0, fromLedger, tip - MAX_REPLAY_LEDGERS);
+      const window = Math.max(0, tip - boundedFrom);
+      listenerReplayWindowLedgers.set({ chain: "stellar" }, window);
+
+      if (fromLedger > 0 && fromLedger < tip - MAX_REPLAY_LEDGERS) {
+        this.log.warn(
+          { contract: contractId, reason, fromLedger, boundedFrom, tip, MAX_REPLAY_LEDGERS },
+          "Soroban replay window exceeds MAX_REPLAY_LEDGERS — some events may be " +
+            "permanently missed by the listener; the reconciler will backfill the remainder"
+        );
+      }
+
+      this.log.info(
+        { contract: contractId, reason, fromLedger, boundedFrom, tip, window },
+        "Soroban listener starting bounded replay/recovery"
+      );
+
+      // Collect every page first so overlapping / out-of-order / gapped pages
+      // can be deduplicated and ordered deterministically before dispatch.
+      const collected: SorobanRpcEvent[] = [];
+      let pageCursor: string | undefined;
+      let startLedger: number | undefined = boundedFrom;
+      let lastPageCursor: string | undefined;
+      do {
+        const events = await this.server.getEvents({
+          filters: [{ type: "contract", contractIds: [contractId] }],
+          startLedger: pageCursor ? undefined : startLedger,
+          cursor: pageCursor,
+          limit: REPLAY_PAGE_LIMIT,
+        });
+
+        for (const ev of events.events) {
+          collected.push(ev as unknown as SorobanRpcEvent);
+        }
+
+        const nextCursor = events.cursor ?? undefined;
+        // A stale node may echo the same cursor back; stop instead of looping.
+        if (nextCursor !== undefined && nextCursor === lastPageCursor) {
+          this.log.warn(
+            { contract: contractId, reason, cursor: nextCursor },
+            "Soroban replay page returned a stale cursor — stopping pagination"
+          );
+          break;
+        }
+        lastPageCursor = nextCursor;
+        pageCursor = nextCursor;
+        // Adopt the cursor so the live loop resumes exactly where replay ended.
+        if (pageCursor) this.cursor = pageCursor;
+        if (events.events.length < REPLAY_PAGE_LIMIT) break;
+        startLedger = undefined;
+      } while (pageCursor && !this.stopped);
+
+      // Deterministic ordering by ledger, then event index, then id/txHash.
+      const ordered = this.sortEventsDeterministically(collected);
+      for (const rpcEv of ordered) {
+        if (await this.processSorobanEvent(rpcEv, "recovery")) applied++;
+        this.lastProcessedLedger = Math.max(this.lastProcessedLedger, rpcEv.ledger);
+      }
+
+      // Recovery reconciled the whole window: the safe point is now the tip.
+      this.lastProcessedLedger = Math.max(this.lastProcessedLedger, tip);
+      await this.persistCheckpoint("clean");
+
+      listenerRecoveryRunsTotal.inc({ chain: "stellar", result: "success" });
+      this.log.info(
+        { contract: contractId, reason, applied, window, ms: Date.now() - startedAt },
+        "Soroban listener replay/recovery complete"
+      );
+    } catch (err) {
+      listenerRecoveryRunsTotal.inc({ chain: "stellar", result: "failure" });
+      this.log.warn(
+        { err, contract: contractId, reason },
+        "Soroban listener replay/recovery failed — will retry on next trigger"
+      );
+    }
+    return applied;
+  }
+
+  private async loop(contractId: string): Promise<void> {
+    while (!this.stopped) {
+      try {
+        const startedAt = Date.now();
+        const latest = await this.server.getLatestLedger();
+
+        // When we have no cursor, start just behind the chain tip.
+        const startLedger =
+          this.cursor === undefined ? latest.sequence - 1 : undefined;
+
+        // processedLedger tracks the highest ledger we process this iteration
+        // for recordListenerProgress. Seed it from the resolved start point.
+        let processedLedger = startLedger ?? this.lastProcessedLedger;
+
+        let events: Awaited<ReturnType<rpc.Server["getEvents"]>>;
+        try {
+          events = await this.server.getEvents({
+            filters: [{ type: "contract", contractIds: [contractId] }],
+            startLedger: startLedger,
+            cursor: this.cursor,
+            limit: 100,
+          });
+        } catch (rpcErr) {
+          // Stale / expired cursor — reset, flag the checkpoint, and recover the
+          // missed range by replaying from the last safe ledger.
+          this.log.warn({ err: rpcErr }, "Soroban cursor reset due to error");
+          this.cursor = undefined;
+          listenerCursorResetsTotal.inc({ chain: "stellar", reason: "stale_cursor" });
+          await this.orders
+            .markSorobanRecovery(contractId, "pending_replay")
+            .catch(() => {});
+          await this.runBoundedReplay(contractId, this.lastProcessedLedger, "stale_cursor");
+          await new Promise((r) => setTimeout(r, this.cfg.pollIntervalMs));
+          continue;
+        }
+
+        let gapDetected = false;
+        // Order the page deterministically by ledger and event index so
+        // overlapping / out-of-order page contents cannot regress order state.
+        const pageEvents = this.sortEventsDeterministically(
+          events.events.map((ev) => ev as unknown as SorobanRpcEvent)
+        );
+        for (const ev of pageEvents) {
+          // ── Guard 1: out-of-order event ──────────────────────────────────
+          // Stellar consensus is BFT-finalized — out-of-order delivery is a
+          // node-level inconsistency, not a chain reorg.  Skip and count.
+          if (ev.ledger < this.lastProcessedLedger) {
+            sorobanOutOfOrderEventsTotal.inc({ chain: "stellar" });
+            this.log.warn(
+              {
+                evLedger: ev.ledger,
+                lastProcessedLedger: this.lastProcessedLedger,
+              },
+              "Soroban event out of order — possible node inconsistency (BFT finality rules out chain reorg)"
+            );
+            continue;
+          }
+
+          // ── Guard 2: ledger gap ───────────────────────────────────────────
+          if (
+            this.lastProcessedLedger > 0 &&
+            ev.ledger > this.lastProcessedLedger + MAX_LEDGER_GAP
+          ) {
+            this.log.warn(
+              {
+                evLedger: ev.ledger,
+                lastProcessedLedger: this.lastProcessedLedger,
+                MAX_LEDGER_GAP,
+              },
+              "Soroban ledger gap detected — replaying missed range from last safe ledger"
+            );
+            this.cursor = undefined;
+            listenerCursorResetsTotal.inc({ chain: "stellar", reason: "ledger_gap" });
+            gapDetected = true;
+            break;
+          }
+
+          processedLedger = Math.max(processedLedger, ev.ledger);
+          this.lastProcessedLedger = Math.max(
+            this.lastProcessedLedger,
+            ev.ledger
+          );
+
+          await this.processSorobanEvent(ev, "live");
+        }
+
+        recordListenerProgress("soroban", processedLedger, latest.sequence);
+        observeListenerEventProcessing("soroban", "poll", startedAt);
+
+        // ── Staleness metrics ─────────────────────────────────────────────
+        this.lastPollTimestampMs = Date.now();
+        sorobanListenerLastPollTimestampSeconds.set(
+          { chain: "stellar" },
+          this.lastPollTimestampMs / 1000
+        );
+        if (this.lastEventTimestampMs > 0) {
+          sorobanListenerEventAgeSeconds.set(
+            { chain: "stellar" },
+            (Date.now() - this.lastEventTimestampMs) / 1000
+          );
+        }
+        const stalenessInfo = this.getStalenessInfo();
+        for (const s of ["connected", "degraded", "stale", "inactive"] as const) {
+          sorobanListenerStalenessState.set(
+            { chain: "stellar", state: s },
+            stalenessInfo.state === s ? 1 : 0
+          );
+        }
+
+        if (gapDetected) {
+          await this.orders
+            .markSorobanRecovery(contractId, "pending_replay")
+            .catch(() => {});
+          await this.runBoundedReplay(contractId, this.lastProcessedLedger, "ledger_gap");
+          await new Promise((r) => setTimeout(r, this.cfg.pollIntervalMs));
+          continue;
+        }
+
+        // Adopt the RPC cursor so subsequent polls (and the persisted
+        // checkpoint's effective cursor) continue exactly from here.  The gap
+        // guard clears this.cursor and `continue`s above, so we never reach
+        // this line with a cursor that should have been reset.
+        if (events.cursor) {
+          this.cursor = events.cursor;
+        }
+
+        // Persist the durable checkpoint so the next restart resumes here.
+        await this.persistCheckpoint("clean");
+      } catch (err) {
+        this.log.warn({ err }, "Soroban poll failed");
+      }
+      await new Promise((r) => setTimeout(r, this.cfg.pollIntervalMs));
+    }
+  }
+
+  /**
+   * Record that a mutation was applied: update the event age timestamp and,
+   * on the replay/recovery path, increment the recovery-events metric.
+   */
+  private onApplied(path: WorkflowPath, mutation: WorkflowMutation): void {
+    this.lastEventTimestampMs = Date.now();
+    if (path !== "live") {
+      listenerReplayEventsTotal.inc({ chain: "stellar", mutation });
+    }
+  }
+
+  /**
+   * Decode a single Soroban contract event via the shared
+   * {@link decodeHtlcEvent} utility and dispatch to the appropriate
+   * OrderService method.
+   *
+   * `path` distinguishes the live poll stream (`"live"`) from the bounded
+   * replay/recovery scan (`"recovery"`); it feeds the {@link decideDispatch}
+   * priority policy so a replayed event never overrides a live one and never
+   * re-applies an already-recorded transition.
+   *
+   * A {@link MalformedEventError} is treated as an operational failure:
+   * it is counted, logged at warn level, and skipped — it does NOT mutate
+   * order state.  Unknown/governance topics (null) are silently skipped.
+   *
+   * Duplicate events (same kind + txHash already processed in this session)
+   * are dropped before any DB interaction.
+   *
+   * @returns `true` when a state transition was applied, `false` otherwise.
+   */
+  private async processSorobanEvent(
+    ev: SorobanRpcEvent,
+    path: WorkflowPath = "live"
+  ): Promise<boolean> {
+    return runWithContext(
+      {
+        requestId: randomUUID(),
+        correlationId: ev.txHash,
+        operationClass: path === "recovery" ? "order.lock" : "order.lock",
+      },
+      () => this._processSorobanEventInternal(ev, path)
+    );
+  }
+
+  private async _processSorobanEventInternal(
+    ev: SorobanRpcEvent,
+    path: WorkflowPath = "live"
+  ): Promise<boolean> {
+    // ── Ledger metadata validation ────────────────────────────────────────
+    // The RPC delivers `ledger` as a raw Number.  A malformed or adversarial
+    // response can produce NaN, ±Infinity, or a value above MAX_SAFE_INTEGER.
+    // Any of those would silently corrupt the cursor (NaN comparisons always
+    // return false, unsafe integers lose precision).  Reject the event before
+    // it can advance the cursor or reach persistence.
+    if (!Number.isFinite(ev.ledger) || !Number.isSafeInteger(ev.ledger) || ev.ledger < 0) {
+      sorobanDecodeErrors.inc({ reason: "invalid_ledger_metadata" });
+      this.log.warn(
+        { ledger: ev.ledger, txHash: ev.txHash, path },
+        "Soroban event has invalid ledger metadata (NaN, Infinity, or unsafe integer) — rejecting without dispatch"
+      );
+      return false;
+    }
+
+    const result = decodeHtlcEvent(ev.topic, ev.value);
+
+    // ── Malformed payload ─────────────────────────────────────────────────
+    if (isMalformedEvent(result)) {
+      sorobanDecodeErrors.inc({ reason: result.reason });
+      this.log.warn(
+        {
+          ledger: ev.ledger,
+          txHash: ev.txHash,
+          kind: result.kind,
+          reason: result.reason,
+          detail: result.detail,
+        },
+        "Soroban event payload malformed — skipping without mutating order state"
+      );
+      return false;
+    }
+
+    // ── Unknown / governance topic ────────────────────────────────────────
+    if (result === null) {
+      this.log.debug(
+        { ledger: ev.ledger, txHash: ev.txHash },
+        "Soroban event with unknown topic — skipping"
+      );
+      return false;
+    }
+
+    const decoded: DecodedHtlcEvent = result;
+    const discriminator = this.getEventDiscriminator(ev);
+
+    // ── In-process deduplication ──────────────────────────────────────────
+    if (this.isDuplicate(decoded.kind, ev.txHash, discriminator)) {
+      this.log.debug(
+        { kind: decoded.kind, txHash: ev.txHash, ledger: ev.ledger, path, discriminator },
+        "Soroban event duplicate skipped (in-process cache)"
+      );
+      return false;
+    }
 
 interface CheckpointRecord {
   contractId: string;

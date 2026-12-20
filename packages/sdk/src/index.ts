@@ -203,6 +203,20 @@ export {
   type SorobanAdapterCreateInput,
 } from "./soroban/adapter.js";
 
+// Soroban — standardized contract error codes and SDK error mapping (#1035)
+export {
+  SOROBAN_CONTRACT_ERROR_CODES,
+  SOROBAN_CONTRACT_ERROR_TABLE,
+  SOROBAN_ERROR_CATEGORIES,
+  mapSorobanError,
+  classifySorobanError,
+  isRetryableSorobanError,
+  type SorobanContractErrorCode,
+  type SorobanContractErrorName,
+  type SorobanErrorCategory,
+  type SorobanErrorMapping,
+} from "./soroban/errors.js";
+
 // Solana
 export {
   SolanaHTLCClient,
