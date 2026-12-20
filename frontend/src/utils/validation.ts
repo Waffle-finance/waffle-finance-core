@@ -141,3 +141,225 @@ export function validateAssetPair(
   }
   return { isValid: true };
 }
+
+/* -------------------------------------------------------------------------- */
+/* Order import hardening (#1306, #1307)                                      */
+/* -------------------------------------------------------------------------- */
+
+/**
+ * Structural limits applied to user-supplied order import files *before* any
+ * parsing, validation, or rendering takes place. Values are sized to comfortably
+ * fit valid export payloads while bounding memory and CPU use.
+ */
+export const MAX_IMPORT_BYTES = 5 * 1024 * 1024; // 5 MB
+export const MAX_IMPORT_DEPTH = 32;
+export const MAX_IMPORT_COLLECTION_SIZE = 10_000;
+export const MAX_IMPORT_STRING_LENGTH = 2_048;
+export const MAX_IMPORT_ROWS = 10_000;
+
+/**
+ * Hosts that are considered canonical chain explorers. Imported metadata may
+ * only link to these hosts over https.
+ */
+export const ALLOWED_EXPLORER_HOSTS: readonly string[] = [
+  "etherscan.io",
+  "sepolia.etherscan.io",
+  "stellar.expert",
+  "solscan.io",
+  "explorer.solana.com",
+];
+
+/**
+ * Imported labels and optional metadata are DISPLAY-ONLY. They are never
+ * trusted for transaction construction: amounts, addresses, assets, and
+ * destinations must always come from validated protocol fields.
+ */
+export const IMPORTED_METADATA_DISPLAY_ONLY = true as const;
+
+/** Concise, user-facing import errors. Never echo imported content. */
+export const IMPORT_ERROR_MESSAGES = {
+  tooLarge: "The import file is too large. Please use a file under 5 MB.",
+  tooDeep: "The import file is nested too deeply to be processed safely.",
+  collectionTooLarge: "The import file contains too many entries.",
+  stringTooLong: "The import file contains a value that is too long.",
+  malformedEncoding: "The import file could not be read as UTF-8 text.",
+  malformedJson: "The import file is not valid JSON.",
+  unsafeUrl: "The import file contains a link that is not allowed.",
+} as const;
+
+/** Result of a pre-parse structural scan. */
+export type ImportScanResult =
+  | { isValid: true }
+  | { isValid: false; message: string };
+
+/**
+ * Verify that a byte length is within the supported import size limit.
+ */
+export function validateImportByteLength(byteLength: number): ImportScanResult {
+  if (!Number.isFinite(byteLength) || byteLength < 0) {
+    return { isValid: false, message: IMPORT_ERROR_MESSAGES.malformedEncoding };
+  }
+  if (byteLength > MAX_IMPORT_BYTES) {
+    return { isValid: false, message: IMPORT_ERROR_MESSAGES.tooLarge };
+  }
+  return { isValid: true };
+}
+
+/**
+ * Decode raw import bytes as strict UTF-8. Rejects malformed byte sequences
+ * (e.g. lone surrogates, truncated multi-byte sequences) before parsing.
+ */
+export function decodeImportUtf8(bytes: Uint8Array): { ok: true; text: string } | { ok: false; message: string } {
+  const sizeCheck = validateImportByteLength(bytes.byteLength);
+  if (!sizeCheck.isValid) return { ok: false, message: sizeCheck.message };
+  try {
+    const decoder = new TextDecoder("utf-8", { fatal: true });
+    const text = decoder.decode(bytes);
+    return { ok: true, text };
+  } catch {
+    return { ok: false, message: IMPORT_ERROR_MESSAGES.malformedEncoding };
+  }
+}
+
+/**
+ * Lightweight structural scanner over raw JSON text. It walks the source
+ * character-by-character (respecting string escapes) and rejects excessive
+ * nesting depth, oversized collections, and overlong strings *before*
+ * `JSON.parse` is ever invoked, so abusive payloads never allocate a full
+ * object graph.
+ */
+export function scanImportStructure(text: string): ImportScanResult {
+  const byteCheck = validateImportByteLength(text.length);
+  if (!byteCheck.isValid) return byteCheck;
+
+  let depth = 0;
+  let inString = false;
+  let escaped = false;
+  let stringLength = 0;
+  let collectionCount = 0;
+  // Stack of container kinds so we can reset per-collection counters.
+  const containerStack: Array<"{" | "["> = [];
+
+  for (let i = 0; i < text.length; i++) {
+    const ch = text[i];
+
+    if (inString) {
+      if (escaped) {
+        escaped = false;
+        stringLength++;
+      } else if (ch === "\\") {
+        escaped = true;
+      } else if (ch === '"') {
+        inString = false;
+        if (stringLength > MAX_IMPORT_STRING_LENGTH) {
+          return { isValid: false, message: IMPORT_ERROR_MESSAGES.stringTooLong };
+        }
+        stringLength = 0;
+      } else {
+        stringLength++;
+        if (stringLength > MAX_IMPORT_STRING_LENGTH) {
+          return { isValid: false, message: IMPORT_ERROR_MESSAGES.stringTooLong };
+        }
+      }
+      continue;
+    }
+
+    if (ch === '"') {
+      inString = true;
+      stringLength = 0;
+      continue;
+    }
+
+    if (ch === "{" || ch === "[") {
+      depth++;
+      if (depth > MAX_IMPORT_DEPTH) {
+        return { isValid: false, message: IMPORT_ERROR_MESSAGES.tooDeep };
+      }
+      containerStack.push(ch);
+      collectionCount = 0;
+      continue;
+    }
+
+    if (ch === "}" || ch === "]") {
+      depth = Math.max(0, depth - 1);
+      containerStack.pop();
+      collectionCount = 0;
+      continue;
+    }
+
+    if (ch === ",") {
+      collectionCount++;
+      if (collectionCount > MAX_IMPORT_COLLECTION_SIZE) {
+        return { isValid: false, message: IMPORT_ERROR_MESSAGES.collectionTooLarge };
+      }
+    }
+  }
+
+  return { isValid: true };
+}
+
+/**
+ * Full pre-parse gate for raw import bytes: size check, strict UTF-8 decode,
+ * structural scan, then `JSON.parse`. Returns the parsed value only when all
+ * checks pass. Error messages never include imported content.
+ */
+export function parseImportPayload(
+  bytes: Uint8Array
+): { ok: true; value: unknown } | { ok: false; message: string } {
+  const decoded = decodeImportUtf8(bytes);
+  if (!decoded.ok) return { ok: false, message: decoded.message };
+
+  const scan = scanImportStructure(decoded.text);
+  if (!scan.isValid) return { ok: false, message: scan.message };
+
+  try {
+    const value = JSON.parse(decoded.text);
+    return { ok: true, value };
+  } catch {
+    return { ok: false, message: IMPORT_ERROR_MESSAGES.malformedJson };
+  }
+}
+
+/**
+ * Narrow URL policy for imported metadata links: only `https:` and only
+ * canonical chain explorer hosts are permitted. Returns the normalized URL
+ * when allowed, otherwise `null`.
+ */
+export function sanitizeImportedUrl(value: string): string | null {
+  if (typeof value !== "string" || value.length === 0) return null;
+  if (value.length > MAX_IMPORT_STRING_LENGTH) return null;
+  let parsed: URL;
+  try {
+    parsed = new URL(value);
+  } catch {
+    return null;
+  }
+  if (parsed.protocol !== "https:") return null;
+  const host = parsed.hostname.toLowerCase();
+  const allowed = ALLOWED_EXPLORER_HOSTS.some(
+    (allowedHost) => host === allowedHost || host.endsWith(`.${allowedHost}`)
+  );
+  if (!allowed) return null;
+  return parsed.toString();
+}
+
+/**
+ * Validate an imported URL against the narrow policy, returning a
+ * user-facing validation result.
+ */
+export function validateImportedUrl(value: string): ValidationResult {
+  if (!value) return { isValid: true };
+  if (sanitizeImportedUrl(value) === null) {
+    return { isValid: false, message: IMPORT_ERROR_MESSAGES.unsafeUrl };
+  }
+  return { isValid: true };
+}
+
+/**
+ * Documents that imported metadata (labels, notes, links) is display-only and
+ * must never be used to construct transaction parameters. Returns `true` so it
+ * can be asserted in tests.
+ */
+export function isImportedMetadataDisplayOnly(): true {
+  return IMPORTED_METADATA_DISPLAY_ONLY;
+}
