@@ -93,17 +93,23 @@ export type HTLCErrorCode =
    */
   | "safety_deposit_too_small"
   /**
-   * Preflight rejected the transaction before broadcast because the payer
-   * cannot cover the estimated account rent (plus any required funding).
-   * See `HTLCPreflightMeta` for the estimated rent and payer identity.
+   * The caller is not authorised to perform this action on the contract
+   * (e.g. Soroban `require_auth` failure, wrong sender/beneficiary).
    */
-  | "insufficient_rent"
+  | "unauthorized"
   /**
-   * The observed transaction/event has not reached the commitment level
-   * required for irreversible cross-chain processing (e.g. a Solana
-   * `confirmed` observation when `finalized` is required).
+   * An order with the same hashlock/order id already exists on-chain.
    */
-  | "commitment_not_finalized"
+  | "duplicate_order"
+  /**
+   * The timelock has already expired; the order can no longer be claimed.
+   */
+  | "timelock_expired"
+  /**
+   * The contract rejected the call because of an incompatible schema or
+   * argument encoding (e.g. Soroban `InvalidInput` / schema mismatch).
+   */
+  | "schema_mismatch"
   /** Any other chain-level error. */
   | "chain_error";
 
@@ -191,6 +197,106 @@ export class HTLCError extends Error {
     this.submissionMeta = opts.submissionMeta;
     this.preflightMeta = opts.preflightMeta;
   }
+}
+
+// ── Soroban contract error mapping ──────────────────────────────────────────
+
+/**
+ * Stable machine-readable codes emitted by the Soroban HTLC contract.
+ *
+ * These are the contract's own error discriminants (see the contract's
+ * `Error` enum). They are part of the public contract ABI: clients rely on
+ * them to distinguish expected user rejections from infrastructure failures.
+ *
+ * Compatibility expectations
+ * ──────────────────────────
+ * • Codes are append-only. Never renumber or reuse an existing discriminant.
+ * • Renaming a variant is a breaking change for clients that match on the
+ *   numeric code; add a new variant and keep the old one deprecated instead.
+ * • New variants must be added to `SOROBAN_ERROR_MAP` below so that they map
+ *   to a stable `HTLCErrorCode`; unmapped codes fall through to `chain_error`
+ *   with the raw diagnostic preserved in `cause`/message.
+ */
+export const SorobanContractError = {
+  /** Caller is not authorised (require_auth / wrong sender). */
+  Unauthorized: 1,
+  /** An order with this hashlock already exists. */
+  DuplicateOrder: 2,
+  /** Preimage does not match the stored hashlock. */
+  InvalidPreimage: 3,
+  /** Refund attempted before the timelock expired. */
+  TimelockNotExpired: 4,
+  /** Claim attempted after the timelock expired. */
+  TimelockExpired: 5,
+  /** Order does not exist or has already been settled. */
+  OrderNotFound: 6,
+  /** Caller is not a registered resolver. */
+  ResolverNotAuthorised: 7,
+  /** Safety deposit below the contract minimum. */
+  SafetyDepositTooSmall: 8,
+  /** Argument encoding / schema mismatch. */
+  SchemaMismatch: 9,
+} as const;
+
+export type SorobanContractErrorCode =
+  (typeof SorobanContractError)[keyof typeof SorobanContractError];
+
+/**
+ * Table-driven mapping from Soroban contract error codes to SDK-level
+ * `HTLCErrorCode` classifications.
+ *
+ * All expected user errors map to stable, non-retryable codes. Unknown codes
+ * are intentionally absent: callers must treat them as `chain_error` and keep
+ * the raw host diagnostic visible (never retryable).
+ */
+export const SOROBAN_ERROR_MAP: Readonly<
+  Record<SorobanContractErrorCode, { code: HTLCErrorCode; retryable: boolean }>
+> = {
+  [SorobanContractError.Unauthorized]: { code: "unauthorized", retryable: false },
+  [SorobanContractError.DuplicateOrder]: { code: "duplicate_order", retryable: false },
+  [SorobanContractError.InvalidPreimage]: { code: "invalid_preimage", retryable: false },
+  [SorobanContractError.TimelockNotExpired]: { code: "timelock_not_expired", retryable: false },
+  [SorobanContractError.TimelockExpired]: { code: "timelock_expired", retryable: false },
+  [SorobanContractError.OrderNotFound]: { code: "order_not_found", retryable: false },
+  [SorobanContractError.ResolverNotAuthorised]: { code: "resolver_not_authorised", retryable: false },
+  [SorobanContractError.SafetyDepositTooSmall]: { code: "safety_deposit_too_small", retryable: false },
+  [SorobanContractError.SchemaMismatch]: { code: "schema_mismatch", retryable: false },
+};
+
+/**
+ * Map a Soroban contract error code (or raw host diagnostic) to an
+ * `HTLCError`.
+ *
+ * - Known contract codes map to their stable `HTLCErrorCode` (non-retryable).
+ * - Unknown codes/diagnostics map to `chain_error` with `retryable: false`;
+ *   the raw diagnostic is preserved in the message and `cause` so it remains
+ *   visible to callers and is never incorrectly classified as retryable.
+ */
+export function mapSorobanError(
+  contractCode: number | undefined,
+  diagnostic: string,
+  cause?: unknown,
+): HTLCError {
+  const mapped =
+    contractCode !== undefined
+      ? SOROBAN_ERROR_MAP[contractCode as SorobanContractErrorCode]
+      : undefined;
+
+  if (mapped) {
+    return new HTLCError({
+      code: mapped.code,
+      message: diagnostic,
+      retryable: mapped.retryable,
+      cause,
+    });
+  }
+
+  return new HTLCError({
+    code: "chain_error",
+    message: diagnostic,
+    retryable: false,
+    cause: cause ?? { contractCode, diagnostic },
+  });
 }
 
 // ── Shared interface ────────────────────────────────────────────────────────
