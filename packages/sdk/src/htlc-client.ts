@@ -70,7 +70,7 @@ export type HTLCErrorCode =
   | "order_not_found"
   /** The timelock has not yet expired; refund is premature. */
   | "timelock_not_expired"
-  /** The preimage does not match the hashlock. */
+  /** The preimage does not match the hashlock, or has a malformed length. */
   | "invalid_preimage"
   /** Client is in simulation/placeholder mode — no real on-chain call made. */
   | "simulation_mode"
@@ -360,4 +360,91 @@ export interface IHTLCClient<TCreateInput = unknown, TSigner = unknown> {
    *   `commitment_not_finalized`, or `tx_rejected`
    */
   refundOrder(orderId: string, signer?: TSigner): Promise<HTLCTxResult>;
+}
+
+// ── Solana order PDA derivation contract ────────────────────────────────────
+
+/**
+ * Length in bytes of a Solana HTLC hashlock / preimage.
+ *
+ * The Anchor program derives order PDAs from the raw 32-byte hashlock, so the
+ * SDK must enforce the exact same fixed width before deriving or submitting.
+ */
+export const SOLANA_HASHLOCK_BYTES = 32;
+
+/** Anchor seed prefix used for Solana HTLC order PDAs. */
+export const SOLANA_ORDER_SEED_PREFIX = "order";
+
+/**
+ * Normalise a hashlock/preimage input into a fixed-width 32-byte array.
+ *
+ * Accepts a `0x`-prefixed hex string, a bare hex string, or a `Uint8Array`.
+ * Throws `HTLCError` with code `invalid_preimage` when the input is not
+ * exactly 32 bytes — this mirrors the Anchor program's seed-length check so
+ * malformed inputs are rejected identically on both sides.
+ */
+export function normalizeSolanaHashlock(input: string | Uint8Array): Uint8Array {
+  let bytes: Uint8Array;
+
+  if (typeof input === "string") {
+    const hex = input.startsWith("0x") || input.startsWith("0X") ? input.slice(2) : input;
+    if (hex.length !== SOLANA_HASHLOCK_BYTES * 2 || !/^[0-9a-fA-F]+$/.test(hex)) {
+      throw new HTLCError({
+        code: "invalid_preimage",
+        message: `Solana hashlock must be exactly ${SOLANA_HASHLOCK_BYTES} bytes of hex`,
+        retryable: false,
+      });
+    }
+    bytes = new Uint8Array(SOLANA_HASHLOCK_BYTES);
+    for (let i = 0; i < SOLANA_HASHLOCK_BYTES; i++) {
+      bytes[i] = parseInt(hex.slice(i * 2, i * 2 + 2), 16);
+    }
+  } else if (input instanceof Uint8Array) {
+    if (input.length !== SOLANA_HASHLOCK_BYTES) {
+      throw new HTLCError({
+        code: "invalid_preimage",
+        message: `Solana hashlock must be exactly ${SOLANA_HASHLOCK_BYTES} bytes`,
+        retryable: false,
+      });
+    }
+    bytes = new Uint8Array(input);
+  } else {
+    throw new HTLCError({
+      code: "invalid_preimage",
+      message: "Solana hashlock must be a hex string or Uint8Array",
+      retryable: false,
+    });
+  }
+
+  return bytes;
+}
+
+/**
+ * Build the ordered Anchor PDA seed list for a Solana HTLC order.
+ *
+ * The seed layout must match the Rust program exactly:
+ *   `[SOLANA_ORDER_SEED_PREFIX, hashlock(32 bytes)]`
+ *
+ * Exposed so property tests can compare the SDK's seed derivation against the
+ * Anchor program's derivation for the same shared vectors.
+ */
+export function solanaOrderSeeds(hashlock: string | Uint8Array): Uint8Array[] {
+  const bytes = normalizeSolanaHashlock(hashlock);
+  return [new TextEncoder().encode(SOLANA_ORDER_SEED_PREFIX), bytes];
+}
+
+/**
+ * Derive the Solana HTLC order PDA for a hashlock.
+ *
+ * `findProgramAddress` is injected so this module stays free of a hard
+ * `@solana/web3.js` dependency; callers pass the standard implementation.
+ */
+export function deriveSolanaOrderPda(
+  hashlock: string | Uint8Array,
+  programId: string,
+  findProgramAddress: (seeds: Uint8Array[], programId: string) => [string, number],
+): { address: string; bump: number; seeds: Uint8Array[] } {
+  const seeds = solanaOrderSeeds(hashlock);
+  const [address, bump] = findProgramAddress(seeds, programId);
+  return { address, bump, seeds };
 }
