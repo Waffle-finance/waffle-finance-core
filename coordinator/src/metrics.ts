@@ -384,6 +384,32 @@ export const solanaPlaceholderMode = new Gauge({
   registers: [registry],
 });
 
+// ── RPC budget metrics ─────────────────────────────────────────────────────────
+
+/** RPC requests allowed by the budget tracker, by service/chain/kind/priority. */
+export const rpcRequestsAllowed = new Counter({
+  name: "coordinator_rpc_requests_allowed_total",
+  help: "Total RPC requests allowed by the budget tracker",
+  labelNames: ["service", "chain", "kind", "priority"] as const,
+  registers: [registry]
+});
+
+/** RPC requests denied by the budget tracker, by service/chain/kind/priority/reason. */
+export const rpcRequestsDenied = new Counter({
+  name: "coordinator_rpc_requests_denied_total",
+  help: "Total RPC requests denied by the budget tracker",
+  labelNames: ["service", "chain", "kind", "priority", "reason"] as const,
+  registers: [registry]
+});
+
+/** In-flight RPC requests per service and chain. */
+export const rpcConcurrencyInFlight = new Gauge({
+  name: "coordinator_rpc_concurrency_in_flight",
+  help: "Number of in-flight RPC requests per service and chain",
+  labelNames: ["service", "chain"] as const,
+  registers: [registry]
+});
+
 // ── Maintenance scheduler metrics ─────────────────────────────────────────────
 
 /**
