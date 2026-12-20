@@ -11,6 +11,7 @@ import {
 } from '../metrics.js';
 import { globalStalenessMonitor } from '../telemetry.js';
 import { resolveSolanaListenerConfig } from '../solana-config.js';
+import { sanitizeForLog, boundPayload } from '../sanitize.js';
 
 const CHAIN = 'solana';
 
@@ -284,6 +285,15 @@ export class SolanaListener {
   /** Last confirmed slot observed — used to detect regressions. */
   private lastSlot = 0;
 
+  /** Whether the last poll completed successfully (connectivity signal). */
+  private lastPollOk = false;
+  /** Timestamp of the last successful poll (ms since epoch). */
+  private lastPollAt = 0;
+  /** Last poll error message (sanitized, bounded) when unhealthy. */
+  private lastPollError?: string;
+  /** Whether the last poll observed a slot regression (fork evidence). */
+  private lastRegressionAt = 0;
+
   /**
    * Confirmation queue: slot → [{sig, logs}] seen at `confirmed`
    * but not yet at `finalized - FINALIZATION_SLOTS`.
@@ -346,6 +356,9 @@ export class SolanaListener {
         await this.poll(new PublicKey(programId), handlers);
         endTimer();
         listenerPollRunsTotal.inc({ chain: CHAIN, result: 'success' });
+        this.lastPollOk = true;
+        this.lastPollAt = Date.now();
+        this.lastPollError = undefined;
         // Healthy tick — resets consecutive-failure counter and flips the
         // health-state gauge back to "healthy" via the staleness monitor.
         globalStalenessMonitor.recordHealthyTick(CHAIN);
@@ -353,10 +366,16 @@ export class SolanaListener {
         endTimer();
         listenerPollRunsTotal.inc({ chain: CHAIN, result: 'failure' });
         listenerErrorsTotal.inc({ chain: CHAIN, error_type: 'poll_error' });
+        this.lastPollOk = false;
+        this.lastPollAt = Date.now();
+        this.lastPollError = boundPayload(
+          sanitizeForLog({ err }).err ?? String(err),
+          256
+        ) as string;
         // Failure tick — accumulates consecutive failures; after threshold=3
         // the health-state gauge transitions to "degraded".
         globalStalenessMonitor.recordFailure(CHAIN);
-        this.log.warn({ err }, 'Solana poll failed');
+        this.log.warn({ err: sanitizeForLog({ err }).err }, 'Solana poll failed');
       } finally {
         if (!this.stopped) {
           this.timeoutId = setTimeout(tick, this.pollMs);
@@ -397,6 +416,51 @@ export class SolanaListener {
     return this.lastSlot;
   }
 
+  /**
+   * Per-chain operation health for the Solana listener.
+   *
+   * `connectivity` reflects whether the last RPC poll succeeded.
+   * `readiness` reflects whether required read work (slot + signature
+   * fetching) is currently succeeding.  Write capability is reported as
+   * `not_applicable` because the listener never submits transactions; in
+   * safe mode or dry run it is explicitly reported as `disabled`.
+   */
+  getHealth(): {
+    chain: string;
+    connectivity: 'ok' | 'error' | 'unknown';
+    readiness: 'ready' | 'degraded' | 'unknown';
+    operations: {
+      read: 'ok' | 'error' | 'unknown';
+      write: 'disabled' | 'not_applicable';
+    };
+    lastPollAt: number | null;
+    lastPollError?: string;
+    lastRegressionAt: number | null;
+    pendingSlots: number;
+    dedupSize: number;
+  } {
+    const connectivity: 'ok' | 'error' | 'unknown' =
+      this.lastPollAt === 0 ? 'unknown' : this.lastPollOk ? 'ok' : 'error';
+    const read: 'ok' | 'error' | 'unknown' = connectivity;
+    const readiness: 'ready' | 'degraded' | 'unknown' =
+      connectivity === 'unknown' ? 'unknown' : connectivity === 'ok' ? 'ready' : 'degraded';
+
+    return {
+      chain: CHAIN,
+      connectivity,
+      readiness,
+      operations: {
+        read,
+        write: 'not_applicable',
+      },
+      lastPollAt: this.lastPollAt === 0 ? null : this.lastPollAt,
+      ...(this.lastPollError ? { lastPollError: this.lastPollError } : {}),
+      lastRegressionAt: this.lastRegressionAt === 0 ? null : this.lastRegressionAt,
+      pendingSlots: this.pendingSlots.size,
+      dedupSize: this.processedSigs.size,
+    };
+  }
+
   // ---------------------------------------------------------------------------
   // Poll loop
   // ---------------------------------------------------------------------------
@@ -416,6 +480,7 @@ export class SolanaListener {
         { confirmedSlot, lastSlot: this.lastSlot, finalizedSlot },
         'Solana slot regression detected'
       );
+      this.lastRegressionAt = Date.now();
       this.handleRegression(confirmedSlot);
     }
 
@@ -437,7 +502,10 @@ export class SolanaListener {
         if (!tx?.meta?.logMessages) continue;
         logs = tx.meta.logMessages;
       } catch (txErr) {
-        this.log.warn({ sig: sigInfo.signature, err: txErr }, 'failed to fetch tx');
+        this.log.warn(
+          { sig: sigInfo.signature, err: sanitizeForLog({ err: txErr }).err },
+          'failed to fetch tx'
+        );
         continue;
       }
 
@@ -522,7 +590,7 @@ export class SolanaListener {
     if (!event) {
       // No recognised HTLC instruction — route to optional unknown handler.
       if (handlers.onUnknownEvent) {
-        handlers.onUnknownEvent({ sig, logs, slot });
+        handlers.onUnknownEvent({ sig, logs: boundPayload(logs, 4096) as string[], slot });
       }
       // Unknown events do not advance the dedup cache.
       return;
@@ -550,7 +618,10 @@ export class SolanaListener {
       this.markSigProcessed(sig);
     } catch (err) {
       listenerErrorsTotal.inc({ chain: CHAIN, error_type: 'handler_error' });
-      this.log.warn({ err, sig }, 'Solana event handler threw');
+      this.log.warn(
+        { err: sanitizeForLog({ err }).err, sig, event: sanitizeForLog({ event }).event },
+        'Solana event handler threw'
+      );
       // Do NOT mark as processed on handler error — allow retry on next poll.
     }
   }

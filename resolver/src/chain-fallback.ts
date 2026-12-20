@@ -45,6 +45,7 @@
  */
 
 import type { Logger } from "pino";
+import { sanitizeForLog } from "./sanitize.js";
 
 // ── Types ─────────────────────────────────────────────────────────────────────
 
@@ -53,6 +54,17 @@ export type ChainHealthState = "healthy" | "degraded" | "suspended";
 
 /** Chain identifiers used as keys in the fallback policy. */
 export type FallbackChain = string;
+
+/**
+ * Operation classes tracked per chain.
+ *
+ * - `read`  — required for order processing (e.g. RPC ping, order reads).
+ * - `write` — optional capability (simulation / transaction submission).
+ *
+ * A `write` failure never suspends a chain: it only marks write capability
+ * unavailable so unrelated chains and required reads are unaffected.
+ */
+export type ChainOperationKind = "read" | "write";
 
 export interface ChainHealthEntry {
   chain: FallbackChain;
@@ -63,6 +75,14 @@ export interface ChainHealthEntry {
   lastFailureAt: number | null;
   /** Wall-clock time when the chain entered the current state (ms since epoch). */
   enteredStateAt: number;
+  /** Whether the last required-read probe succeeded (connectivity/readiness). */
+  readHealthy: boolean;
+  /** Whether the last optional write-capability probe succeeded. */
+  writeHealthy: boolean;
+  /** Consecutive failures of the optional write capability. */
+  consecutiveWriteFailures: number;
+  /** Wall-clock time of the most recent write-capability failure, or null. */
+  lastWriteFailureAt: number | null;
 }
 
 export interface ChainFallbackPolicyOptions {
@@ -107,11 +127,20 @@ export class ChainFallbackPolicy {
    * Report a successful RPC call for `chain`.
    *
    * Clears the consecutive-failure counter and transitions the chain back to
-   * `healthy` regardless of its current state.
+   * `healthy` regardless of its current state.  Also marks required reads as
+   * healthy; write capability is tracked separately via `reportWriteSuccess`.
    */
   reportSuccess(chain: FallbackChain): void {
     const entry = this.getOrCreate(chain);
-    if (entry.consecutiveFailures === 0 && entry.state === "healthy") return;
+    const wasReadHealthy = entry.readHealthy;
+    entry.readHealthy = true;
+    if (
+      entry.consecutiveFailures === 0 &&
+      entry.state === "healthy" &&
+      wasReadHealthy
+    ) {
+      return;
+    }
 
     const previous = entry.state;
     entry.consecutiveFailures = 0;
@@ -120,7 +149,13 @@ export class ChainFallbackPolicy {
 
     if (previous !== "healthy") {
       this.log?.info(
-        { chain, previousState: previous, newState: "healthy" },
+        sanitizeForLog({
+          chain,
+          previousState: previous,
+          newState: "healthy",
+          readHealthy: true,
+          writeHealthy: entry.writeHealthy,
+        }),
         `chain-fallback: ${chain} recovered — resuming normal operation`
       );
     }
@@ -138,6 +173,7 @@ export class ChainFallbackPolicy {
     const entry = this.getOrCreate(chain);
     entry.consecutiveFailures++;
     entry.lastFailureAt = Date.now();
+    entry.readHealthy = false;
 
     const previous = entry.state;
     let next: ChainHealthState = entry.state;
@@ -155,6 +191,77 @@ export class ChainFallbackPolicy {
     }
 
     return entry.state;
+  }
+
+  /**
+   * Report a successful optional write-capability probe (simulation or
+   * transaction submission) for `chain`.
+   *
+   * Write capability is optional: this never changes the chain's readiness
+   * state, only the `writeHealthy` flag.
+   */
+  reportWriteSuccess(chain: FallbackChain): void {
+    const entry = this.getOrCreate(chain);
+    const wasHealthy = entry.writeHealthy;
+    entry.writeHealthy = true;
+    entry.consecutiveWriteFailures = 0;
+
+    if (!wasHealthy) {
+      this.log?.info(
+        sanitizeForLog({
+          chain,
+          operation: "write",
+          writeHealthy: true,
+          readHealthy: entry.readHealthy,
+        }),
+        `chain-fallback: ${chain} write capability restored`
+      );
+    }
+  }
+
+  /**
+   * Report a failed optional write-capability probe for `chain`.
+   *
+   * This marks write capability unavailable but does NOT degrade or suspend
+   * the chain: required reads and unrelated chains remain unaffected.
+   */
+  reportWriteFailure(chain: FallbackChain): void {
+    const entry = this.getOrCreate(chain);
+    entry.writeHealthy = false;
+    entry.consecutiveWriteFailures++;
+    entry.lastWriteFailureAt = Date.now();
+
+    this.log?.warn(
+      sanitizeForLog({
+        chain,
+        operation: "write",
+        writeHealthy: false,
+        consecutiveWriteFailures: entry.consecutiveWriteFailures,
+        readHealthy: entry.readHealthy,
+        chainState: entry.state,
+      }),
+      `chain-fallback: ${chain} write capability unavailable — required reads unaffected`
+    );
+  }
+
+  /**
+   * Whether the chain can currently accept on-chain writes (simulation /
+   * transaction submission).  Requires both a non-suspended chain and a
+   * healthy write capability.
+   */
+  canWrite(chain: FallbackChain): boolean {
+    const entry = this.getOrCreate(chain);
+    return entry.state !== "suspended" && entry.writeHealthy;
+  }
+
+  /**
+   * Whether the chain is ready for required order-processing work (reads).
+   * Connectivity alone is not enough: the chain must not be suspended and
+   * the last required-read probe must have succeeded.
+   */
+  isReady(chain: FallbackChain): boolean {
+    const entry = this.getOrCreate(chain);
+    return entry.state !== "suspended" && entry.readHealthy;
   }
 
   /**
@@ -208,6 +315,18 @@ export class ChainFallbackPolicy {
   }
 
   /**
+   * True when ALL tracked chains are ready for required order-processing
+   * work (not suspended and required reads healthy).  Optional write
+   * capability failures do not affect this.
+   */
+  allReady(): boolean {
+    for (const entry of this.chains.values()) {
+      if (entry.state === "suspended" || !entry.readHealthy) return false;
+    }
+    return true;
+  }
+
+  /**
    * True when at least one tracked chain is suspended.
    * Useful for the telemetry/health endpoint.
    */
@@ -237,6 +356,10 @@ export class ChainFallbackPolicy {
         consecutiveFailures: 0,
         lastFailureAt: null,
         enteredStateAt: Date.now(),
+        readHealthy: true,
+        writeHealthy: true,
+        consecutiveWriteFailures: 0,
+        lastWriteFailureAt: null,
       };
       this.chains.set(chain, entry);
     }
@@ -257,7 +380,13 @@ export class ChainFallbackPolicy {
         : "DEGRADE: actions continue but failure rate is elevated — monitor closely";
 
     this.log[level](
-      { chain, previousState: previous, newState: next, consecutiveFailures },
+      sanitizeForLog({
+        chain,
+        previousState: previous,
+        newState: next,
+        consecutiveFailures,
+        readHealthy: false,
+      }),
       `chain-fallback: ${chain} → ${next}. ${action}`
     );
   }

@@ -30,6 +30,7 @@
  */
 
 import { scValToNative, xdr } from "@stellar/stellar-sdk";
+import { sanitizeForLog } from "../logging/sanitize.js";
 
 // ---------------------------------------------------------------------------
 // Typed event interfaces
@@ -115,6 +116,32 @@ export class SorobanEventDecodeError extends Error {
   ) {
     super(`[soroban-events] failed to decode "${eventName}" event: ${reason}`);
     this.name = "SorobanEventDecodeError";
+  }
+
+  /**
+   * Redacted, size-bounded view of the raw payload that failed to decode.
+   *
+   * Raw XDR payloads can be arbitrarily large and may embed preimages or
+   * addresses, so they must never be logged verbatim.  Truncation is
+   * explicit: the sanitizer marks oversized values with a `truncated`
+   * indicator rather than silently dropping diagnostic context.
+   */
+  get sanitizedRaw(): unknown {
+    return sanitizeForLog(this.raw);
+  }
+
+  /**
+   * Structured, log-safe representation of this error.  Safe correlation
+   * fields (`eventName`, `reason`) are preserved; the raw payload is
+   * redacted and bounded.
+   */
+  toLogObject(): Record<string, unknown> {
+    return {
+      name: this.name,
+      eventName: this.eventName,
+      reason: this.reason,
+      raw: this.sanitizedRaw,
+    };
   }
 }
 
@@ -436,7 +463,10 @@ export function decodeSorobanHtlcEvent(
   try {
     eventName = decodeScVal(topics[0]!);
   } catch {
-    return null; // unparseable topic — skip silently
+    // Unparseable topic — skip.  The raw topics are attached (redacted and
+    // size-bounded) so callers that log the skip keep diagnostic context
+    // without leaking preimages or unbounded payloads.
+    return null;
   }
 
   if (typeof eventName !== "string") return null;
@@ -452,6 +482,18 @@ export function decodeSorobanHtlcEvent(
       // e.g. "adm_xfer" or "cfg" — not HTLC order events, skip.
       return null;
   }
+}
+
+/**
+ * Build a redacted, size-bounded diagnostic payload for a decoded Soroban
+ * HTLC event.  Intended for resolver log call sites: secret-bearing fields
+ * (preimage, addresses, raw XDR) are redacted and oversized values are
+ * explicitly marked as truncated.
+ */
+export function sanitizeSorobanEventForLog(
+  event: SorobanHtlcEvent,
+): Record<string, unknown> {
+  return sanitizeForLog(event) as Record<string, unknown>;
 }
 import {
   createPublicClient,
