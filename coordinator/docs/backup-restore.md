@@ -61,6 +61,19 @@ The restore script:
 6. Check `/healthz`, `/readyz`, and `/metrics`.
 7. Confirm `schema_migrations` contains the expected latest migration.
 
+## Recovery objectives
+
+| Objective | Target | Measured by |
+|-----------|--------|-------------|
+| RTO (Recovery Time Objective) | 30 seconds | `db:restore-drill` total duration |
+| RPO (Recovery Point Objective) | 60 seconds | Backup cadence vs. last transaction |
+
+The restore drill (`pnpm --filter @wafflefinance/coordinator db:restore-drill`) seeds a
+known dataset, backs it up, restores it into an isolated scratch database, and
+verifies schema integrity, order counts, and coordinator readiness against these
+targets. It never targets production by default — `--target-production` is
+required to point at `DATABASE_URL`.
+
 ## Notes
 
 - The coordinator database is designed as a cache of on-chain state, but backups

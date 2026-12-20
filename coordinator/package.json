@@ -15,7 +15,8 @@
     "clean": "rm -rf dist",
     "seed-demo": "tsx scripts/seed-demo.ts",
     "db:backup": "tsx scripts/db-backup.ts",
-    "db:restore": "tsx scripts/db-restore.ts"
+    "db:restore": "tsx scripts/db-restore.ts",
+    "db:restore-drill": "tsx scripts/db-restore-drill.ts"
   },
   "dependencies": {
     "@wafflefinance/config": "workspace:*",
