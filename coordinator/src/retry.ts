@@ -6,10 +6,12 @@
  * coordinator-specific policies and the FatalStartupError class.
  */
 
-export {
+import {
   retryAsync as retryAsyncBase,
   type RetryPolicy,
 } from "@wafflefinance/sdk/shared-utils";
+
+export type { RetryPolicy };
 
 // ── FatalStartupError ────────────────────────────────────────────────────────
 
@@ -84,6 +86,29 @@ export interface RetryOptions {
  * - Structured retry metadata is surfaced via `opts.onRetry` so the caller
  *   can emit context-rich log entries.
  */
+/** Coordinator-specific operational defaults, kept explicit at the call site. */
+export const COORDINATOR_RETRY_DEFAULTS = {
+  maxAttempts: 5,
+  baseDelayMs: 500,
+  maxDelayMs: 30_000,
+  jitterMs: 200,
+} as const;
+
+/**
+ * Classification adapter: maps coordinator error semantics onto the shared
+ * retry primitive's `shouldRetry` predicate.
+ */
+export function createCoordinatorShouldRetry(
+  userShouldRetry?: (err: unknown) => boolean
+): (err: unknown, attempt: number) => boolean {
+  return (err: unknown, _attempt: number): boolean => {
+    if (err instanceof FatalStartupError) return false;
+    if (err instanceof RetryCancelledError) return false;
+    if (userShouldRetry && !userShouldRetry(err)) return false;
+    return true;
+  };
+}
+
 export async function retryAsync<T>(
   fn: () => Promise<T>,
   opts: RetryOptions = {}
@@ -92,21 +117,16 @@ export async function retryAsync<T>(
     shouldRetry: userShouldRetry,
     onRetry,
     signal,
-    maxAttempts = 5,
-    baseDelayMs = 500,
-    maxDelayMs = 30_000,
-    jitterMs = 200,
+    maxAttempts = COORDINATOR_RETRY_DEFAULTS.maxAttempts,
+    baseDelayMs = COORDINATOR_RETRY_DEFAULTS.baseDelayMs,
+    maxDelayMs = COORDINATOR_RETRY_DEFAULTS.maxDelayMs,
+    jitterMs = COORDINATOR_RETRY_DEFAULTS.jitterMs,
   } = opts;
 
   // Reject immediately if the caller provided an already-aborted signal.
   if (signal?.aborted) throw new RetryCancelledError();
 
-  // Wrap shouldRetry to check for FatalStartupError and AbortSignal first.
-  const shouldRetry = (err: unknown, _attempt: number): boolean => {
-    if (err instanceof FatalStartupError) return false;
-    if (userShouldRetry && !userShouldRetry(err)) return false;
-    return true;
-  };
+  const shouldRetry = createCoordinatorShouldRetry(userShouldRetry);
 
   return retryAsyncBase(fn, {
     maxAttempts,
