@@ -7,6 +7,8 @@ import { runWithContext } from "../request-context.js";
 import {
   observeListenerEventProcessing,
   recordListenerProgress,
+  recordSolanaRateLimitResponse,
+  recordSolanaReplayLag,
   workflowDispatchDecisions,
 } from '../metrics.js';
 import { isSolanaPlaceholder } from '../config.js';
@@ -177,6 +179,10 @@ export class SolanaListener {
   private stopped = false;
   private startingOrStarted = false;
   private timeoutId: ReturnType<typeof setTimeout> | undefined;
+  /** Pending retry timer, cleared on stop() so cancellation halts retries. */
+  private retryTimeoutId: ReturnType<typeof setTimeout> | undefined;
+  /** Abort signal used to cancel in-flight retry waits. */
+  private readonly abortController = new AbortController();
 
   /** Last confirmed slot we observed — used to detect regressions. */
   private lastSlot = 0;
@@ -237,9 +243,14 @@ export class SolanaListener {
 
   stop(): void {
     this.stopped = true;
+    this.abortController.abort();
     if (this.timeoutId !== undefined) {
       clearTimeout(this.timeoutId);
       this.timeoutId = undefined;
+    }
+    if (this.retryTimeoutId !== undefined) {
+      clearTimeout(this.retryTimeoutId);
+      this.retryTimeoutId = undefined;
     }
   }
 
@@ -272,12 +283,81 @@ export class SolanaListener {
       try {
         await this.poll(programPk);
       } catch (err) {
+        if (isRateLimitError(err)) {
+          // Rate-limit failure: checkpoint state (lastSlot / pendingSlots) is
+          // left untouched so recovery resumes from the last durable checkpoint.
+          recordSolanaRateLimitResponse('poll');
+          const delayMs = this.computeRateLimitDelay(err, 0);
+          this.log.warn(
+            { err, delayMs },
+            'Solana RPC rate-limited during poll — backing off without advancing cursor'
+          );
+          await this.sleep(delayMs);
+          continue;
+        }
         this.log.warn({ err }, 'Solana poll failed');
       }
 
-      await new Promise<void>(r => {
-        this.timeoutId = setTimeout(r, this.cfg.pollIntervalMs);
-      });
+      if (this.stopped) break;
+      await this.sleep(this.cfg.pollIntervalMs);
+    }
+  }
+
+  /** Bounded backoff delay for a rate-limit response, honoring retry-after. */
+  private computeRateLimitDelay(err: unknown, attempt: number): number {
+    const retryAfter = extractRetryAfterMs(err);
+    if (retryAfter !== undefined) {
+      return Math.min(retryAfter, RATE_LIMIT_MAX_DELAY_MS);
+    }
+    const exponential = RATE_LIMIT_BASE_DELAY_MS * 2 ** attempt;
+    return Math.min(exponential, RATE_LIMIT_MAX_DELAY_MS);
+  }
+
+  /** Cancellable sleep used for poll intervals and rate-limit backoff. */
+  private sleep(ms: number): Promise<void> {
+    if (this.stopped) return Promise.resolve();
+    return new Promise<void>((resolve) => {
+      const onAbort = () => {
+        if (this.retryTimeoutId !== undefined) {
+          clearTimeout(this.retryTimeoutId);
+          this.retryTimeoutId = undefined;
+        }
+        resolve();
+      };
+      this.abortController.signal.addEventListener('abort', onAbort, { once: true });
+      this.retryTimeoutId = setTimeout(() => {
+        this.abortController.signal.removeEventListener('abort', onAbort);
+        this.retryTimeoutId = undefined;
+        resolve();
+      }, ms);
+    });
+  }
+
+  /**
+   * Runs an RPC call with bounded 429/retry-after retry handling.
+   * Retries are capped at RATE_LIMIT_MAX_RETRIES and stop immediately on
+   * cancellation.  On exhaustion the last error is rethrown so the caller
+   * can leave checkpoint state unchanged.
+   */
+  private async withRateLimitRetry<T>(label: string, fn: () => Promise<T>): Promise<T> {
+    let attempt = 0;
+    for (;;) {
+      try {
+        return await fn();
+      } catch (err) {
+        if (!isRateLimitError(err) || attempt >= RATE_LIMIT_MAX_RETRIES || this.stopped) {
+          throw err;
+        }
+        recordSolanaRateLimitResponse(label);
+        const delayMs = this.computeRateLimitDelay(err, attempt);
+        attempt += 1;
+        this.log.warn(
+          { label, attempt, delayMs },
+          'Solana RPC rate-limited — retrying after bounded backoff'
+        );
+        await this.sleep(delayMs);
+        if (this.stopped) throw err;
+      }
     }
   }
 
@@ -288,8 +368,12 @@ export class SolanaListener {
     // All RPC calls are routed through the provider so a degraded primary
     // endpoint transparently falls back to a configured secondary (#713).
     const [finalizedSlot, confirmedSlot] = await Promise.all([
-      this.rpcProvider.withFallback(conn => conn.getSlot('finalized'), 'getSlot(finalized)'),
-      this.rpcProvider.withFallback(conn => conn.getSlot('confirmed'), 'getSlot(confirmed)'),
+      this.withRateLimitRetry('getSlot(finalized)', () =>
+        this.rpcProvider.withFallback(conn => conn.getSlot('finalized'), 'getSlot(finalized)')
+      ),
+      this.withRateLimitRetry('getSlot(confirmed)', () =>
+        this.rpcProvider.withFallback(conn => conn.getSlot('confirmed'), 'getSlot(confirmed)')
+      ),
     ]);
 
     // Report RPC provider health for degraded-mode detection.
@@ -453,13 +537,15 @@ export class SolanaListener {
 
         let tx;
         try {
-          tx = await this.rpcProvider.withFallback(
-            (conn) =>
-              conn.getParsedTransaction(sig, {
-                commitment: "confirmed",
-                maxSupportedTransactionVersion: 0,
-              }),
-            `getParsedTransaction(${sig.slice(0, 8)}…)`
+          tx = await this.withRateLimitRetry(`getParsedTransaction(${sig.slice(0, 8)}…)`, () =>
+            this.rpcProvider.withFallback(
+              (conn) =>
+                conn.getParsedTransaction(sig, {
+                  commitment: "confirmed",
+                  maxSupportedTransactionVersion: 0,
+                }),
+              `getParsedTransaction(${sig.slice(0, 8)}…)`
+            )
           );
         } catch (txErr) {
           this.log.warn({ sig, err: txErr }, "failed to fetch finalized Solana transaction; keeping it queued");

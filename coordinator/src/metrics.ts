@@ -954,6 +954,70 @@ export const solanaPlaceholderMode = new Gauge({
   registers: [registry],
 });
 
+// ── Solana RPC backpressure & rate-limit recovery metrics (#1047) ─────────────
+
+/**
+ * Solana RPC rate-limit (HTTP 429) responses observed by the listener and
+ * reconciler, by chain, endpoint, and outcome.
+ *
+ * `endpoint` is a bounded logical name for the RPC call (e.g. `signatures`,
+ * `account`, `slot`) — never a full URL or API key.
+ * `outcome` values:
+ *   - `retry`      — the request will be retried after a bounded backoff
+ *   - `exhausted`  — retries were exhausted and the call failed
+ *   - `cancelled`  — a pending retry was aborted by shutdown/cancellation
+ *
+ * A sustained `retry` rate indicates provider quota pressure; a rising
+ * `exhausted` rate means the bounded retry policy is no longer absorbing it.
+ */
+export const solanaRpcRateLimitResponses = new Counter({
+  name: 'coordinator_solana_rpc_rate_limit_responses_total',
+  help: 'Solana RPC 429 rate-limit responses by chain, endpoint, and outcome (retry|exhausted|cancelled)',
+  labelNames: ['chain', 'endpoint', 'outcome'] as const,
+  registers: [registry],
+});
+
+/**
+ * Replay lag observed by the Solana listener/reconciler, in slots, by chain.
+ *
+ * Set whenever a replay or reconciliation pass computes the distance between
+ * the last durable checkpoint and the observed chain tip.  A flat value while
+ * the chain advances (or a value that grows across passes) indicates the
+ * listener is being held back — e.g. by provider rate limiting.
+ */
+export const solanaReplayLagSlots = new Gauge({
+  name: 'coordinator_solana_replay_lag_slots',
+  help: 'Replay lag in slots between the last durable checkpoint and the observed chain tip, by chain',
+  labelNames: ['chain'] as const,
+  registers: [registry],
+});
+
+/**
+ * Record a Solana RPC rate-limit (429) response.
+ *
+ * @param chain    chain label (e.g. `solana`)
+ * @param endpoint bounded logical endpoint name (e.g. `signatures`, `account`)
+ * @param outcome  `retry` | `exhausted` | `cancelled`
+ */
+export function recordSolanaRpcRateLimit(
+  chain: string,
+  endpoint: string,
+  outcome: 'retry' | 'exhausted' | 'cancelled',
+): void {
+  solanaRpcRateLimitResponses.inc({ chain, endpoint, outcome });
+}
+
+/**
+ * Record the current Solana replay lag in slots.
+ *
+ * @param chain chain label (e.g. `solana`)
+ * @param slots non-negative lag in slots; negative values are clamped to 0
+ */
+export function recordSolanaReplayLag(chain: string, slots: number): void {
+  if (!Number.isFinite(slots)) return;
+  solanaReplayLagSlots.set({ chain }, Math.max(slots, 0));
+}
+
 // ── Maintenance scheduler metrics ─────────────────────────────────────────────
 
 /**

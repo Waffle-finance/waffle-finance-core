@@ -79,6 +79,8 @@ import {
   reconciliationDuplicatesSkipped,
   sorobanDecodeErrors,
   workflowDispatchDecisions,
+  reconciliationRateLimitResponses,
+  reconciliationReplayLag,
 } from "../metrics.js";
 import { classifyError, recordError, ErrorCode } from "../errors.js";
 import { isTerminal } from "../state-machine/order-machine.js";
@@ -223,6 +225,19 @@ export class Reconciler {
   // Whether cursors have been initialised from the DB.
   private cursorsReady = false;
 
+  // Solana RPC backpressure state.  A rate-limited Solana run must not advance
+  // the durable cursor and must not burst requests; retries are bounded and
+  // honour provider retry-after guidance.
+  private solanaRateLimited = false;
+  private solanaRetryAfterMs: number | null = null;
+  private solanaRateLimitCount = 0;
+  private solanaCancelRequested = false;
+  private solanaPendingRetryTimer: ReturnType<typeof setTimeout> | null = null;
+  private solanaPendingRetryReject: ((err: Error) => void) | null = null;
+  private solanaLastDurableSlot = 0;
+  private solanaReplayLagSlots = 0;
+=======
+
   private status: ReconciliationStatus = {
     lastRunAt: null,
     lastRunOk: null,
@@ -348,6 +363,200 @@ export class Reconciler {
 
   getStatus(): ReconciliationStatus {
     return { ...this.status };
+  }
+
+  /**
+   * Expose the current Solana rate-limit condition so operators and tests can
+   * observe backpressure without scraping logs.
+   */
+  getSolanaRateLimitState(): {
+    rateLimited: boolean;
+    retryAfterMs: number | null;
+    rateLimitCount: number;
+    lastDurableSlot: number;
+    replayLagSlots: number;
+  } {
+    return {
+      rateLimited: this.solanaRateLimited,
+      retryAfterMs: this.solanaRetryAfterMs,
+      rateLimitCount: this.solanaRateLimitCount,
+      lastDurableSlot: this.solanaLastDurableSlot,
+      replayLagSlots: this.solanaReplayLagSlots,
+    };
+  }
+
+  /**
+   * Request cancellation of any pending Solana retry.  Pending retry timers
+   * are cleared immediately and the in-flight retry rejects with a
+   * cancellation error so the run unwinds without advancing the cursor.
+   */
+  cancelSolanaRetries(): void {
+    this.solanaCancelRequested = true;
+    if (this.solanaPendingRetryTimer !== null) {
+      clearTimeout(this.solanaPendingRetryTimer);
+      this.solanaPendingRetryTimer = null;
+    }
+    const reject = this.solanaPendingRetryReject;
+    this.solanaPendingRetryReject = null;
+    if (reject) {
+      reject(new Error("solana retry cancelled"));
+    }
+  }
+
+  /** Reset cancellation so a subsequent run can retry normally. */
+  resetSolanaCancellation(): void {
+    this.solanaCancelRequested = false;
+  }
+
+  /**
+   * Detect a Solana RPC rate-limit (HTTP 429) response and extract any
+   * provider retry-after guidance in milliseconds.
+   */
+  private parseSolanaRateLimit(err: unknown): { rateLimited: boolean; retryAfterMs: number | null } {
+    if (!err || typeof err !== "object") return { rateLimited: false, retryAfterMs: null };
+    const e = err as any;
+    const status = e.status ?? e.statusCode ?? e.response?.status ?? e.httpStatus;
+    const message = typeof e.message === "string" ? e.message : "";
+    const rateLimited =
+      status === 429 ||
+      /429/.test(message) ||
+      /too many requests/i.test(message) ||
+      /rate.?limit/i.test(message);
+    if (!rateLimited) return { rateLimited: false, retryAfterMs: null };
+
+    let retryAfterMs: number | null = null;
+    const headers = e.headers ?? e.response?.headers;
+    const rawHeader =
+      typeof headers?.get === "function"
+        ? headers.get("retry-after") ?? headers.get("Retry-After")
+        : headers?.["retry-after"] ?? headers?.["Retry-After"];
+    const rawBody = e.retryAfter ?? e.retry_after ?? e.response?.data?.retryAfter;
+    const raw = rawHeader ?? rawBody;
+    if (raw !== undefined && raw !== null) {
+      const asNumber = Number(raw);
+      if (Number.isFinite(asNumber) && asNumber >= 0) {
+        // Numeric retry-after is expressed in seconds.
+        retryAfterMs = asNumber * 1000;
+      } else {
+        const parsed = Date.parse(String(raw));
+        if (Number.isFinite(parsed)) {
+          retryAfterMs = Math.max(0, parsed - Date.now());
+        }
+      }
+    }
+    return { rateLimited: true, retryAfterMs };
+  }
+
+  /**
+   * Bounded backoff for Solana rate-limit retries.  Honours provider
+   * retry-after guidance when present, otherwise uses exponential backoff,
+   * always clamped to a hard ceiling so a temporary quota response cannot
+   * turn into an unbounded request burst or an unbounded wait.
+   */
+  private computeSolanaBackoffMs(attempt: number, retryAfterMs: number | null): number {
+    const base = 250;
+    const maxBackoff = 5_000;
+    const exponential = Math.min(maxBackoff, base * 2 ** Math.max(0, attempt - 1));
+    if (retryAfterMs !== null && Number.isFinite(retryAfterMs)) {
+      return Math.min(maxBackoff, Math.max(0, retryAfterMs));
+    }
+    return exponential;
+  }
+
+  /**
+   * Sleep for the given delay, aborting immediately if cancellation has been
+   * requested.  Used between bounded Solana rate-limit retries.
+   */
+  private waitForSolanaRetry(delayMs: number): Promise<void> {
+    if (this.solanaCancelRequested) {
+      return Promise.reject(new Error("solana retry cancelled"));
+    }
+    return new Promise<void>((resolve, reject) => {
+      this.solanaPendingRetryReject = reject;
+      this.solanaPendingRetryTimer = setTimeout(() => {
+        this.solanaPendingRetryTimer = null;
+        this.solanaPendingRetryReject = null;
+        if (this.solanaCancelRequested) {
+          reject(new Error("solana retry cancelled"));
+          return;
+        }
+        resolve();
+      }, delayMs);
+    });
+  }
+
+  /**
+   * Execute a Solana RPC call with bounded retry on 429 responses.  Retries
+   * honour provider retry-after guidance, are capped in count and delay, and
+   * stop immediately on cancellation.  On exhaustion the original rate-limit
+   * error is rethrown so the caller can preserve the durable checkpoint.
+   */
+  private async withSolanaRateLimitRetry<T>(
+    operation: string,
+    fn: () => Promise<T>,
+    maxAttempts = 4,
+  ): Promise<T> {
+    let attempt = 0;
+    // eslint-disable-next-line no-constant-condition
+    while (true) {
+      attempt++;
+      try {
+        const result = await fn();
+        if (this.solanaRateLimited) {
+          this.log.info(
+            { operation, attempts: attempt, lastDurableSlot: this.solanaLastDurableSlot },
+            "reconciler: Solana rate-limit recovered — resuming from last durable checkpoint",
+          );
+        }
+        this.solanaRateLimited = false;
+        this.solanaRetryAfterMs = null;
+        return result;
+      } catch (err) {
+        const { rateLimited, retryAfterMs } = this.parseSolanaRateLimit(err);
+        if (!rateLimited) throw err;
+
+        this.solanaRateLimited = true;
+        this.solanaRetryAfterMs = retryAfterMs;
+        this.solanaRateLimitCount++;
+        reconciliationRateLimitResponses.inc({ chain: "solana", operation });
+        reconciliationReplayLag.set({ chain: "solana" }, this.solanaReplayLagSlots);
+
+        if (this.solanaCancelRequested) {
+          this.log.warn(
+            { operation, attempt, lastDurableSlot: this.solanaLastDurableSlot },
+            "reconciler: Solana rate-limit retry cancelled — cursor preserved",
+          );
+          throw err;
+        }
+
+        if (attempt >= maxAttempts) {
+          this.log.warn(
+            {
+              operation,
+              attempts: attempt,
+              retryAfterMs,
+              lastDurableSlot: this.solanaLastDurableSlot,
+            },
+            "reconciler: Solana rate-limit retries exhausted — cursor preserved at last durable checkpoint",
+          );
+          throw err;
+        }
+
+        const delayMs = this.computeSolanaBackoffMs(attempt, retryAfterMs);
+        this.log.warn(
+          {
+            operation,
+            attempt,
+            maxAttempts,
+            delayMs,
+            retryAfterMs,
+            lastDurableSlot: this.solanaLastDurableSlot,
+          },
+          "reconciler: Solana RPC rate-limited (429) — backing off before retry",
+        );
+        await this.waitForSolanaRetry(delayMs);
+      }
+    }
   }
 
   /**
@@ -1197,7 +1406,17 @@ export class Reconciler {
     if (!this.cfg.solana.programId || this.cfg.solana.programId === "PLACEHOLDER") return 0;
     if (!this.solanaCursor) return 0;
 
-    const tip = await this.solanaConn.getSlot(this.cfg.solana.commitment);
+    // The durable checkpoint is the source of truth for resuming after a
+    // rate-limit failure.  Never advance past it until the run succeeds.
+    const durableSlot = await this.orders.getChainCursor("solana");
+    this.solanaLastDurableSlot = durableSlot;
+
+    const tip = await this.withSolanaRateLimitRetry("getSlot", () =>
+      this.solanaConn.getSlot(this.cfg.solana.commitment),
+    );
+    this.solanaReplayLagSlots = Math.max(0, tip - durableSlot);
+    reconciliationReplayLag.set({ chain: "solana" }, this.solanaReplayLagSlots);
+
     const assessment = this.solanaCursor.assess(tip);
     const decision = buildReplayDecision("solana", assessment);
     this.policy.recordDecision(decision);
@@ -1223,24 +1442,29 @@ export class Reconciler {
 
     let replayed = 0;
     try {
-      const slot = await this.solanaConn.getSlot(this.cfg.solana.commitment);
+      const slot = await this.withSolanaRateLimitRetry("getSlot", () =>
+        this.solanaConn.getSlot(this.cfg.solana.commitment),
+      );
       const minSlot = await this.computeSolanaFromSlot(slot);
-      const programPk = new PublicKey(this.cfg.solana.programId);
 
-      const sigs = await this.solanaConn.getSignaturesForAddress(programPk, {
-        limit: 1000,
-        minContextSlot,
-      });
+      const sigs = await this.withSolanaRateLimitRetry("getSignaturesForAddress", () =>
+        this.solanaConn.getSignaturesForAddress(programPk, {
+          limit: 1000,
+          minContextSlot,
+        }),
+      );
 
       for (const sigInfo of sigs) {
         if (sigInfo.err) continue;
         // Only process signatures within our window.
         if (sigInfo.slot < decision.fromBlock || sigInfo.slot > decision.toBlock) continue;
         try {
-          const tx = await this.solanaConn.getParsedTransaction(sigInfo.signature, {
-            commitment: "confirmed",
-            maxSupportedTransactionVersion: 0,
-          });
+          const tx = await this.withSolanaRateLimitRetry("getParsedTransaction", () =>
+            this.solanaConn.getParsedTransaction(sigInfo.signature, {
+              commitment: "confirmed",
+              maxSupportedTransactionVersion: 0,
+            }),
+          );
           if (!tx?.meta) continue;
           if (tx.meta.err) {
             this.log.warn(
@@ -1261,8 +1485,14 @@ export class Reconciler {
       }
 
       await this.orders.setChainCursor("solana", slot);
+      this.solanaLastDurableSlot = slot;
     } catch (err) {
-      this.log.warn({ err }, "reconciler: Solana signatures fetch failed");
+      // Rate-limit or fetch failure: preserve the last durable checkpoint so
+      // the next run resumes from it without a cursor gap.
+      this.log.warn(
+        { err, lastDurableSlot: this.solanaLastDurableSlot, rateLimited: this.solanaRateLimited },
+        "reconciler: Solana signatures fetch failed — cursor preserved at last durable checkpoint",
+      );
       throw err;
     }
 

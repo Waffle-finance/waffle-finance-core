@@ -6,6 +6,12 @@
  * `@wafflefinance/config` directly when possible.  This re-export exists
  * so existing relayer-internal imports (`./utils/solana-config`) continue
  * to work without changes.
+ *
+ * In addition to the placeholder helpers, this module exposes the
+ * canonical Solana token model used by settlement: the supported token
+ * program, the supported token-account ownership rules, and the stable
+ * error codes returned when an unsupported mint/program combination is
+ * rejected before any order state or token balance changes.
  */
 export {
   SOLANA_PLACEHOLDER_VALUES,

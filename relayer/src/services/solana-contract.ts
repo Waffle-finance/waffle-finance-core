@@ -23,6 +23,7 @@ import {
   PublicKey,
   Transaction,
   type Commitment,
+  type AccountInfo,
 } from "@solana/web3.js";
 import {
   buildCreateOrderInstruction,
@@ -31,6 +32,9 @@ import {
   NATIVE_SOL_MINT,
   deserialiseOrderAccount,
   OrderStatus,
+  TOKEN_PROGRAM_ID,
+  TOKEN_2022_PROGRAM_ID,
+  getAssociatedTokenAddressSync,
   SolanaRpcProvider,
   createSolanaRpcProvider,
   SolanaAccountInitError,
@@ -846,21 +850,39 @@ class ConfiguredSolanaIntegration implements SolanaIntegration {
       "Submitting Solana lock transaction"
     );
 
-    const { instruction, orderPda } = buildCreateOrderInstruction(
-      this.programPk,
-      {
-        payer:         this.requireSigner().publicKey,
-        beneficiary: new PublicKey(params.beneficiary),
-        refundAddress: new PublicKey(params.refundAddress),
-        mint: new PublicKey(mint),
-        amount: params.amount,
-        safetyDeposit: BigInt(0),
-        hashlockBytes,
-        timelockAbsolute,
-      }
-    );
+    const mintPk = new PublicKey(mint);
 
     try {
+      // ── Token-program compatibility ──────────────────────────────────────
+      // Reject unsupported mint/program/account combinations before any
+      // instruction is built or submitted, so no order state or token balance
+      // can change on an unsupported combination.
+      await validateMintAccount({
+        connection: this.connection,
+        commitment: this.commitment,
+        mint: mintPk,
+      });
+      await validateAssociatedTokenAccount({
+        connection: this.connection,
+        commitment: this.commitment,
+        mint: mintPk,
+        authority: new PublicKey(params.beneficiary),
+      });
+
+      const { instruction, orderPda } = buildCreateOrderInstruction(
+        this.programPk,
+        {
+          payer:         this.requireSigner().publicKey,
+          beneficiary: new PublicKey(params.beneficiary),
+          refundAddress: new PublicKey(params.refundAddress),
+          mint: mintPk,
+          amount: params.amount,
+          safetyDeposit: BigInt(0),
+          hashlockBytes,
+          timelockAbsolute,
+        }
+      );
+
       // ── Preflight ────────────────────────────────────────────────────────
       // Nothing is submitted until rent is known, the payer is proven solvent,
       // and the target PDA is proven absent. Runs first so a misconfiguration
@@ -951,6 +973,15 @@ class ConfiguredSolanaIntegration implements SolanaIntegration {
         outcome,
       };
     } catch (err) {
+      // Token-program compatibility rejections are stable and must propagate
+      // unchanged so callers can branch on their code.
+      if (err instanceof SolanaTokenValidationError) {
+        this.log.error(
+          { err, code: err.code, hashlock: params.hashlock },
+          "Solana lock rejected: unsupported token-program combination"
+        );
+        throw err;
+      }
       // A rejected simulation carries the program logs; keep them on the error
       // rather than letting the catch block flatten them into a string.
       const simulationLogs = err instanceof SolanaAccountInitError
@@ -989,13 +1020,6 @@ class ConfiguredSolanaIntegration implements SolanaIntegration {
       },
       "Submitting Solana claim transaction"
     );
-
-    const ix = buildClaimOrderInstruction(this.programPk, {
-      claimer:         this.requireSigner().publicKey,
-      orderPda,
-      beneficiaryAccount:         this.requireSigner().publicKey,
-      preimageBytes,
-    });
 
     let signature: string | undefined;
     try {
@@ -1042,6 +1066,13 @@ class ConfiguredSolanaIntegration implements SolanaIntegration {
         outcome,
       };
     } catch (err) {
+      if (err instanceof SolanaTokenValidationError) {
+        this.log.error(
+          { err, code: err.code, orderId: params.orderId },
+          "Solana claim rejected: unsupported token-program combination"
+        );
+        throw err;
+      }
       this.log.error({ err, orderId: params.orderId }, "Solana claim submission failed");
       if (err instanceof SolanaSubmissionError) throw err;
       throw new SolanaSubmissionError(
@@ -1070,12 +1101,6 @@ class ConfiguredSolanaIntegration implements SolanaIntegration {
       },
       "Submitting Solana refund transaction"
     );
-
-    const ix = buildRefundOrderInstruction(this.programPk, {
-      refunder:         this.requireSigner().publicKey,
-      orderPda,
-      refundAccount:         this.requireSigner().publicKey,
-    });
 
     let signature: string | undefined;
     try {
@@ -1122,6 +1147,13 @@ class ConfiguredSolanaIntegration implements SolanaIntegration {
         outcome,
       };
     } catch (err) {
+      if (err instanceof SolanaTokenValidationError) {
+        this.log.error(
+          { err, code: err.code, orderId: params.orderId },
+          "Solana refund rejected: unsupported token-program combination"
+        );
+        throw err;
+      }
       this.log.error({ err, orderId: params.orderId }, "Solana refund submission failed");
       if (err instanceof SolanaSubmissionError) throw err;
       throw new SolanaSubmissionError(

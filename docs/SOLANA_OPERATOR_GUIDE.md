@@ -99,6 +99,37 @@ solana program set-upgrade-authority <PROGRAM_ID> \
   --new-upgrade-authority <SQUADS_VAULT_ADDRESS>
 ```
 
+### Phase 5: Deployment Verification (Program ID, Executable Status, Upgrade Authority)
+
+Deployment validation must confirm three things against live cluster state before a release is considered complete:
+
+1. **Program ID** — the deployed program account matches the expected program identifier.
+2. **Executable status** — the account is owned by the BPF loader and marked executable.
+3. **Upgrade authority** — the program data account's upgrade authority matches the expected authority.
+
+Pass the expected authority explicitly so the check cannot silently pass on an unintended deployer key:
+
+```bash
+# Production release check (fails on missing, unexpected, or unverifiable authority)
+SOLANA_DEPLOY_EXPECTED_UPGRADE_AUTHORITY=<SQUADS_VAULT_ADDRESS> \
+SOLANA_DEPLOY_MODE=production \
+  npm run solana:verify-deployment -- --program-id <PROGRAM_ID> --url <MAINNET_RPC_URL>
+```
+
+Validation output prints the program identifier and a **redacted** authority status (e.g. `Squads…7xQ2`), never the full key material or keypair paths.
+
+**Failure policy:**
+
+| Condition | Production mode | Testnet / Devnet mode |
+|---|---|---|
+| Program ID mismatch | **Fail** | Fail |
+| Account not executable / wrong owner | **Fail** | Fail |
+| Upgrade authority missing (immutable) | **Fail** unless explicitly expected as `none` | Warn |
+| Upgrade authority unexpected | **Fail** | Warn |
+| Upgrade authority unverifiable (RPC error, missing program data) | **Fail** | Warn |
+
+**Testnet exception policy:** On devnet/testnet, the upgrade authority may legitimately remain on a disposable deployer key for iteration speed. In that mode the check emits a warning and records the observed authority in the deployment report, but does not block the release. The exception is *never* valid for mainnet-beta: a production deployment with an unexpected, missing, or unverifiable authority cannot pass the release check.
+
 ---
 
 ## Devnet Assumptions vs Production Readiness Gap Audit
@@ -210,6 +241,43 @@ const client = new SolanaHTLCClient({
 
 ---
 
+## Supported Token Model
+
+Solana tokens are not interchangeable: a mint, its token accounts, and the authority that signs for them must all belong to a supported token program. The HTLC program validates these relationships **before** any order state or token balance changes, so unsupported combinations fail with a stable error instead of failing deep inside instruction execution.
+
+### Supported Token Program
+
+| Token program | Support | Notes |
+|---|---|---|
+| SPL Token (`TokenkegQfeZyiNwAJbNbGKPFXCWuBvf9Ss623VQ5DA`) | **Supported** | Default for all settlement mints (e.g. USDC, wrapped SOL). |
+| Token-2022 / Token Extensions (`TokenzQdBNbLqP5VEhdkAS6EPFLC1PHnBqCXEpPxuEb`) | **Unsupported** | Rejected explicitly; extensions (transfer fees, hooks, confidential transfers) are not modeled by the HTLC. |
+| Native SOL (lamports, no mint) | **Supported** | Handled as lamports on the Order PDA; no token program involved. |
+
+### Mint and Token-Account Ownership Rules
+
+1. **Mint ownership** — the mint account must be owned by the supported SPL Token program. A mint owned by Token-2022 or any other program is rejected.
+2. **Token-account ownership** — the vault and beneficiary token accounts must be owned by the supported SPL Token program and must be associated with the order's mint.
+3. **Mint match** — the vault token account's `mint` field must equal the mint recorded in the order. A mismatched mint is rejected rather than silently transferring the wrong asset.
+4. **Authority** — the vault token account's delegate/authority must be the Order PDA; a vault whose authority is a user or relayer wallet is rejected.
+5. **Associated Token Account (ATA)** — the beneficiary ATA must be the canonical ATA derived from `(beneficiary, mint, SPL Token program)`. Non-canonical token accounts are rejected. If the ATA does not exist, the SDK prepends `createAssociatedTokenAccountIdempotent` to the claim transaction.
+
+### Stable Error Codes
+
+The program returns these stable error codes (and the SDK maps them to typed errors) for unsupported token configurations:
+
+| Error code | Meaning | SDK error |
+|---|---|---|
+| `UnsupportedTokenProgram` | Mint or token account is owned by an unsupported token program (e.g. Token-2022). | `SolanaTokenProgramError` |
+| `InvalidMintOwner` | Mint account owner is not the supported SPL Token program. | `SolanaTokenProgramError` |
+| `MintMismatch` | Token account mint does not match the order's mint. | `SolanaTokenMismatchError` |
+| `InvalidTokenAccountOwner` | Token account is not owned by the supported token program. | `SolanaTokenProgramError` |
+| `InvalidVaultAuthority` | Vault token account authority is not the Order PDA. | `SolanaTokenAuthorityError` |
+| `MissingAssociatedTokenAccount` | Beneficiary ATA does not exist and was not created in the transaction. | `SolanaAssociatedAccountError` |
+
+All of the above are raised during account validation, so a rejected settlement leaves order state and token balances untouched.
+
+---
+
 ## RPC Degradation & Multi-Endpoint Failover
 
 Production deployments must never rely on a single Solana RPC endpoint. The `@wafflefinance/sdk` includes `SolanaRpcProvider` which manages a resilient multi-endpoint pool with automatic circuit breakers.
@@ -310,6 +378,45 @@ If a claim transaction fails with `AccountNotInitialized` on the token recipient
 1. Prepend `createAssociatedTokenAccountIdempotent` instruction to the claim transaction.
 2. Ensure fee payer has sufficient SOL to cover the ~0.00204 SOL ATA rent exemption.
 3. Re-submit atomic transaction containing both ATA creation and HTLC claim instructions.
+
+### 4. Unsupported Token Program or Mint Mismatch
+
+If settlement fails with `UnsupportedTokenProgram`, `InvalidMintOwner`, `MintMismatch`, `InvalidTokenAccountOwner`, or `InvalidVaultAuthority`:
+1. Confirm the mint is owned by the SPL Token program (`TokenkegQfeZyiNwAJbNbGKPFXCWuBvf9Ss623VQ5DA`), not Token-2022.
+2. Confirm the vault token account's mint and authority match the order.
+3. Do **not** retry with a different token account; the order must be recreated with a supported mint. No funds have moved.
+
+---
+
+## Opt-In Devnet Settlement Run
+
+The deterministic simulator validates protocol semantics but does not prove that the deployed Anchor program, a live RPC, and the SDK transaction builders interoperate. An opt-in devnet suite provides that integration check without making external RPC a prerequisite for every pull request.
+
+### Running the Suite
+
+The suite is **disabled by default**. Local and CI test commands make no network calls and require no funded wallets. To run it, opt in explicitly and point every input at devnet:
+
+```bash
+SOLANA_DEVNET_E2E=1 \
+SOLANA_DEVNET_RPC_URL=https://api.devnet.solana.com \
+SOLANA_DEVNET_WALLET_KEYPAIR=/path/to/devnet-keypair.json \
+SOLANA_HTLC_PROGRAM_TESTNET=<DEVNET_PROGRAM_ID> \
+  npm run test:e2e:devnet
+```
+
+### Safety Guards
+
+1. **Explicit opt-in** — the suite skips unless `SOLANA_DEVNET_E2E=1` is set.
+2. **Devnet-only inputs** — the RPC URL and wallet are validated to target devnet only (genesis hash `EtWTRABZaYq6iMfeYKouRu166VU2xqa1wcaWoxPkrZBG`). Mainnet or testnet endpoints abort the run before any transaction is signed.
+3. **No key material in logs** — the run records transaction signatures and final order state only; private keys and keypair paths are never logged.
+4. **Disposable order** — the suite creates a fresh order with a short timelock and exercises both the claim and refund paths, then closes the order.
+
+### Cleanup and Timeout Guidance
+
+- **Timeouts**: Each transaction waits up to 60 seconds for `confirmed` commitment. If a transaction is not confirmed, the run fails with the signature so it can be inspected on a block explorer.
+- **Incomplete runs**: If a run aborts mid-flight, the disposable order may remain active. Either wait for its timelock to elapse and run the refund path, or record the Order PDA and reclaim it manually with the refund procedure above.
+- **Wallet hygiene**: Use a dedicated devnet keypair funded only with devnet SOL. Never reuse a mainnet keypair for devnet runs.
+- **Scheduling**: The suite may be triggered manually or on a schedule; it must never be wired into the default `npm test` or PR CI pipeline.
 
 ---
 

@@ -425,3 +425,221 @@ export function validateInstructionSchema(
 
   return errors;
 }
+
+// ── Token program compatibility ────────────────────────────────────────────
+//
+// Supported token model
+// ─────────────────────
+// Settlement supports exactly one token program: the canonical SPL Token
+// program (`TokenkegQfeZyiNwAJbNbGKPFXCWuBvf9Ss623VQ5DA`). Token-2022
+// (`TokenzQdBNbLqP5VEhdkAS6EPFLC1PHnBqCXEpPxuEb`) and any other program id
+// are rejected explicitly before instruction construction, so no order state
+// or token balance can change.
+//
+// Validation rules (all checked before building an instruction):
+//   1. The mint account must be owned by the supported token program.
+//   2. The token account must be owned by the supported token program.
+//   3. The token account's mint must equal the order mint.
+//   4. The associated token account must exist (non-null address).
+//
+// Each failure maps to a stable error code below so the SDK and the on-chain
+// program surface the same, testable errors.
+
+/** Canonical SPL Token program id (the only supported token program). */
+export const SUPPORTED_TOKEN_PROGRAM_ID =
+  'TokenkegQfeZyiNwAJbNbGKPFXCWuBvf9Ss623VQ5DA';
+
+/** Token-2022 program id — explicitly unsupported for settlement. */
+export const UNSUPPORTED_TOKEN_2022_PROGRAM_ID =
+  'TokenzQdBNbLqP5VEhdkAS6EPFLC1PHnBqCXEpPxuEb';
+
+/** Stable error codes for token-program compatibility failures. */
+export const TOKEN_PROGRAM_ERROR_CODES = {
+  UNSUPPORTED_TOKEN_PROGRAM: 'UNSUPPORTED_TOKEN_PROGRAM',
+  UNSUPPORTED_MINT_OWNER: 'UNSUPPORTED_MINT_OWNER',
+  UNSUPPORTED_TOKEN_ACCOUNT_OWNER: 'UNSUPPORTED_TOKEN_ACCOUNT_OWNER',
+  MISSING_ASSOCIATED_TOKEN_ACCOUNT: 'MISSING_ASSOCIATED_TOKEN_ACCOUNT',
+  MINT_MISMATCH: 'MINT_MISMATCH',
+} as const;
+
+export type TokenProgramErrorCode =
+  (typeof TOKEN_PROGRAM_ERROR_CODES)[keyof typeof TOKEN_PROGRAM_ERROR_CODES];
+
+export interface TokenProgramValidationInput {
+  /** Owner program id of the mint account. */
+  mintOwnerProgramId: string | null | undefined;
+  /** Owner program id of the token account (if one is supplied). */
+  tokenAccountOwnerProgramId?: string | null;
+  /** Mint address recorded on the token account. */
+  tokenAccountMint?: string | null;
+  /** Mint address recorded on the order. */
+  orderMint: string;
+  /** Associated token account address, or null/undefined when missing. */
+  associatedTokenAccount?: string | null;
+}
+
+export interface TokenProgramValidationResult {
+  valid: boolean;
+  /** Stable error codes for every failed check (empty when valid). */
+  errorCodes: TokenProgramErrorCode[];
+  /** Human-readable messages aligned with `errorCodes`. */
+  errors: string[];
+}
+
+/**
+ * Validate that a mint / token-account / authority combination is supported
+ * by the HTLC settlement program.
+ *
+ * Call this before constructing any create/claim/refund instruction.  When
+ * `valid` is false the caller MUST abort without submitting a transaction so
+ * that no order state or token balance changes.
+ */
+export function validateTokenProgramCompatibility(
+  input: TokenProgramValidationInput
+): TokenProgramValidationResult {
+  const errorCodes: TokenProgramErrorCode[] = [];
+  const errors: string[] = [];
+
+  const fail = (code: TokenProgramErrorCode, message: string) => {
+    errorCodes.push(code);
+    errors.push(message);
+  };
+
+  // 1. Mint owner must be the supported token program.
+  if (input.mintOwnerProgramId !== SUPPORTED_TOKEN_PROGRAM_ID) {
+    fail(
+      TOKEN_PROGRAM_ERROR_CODES.UNSUPPORTED_MINT_OWNER,
+      `Mint owner program ${String(input.mintOwnerProgramId)} is not the supported ` +
+        `SPL Token program (${SUPPORTED_TOKEN_PROGRAM_ID}).`
+    );
+  }
+
+  // 2. Token account owner (when supplied) must be the supported program.
+  if (
+    input.tokenAccountOwnerProgramId !== undefined &&
+    input.tokenAccountOwnerProgramId !== null &&
+    input.tokenAccountOwnerProgramId !== SUPPORTED_TOKEN_PROGRAM_ID
+  ) {
+    fail(
+      TOKEN_PROGRAM_ERROR_CODES.UNSUPPORTED_TOKEN_ACCOUNT_OWNER,
+      `Token account owner program ${String(input.tokenAccountOwnerProgramId)} is not the ` +
+        `supported SPL Token program (${SUPPORTED_TOKEN_PROGRAM_ID}).`
+    );
+  }
+
+  // 3. Associated token account must exist.
+  if (!input.associatedTokenAccount) {
+    fail(
+      TOKEN_PROGRAM_ERROR_CODES.MISSING_ASSOCIATED_TOKEN_ACCOUNT,
+      'Associated token account is missing; create it before settlement.'
+    );
+  }
+
+  // 4. Token account mint must match the order mint.
+  if (
+    input.tokenAccountMint !== undefined &&
+    input.tokenAccountMint !== null &&
+    input.tokenAccountMint !== input.orderMint
+  ) {
+    fail(
+      TOKEN_PROGRAM_ERROR_CODES.MINT_MISMATCH,
+      `Token account mint ${input.tokenAccountMint} does not match order mint ${input.orderMint}.`
+    );
+  }
+
+  return {
+    valid: errorCodes.length === 0,
+    errorCodes,
+    errors,
+  };
+}
+
+/**
+ * Map a token-program validation failure to the stable error code the SDK
+ * surfaces to callers.  Returns `null` when the input is valid.
+ */
+export function mapTokenProgramError(
+  result: TokenProgramValidationResult
+): TokenProgramErrorCode | null {
+  return result.valid ? null : (result.errorCodes[0] ?? null);
+}
+
+// ── Token-program compatibility fixtures ───────────────────────────────────
+
+export interface TokenProgramFixture {
+  name: string;
+  input: TokenProgramValidationInput;
+  expectedValid: boolean;
+  expectedErrorCodes: TokenProgramErrorCode[];
+}
+
+const MINT_A = 'So11111111111111111111111111111111111111112';
+const MINT_B = 'EPjFWdd5AufqSSqeM2qN1xzybapC8G4wEGGkZwyTDt1v';
+const ATA_A = 'ATokenAccount1111111111111111111111111111111';
+
+/**
+ * Fixtures covering the supported token program plus the unsupported owner,
+ * missing associated account, and mismatched mint cases.
+ */
+export const TOKEN_PROGRAM_FIXTURES: readonly TokenProgramFixture[] = [
+  {
+    name: 'supported SPL Token mint and associated account',
+    input: {
+      mintOwnerProgramId: SUPPORTED_TOKEN_PROGRAM_ID,
+      tokenAccountOwnerProgramId: SUPPORTED_TOKEN_PROGRAM_ID,
+      tokenAccountMint: MINT_A,
+      orderMint: MINT_A,
+      associatedTokenAccount: ATA_A,
+    },
+    expectedValid: true,
+    expectedErrorCodes: [],
+  },
+  {
+    name: 'unsupported token program (Token-2022) mint owner',
+    input: {
+      mintOwnerProgramId: UNSUPPORTED_TOKEN_2022_PROGRAM_ID,
+      tokenAccountOwnerProgramId: SUPPORTED_TOKEN_PROGRAM_ID,
+      tokenAccountMint: MINT_A,
+      orderMint: MINT_A,
+      associatedTokenAccount: ATA_A,
+    },
+    expectedValid: false,
+    expectedErrorCodes: [TOKEN_PROGRAM_ERROR_CODES.UNSUPPORTED_MINT_OWNER],
+  },
+  {
+    name: 'unsupported token account owner',
+    input: {
+      mintOwnerProgramId: SUPPORTED_TOKEN_PROGRAM_ID,
+      tokenAccountOwnerProgramId: UNSUPPORTED_TOKEN_2022_PROGRAM_ID,
+      tokenAccountMint: MINT_A,
+      orderMint: MINT_A,
+      associatedTokenAccount: ATA_A,
+    },
+    expectedValid: false,
+    expectedErrorCodes: [TOKEN_PROGRAM_ERROR_CODES.UNSUPPORTED_TOKEN_ACCOUNT_OWNER],
+  },
+  {
+    name: 'missing associated token account',
+    input: {
+      mintOwnerProgramId: SUPPORTED_TOKEN_PROGRAM_ID,
+      tokenAccountOwnerProgramId: SUPPORTED_TOKEN_PROGRAM_ID,
+      tokenAccountMint: MINT_A,
+      orderMint: MINT_A,
+      associatedTokenAccount: null,
+    },
+    expectedValid: false,
+    expectedErrorCodes: [TOKEN_PROGRAM_ERROR_CODES.MISSING_ASSOCIATED_TOKEN_ACCOUNT],
+  },
+  {
+    name: 'mismatched mint between token account and order',
+    input: {
+      mintOwnerProgramId: SUPPORTED_TOKEN_PROGRAM_ID,
+      tokenAccountOwnerProgramId: SUPPORTED_TOKEN_PROGRAM_ID,
+      tokenAccountMint: MINT_B,
+      orderMint: MINT_A,
+      associatedTokenAccount: ATA_A,
+    },
+    expectedValid: false,
+    expectedErrorCodes: [TOKEN_PROGRAM_ERROR_CODES.MINT_MISMATCH],
+  },
+];
