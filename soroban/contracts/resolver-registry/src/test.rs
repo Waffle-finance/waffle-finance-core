@@ -2022,3 +2022,244 @@ fn slash_with_reason_zero_amount_rejected() {
         Error::InvalidAmount.into()
     );
 }
+
+// ---------------------------------------------------------------------------
+// Regression tests for stake-accounting sequences (#1034)
+//
+// These example-based tests pin the invariants exercised by the property
+// tests in `governance_props.rs` and retain minimized counterexamples for
+// sequences involving repeated registration, stake changes, slashing at the
+// min_stake boundary, and unauthorized governance calls.
+// ---------------------------------------------------------------------------
+
+/// Repeated registration attempts must never move tokens or alter the
+/// existing entry's stake, even when the caller holds enough balance.
+#[test]
+fn regression_repeated_registration_preserves_stake_and_balances() {
+    let env = Env::default();
+    let min_stake = 100_0000000i128;
+    let (_, _, _, sac, token, registry) = setup_full(&env, min_stake);
+
+    let r = Address::generate(&env);
+    sac.mint(&r, &(min_stake * 5));
+
+    registry.register(&r, &min_stake);
+    let contract_bal = token.balance(&registry.address);
+    let resolver_bal = token.balance(&r);
+    assert_eq!(contract_bal, min_stake);
+
+    // Repeated registration attempts with varying amounts must all fail and
+    // leave balances and the stored stake untouched.
+    for amount in [min_stake, min_stake * 2, min_stake * 4] {
+        assert_eq!(
+            registry.try_register(&r, &amount).err().unwrap().unwrap(),
+            Error::AlreadyRegistered.into()
+        );
+        assert_eq!(token.balance(&registry.address), contract_bal);
+        assert_eq!(token.balance(&r), resolver_bal);
+        assert_eq!(registry.get(&r).unwrap().stake, min_stake);
+    }
+}
+
+/// A deposit (increase_stake) followed by a full two-phase exit must return
+/// exactly the deposited total, conserving stake across the sequence.
+#[test]
+fn regression_deposit_then_withdraw_conserves_stake() {
+    let env = Env::default();
+    let min_stake = 100_0000000i128;
+    let (_, _, _, sac, token, registry) = setup_full(&env, min_stake);
+
+    let r = Address::generate(&env);
+    let deposit = 25_0000000i128;
+    sac.mint(&r, &(min_stake + deposit));
+
+    registry.register(&r, &min_stake);
+    registry.increase_stake(&r, &deposit);
+    assert_eq!(token.balance(&registry.address), min_stake + deposit);
+    assert_eq!(token.balance(&r), 0);
+
+    registry.request_unregister(&r);
+    advance_time(&env, PERIOD);
+    registry.withdraw_stake(&r);
+
+    assert_eq!(token.balance(&r), min_stake + deposit);
+    assert_eq!(token.balance(&registry.address), 0);
+    assert!(registry.get(&r).is_none());
+}
+
+/// Slashing exactly to the min_stake boundary keeps the resolver Active,
+/// while one stroop more flips it to Inactive. Pins the strict `<` threshold.
+#[test]
+fn regression_slash_boundary_min_stake_active_vs_inactive() {
+    let env = Env::default();
+    let min_stake = 100_0000000i128;
+
+    // Case 1: slash lands exactly on min_stake → stays Active.
+    {
+        let env = &env;
+        let (_, _, _, sac, _, registry) = setup_full(env, min_stake);
+        let r = Address::generate(env);
+        sac.mint(&r, &(min_stake + 1));
+        registry.register(&r, &(min_stake + 1));
+
+        registry.slash(&r, &1i128);
+        let info = registry.get(&r).unwrap();
+        assert_eq!(info.stake, min_stake);
+        assert_eq!(info.lifecycle, ResolverLifecycle::Active);
+        assert!(registry.is_active(&r));
+    }
+
+    // Case 2: slash one stroop past the boundary → Inactive.
+    {
+        let env = &env;
+        let (_, _, _, sac, _, registry) = setup_full(env, min_stake);
+        let r = Address::generate(env);
+        sac.mint(&r, &(min_stake + 1));
+        registry.register(&r, &(min_stake + 1));
+
+        registry.slash(&r, &2i128);
+        let info = registry.get(&r).unwrap();
+        assert_eq!(info.stake, min_stake - 1);
+        assert_eq!(info.lifecycle, ResolverLifecycle::Inactive);
+        assert!(!registry.is_active(&r));
+    }
+}
+
+/// Unauthorized governance calls must never change stake, resolver status,
+/// or configuration. Uses explicit auth mocks (no `mock_all_auths`).
+#[test]
+fn regression_unauthorized_governance_calls_do_not_change_state() {
+    let env = Env::default();
+    let min_stake = 100_0000000i128;
+    let admin = Address::generate(&env);
+    let beneficiary = Address::generate(&env);
+    let tok_admin = Address::generate(&env);
+    let (tok_addr, sac, token) = deploy_token(&env, &tok_admin);
+    let cid = env.register(
+        ResolverRegistry,
+        (
+            admin.clone(),
+            tok_addr.clone(),
+            min_stake,
+            beneficiary.clone(),
+            PERIOD,
+        ),
+    );
+    let registry = ResolverRegistryClient::new(&env, &cid);
+
+    // Register a resolver with the admin's auth.
+    let r = Address::generate(&env);
+    sac.mint(&r, &(min_stake * 2));
+    env.mock_auths(&[MockAuth {
+        address: &r,
+        invoke: &MockAuthInvoke {
+            contract: &cid,
+            fn_name: "register",
+            args: (r.clone(), min_stake).into_val(&env),
+            sub_invokes: &[],
+        },
+    }]);
+    registry.register(&r, &min_stake);
+
+    let stake_before = registry.get(&r).unwrap().stake;
+    let active_before = registry.is_active(&r);
+    let contract_bal_before = token.balance(&registry.address);
+    let min_before = registry.min_stake();
+    let period_before = registry.unbonding_period();
+
+    // A stranger attempts every governance action.
+    let stranger = Address::generate(&env);
+    let calls: [(&str, Val); 4] = [
+        ("slash", (r.clone(), min_stake).into_val(&env)),
+        ("set_min_stake", (1i128,).into_val(&env)),
+        ("set_unbonding_period", (PERIOD * 2,).into_val(&env)),
+        ("set_slash_beneficiary", (stranger.clone(),).into_val(&env)),
+    ];
+    for (fn_name, args) in calls {
+        env.mock_auths(&[MockAuth {
+            address: &stranger,
+            invoke: &MockAuthInvoke {
+                contract: &cid,
+                fn_name,
+                args: args.clone(),
+                sub_invokes: &[],
+            },
+        }]);
+        let rejected = match fn_name {
+            "slash" => registry.try_slash(&r, &min_stake).is_err(),
+            "set_min_stake" => registry.try_set_min_stake(&1i128).is_err(),
+            "set_unbonding_period" => {
+                registry.try_set_unbonding_period(&(PERIOD * 2)).is_err()
+            }
+            "set_slash_beneficiary" => {
+                registry.try_set_slash_beneficiary(&stranger).is_err()
+            }
+            _ => unreachable!(),
+        };
+        assert!(rejected, "unauthorized {fn_name} must be rejected");
+    }
+
+    // No state changed.
+    assert_eq!(registry.get(&r).unwrap().stake, stake_before);
+    assert_eq!(registry.is_active(&r), active_before);
+    assert_eq!(token.balance(&registry.address), contract_bal_before);
+    assert_eq!(registry.min_stake(), min_before);
+    assert_eq!(registry.unbonding_period(), period_before);
+}
+
+/// A resolver's own unauthorized attempt to increase stake for another
+/// resolver must not move tokens or change the target's stake.
+#[test]
+fn regression_unauthorized_increase_stake_does_not_change_state() {
+    let env = Env::default();
+    let min_stake = 100_0000000i128;
+    let admin = Address::generate(&env);
+    let beneficiary = Address::generate(&env);
+    let tok_admin = Address::generate(&env);
+    let (tok_addr, sac, token) = deploy_token(&env, &tok_admin);
+    let cid = env.register(
+        ResolverRegistry,
+        (
+            admin.clone(),
+            tok_addr.clone(),
+            min_stake,
+            beneficiary.clone(),
+            PERIOD,
+        ),
+    );
+    let registry = ResolverRegistryClient::new(&env, &cid);
+
+    let r = Address::generate(&env);
+    let stranger = Address::generate(&env);
+    sac.mint(&r, &min_stake);
+    sac.mint(&stranger, &min_stake);
+
+    env.mock_auths(&[MockAuth {
+        address: &r,
+        invoke: &MockAuthInvoke {
+            contract: &cid,
+            fn_name: "register",
+            args: (r.clone(), min_stake).into_val(&env),
+            sub_invokes: &[],
+        },
+    }]);
+    registry.register(&r, &min_stake);
+
+    let stake_before = registry.get(&r).unwrap().stake;
+    let contract_bal_before = token.balance(&registry.address);
+
+    // Stranger tries to top up r's stake without r's authorization.
+    env.mock_auths(&[MockAuth {
+        address: &stranger,
+        invoke: &MockAuthInvoke {
+            contract: &cid,
+            fn_name: "increase_stake",
+            args: (r.clone(), min_stake).into_val(&env),
+            sub_invokes: &[],
+        },
+    }]);
+    assert!(registry.try_increase_stake(&r, &min_stake).is_err());
+
+    assert_eq!(registry.get(&r).unwrap().stake, stake_before);
+    assert_eq!(token.balance(&registry.address), contract_bal_before);
+}

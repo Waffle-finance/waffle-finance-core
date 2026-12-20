@@ -255,6 +255,60 @@ export const INSTRUCTION_DATA_SIZES = {
   refundOrder: 8,
 } as const;
 
+// ── Account lifecycle / closure expectations ───────────────────────────────
+//
+// Both `claim_order` and `refund_order` settle an order and close the
+// HTLCOrder PDA, returning its rent lamports to the designated payer.  The
+// table below encodes which account is closed and where the rent goes so
+// that program tests and SDK assertions agree on the documented behaviour.
+//
+//   claim_order   → closes order_pda, rent returned to `payer` (the order
+//                   creator recorded in the account's `sender` field)
+//   refund_order  → closes order_pda, rent returned to `refund_address`
+//                   (the account recorded in the order's `refund_address`
+//                   field)
+//
+// Only the order PDA is closed; no other account (mint, beneficiary,
+// refund account, token accounts) is closed by settlement.  Once closed,
+// the PDA no longer exists and any replay of claim/refund against the same
+// hashlock must fail cleanly without transferring funds.
+
+export interface AccountClosureExpectation {
+  /** Instruction that settles the order. */
+  instruction: 'claimOrder' | 'refundOrder';
+  /** Canonical account name of the PDA that is closed. */
+  closedAccount: 'order_pda';
+  /** Canonical account name that receives the returned rent lamports. */
+  rentRecipient: 'payer' | 'refund_address';
+  /** Whether a second settlement against the closed PDA must fail. */
+  rejectsReplay: true;
+}
+
+export const ACCOUNT_CLOSURE_EXPECTATIONS = {
+  claimOrder: {
+    instruction: 'claimOrder',
+    closedAccount: 'order_pda',
+    rentRecipient: 'payer',
+    rejectsReplay: true,
+  },
+  refundOrder: {
+    instruction: 'refundOrder',
+    closedAccount: 'order_pda',
+    rentRecipient: 'refund_address',
+    rejectsReplay: true,
+  },
+} as const satisfies Record<string, AccountClosureExpectation>;
+
+/**
+ * Return the documented closure expectation for a settling instruction.
+ * Throws for instructions that do not close the order account.
+ */
+export function getAccountClosureExpectation(
+  instruction: 'claimOrder' | 'refundOrder'
+): AccountClosureExpectation {
+  return ACCOUNT_CLOSURE_EXPECTATIONS[instruction];
+}
+
 export interface IdlCompatibilityResult {
   compatible: boolean;
   /** Detected on-chain version (from account data), or null if unknown. */

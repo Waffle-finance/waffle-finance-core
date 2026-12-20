@@ -240,3 +240,27 @@ pnpm test
 serialisation round-trips, per-network availability, every unknown-route
 rejection reason across all three entry points, token-group resolution, and
 order/history route identity.
+
+### Cross-consumer consistency
+
+`src/routes/route-registry-consistency.test.ts` is a table-driven suite that
+iterates every declared route in `ROUTE_REGISTRY` — live and planned — and
+checks that the registry agrees with the layers that consume it:
+
+- **Asset resolution**: every live route resolves its source and destination
+  assets through `src/assets/` for each network it is enabled on. A live route
+  whose asset mapping is missing fails here rather than at quote time.
+- **Coordinator policy**: every live route's direction is accepted by the
+  coordinator route policy (the same `CoordinatorDirection` / direction table
+  the coordinator validates against), so a route cannot be selectable in the
+  SDK while the coordinator rejects it.
+- **Frontend selectors**: every live route is surfaced by the frontend route
+  selectors for its enabled networks, and no planned route is.
+- **Planned routes**: every `status: "planned"` route is rejected by
+  `resolveRoute` / `assertSupportedRoute` with the stable `route_not_live`
+  reason, before any transaction construction or network call.
+
+When you add or change a route, this suite is the guard that the registry,
+asset mapping, coordinator policy, and frontend selectors were updated
+together. A failure here means one of those layers drifted from the registry —
+fix the layer, not the test.

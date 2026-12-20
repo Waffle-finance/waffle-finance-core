@@ -120,6 +120,23 @@ export {
   nextStatesOf,
 } from "./state-machine/index.js";
 
+// Authoritative shared order-state transition contract (Issue #1049)
+export {
+  ORDER_STATUSES as SHARED_ORDER_STATUSES,
+  TERMINAL_ORDER_STATUSES as SHARED_TERMINAL_ORDER_STATUSES,
+  ORDER_STATUS_TRANSITIONS as SHARED_ORDER_STATUS_TRANSITIONS,
+  isOrderStatus as isSharedOrderStatus,
+  canTransition as canSharedTransition,
+  requireTransition as requireSharedTransition,
+  isTerminal as isSharedTerminal,
+  nextStatesOf as sharedNextStatesOf,
+  InvalidTransitionError as SharedInvalidTransitionError,
+} from "./state-machine/order-transitions.js";
+export type {
+  OrderStatus as SharedOrderStatus,
+  TerminalOrderStatus as SharedTerminalOrderStatus,
+} from "./state-machine/order-transitions.js";
+
 // Status display — canonical order-status → user-facing mapping
 export {
   displayStatusFor,
@@ -202,6 +219,20 @@ export {
   decodeSorobanOrderRef,
   type SorobanAdapterCreateInput,
 } from "./soroban/adapter.js";
+
+// Soroban — standardized contract error codes and SDK error mapping (#1035)
+export {
+  SOROBAN_CONTRACT_ERROR_CODES,
+  SOROBAN_CONTRACT_ERROR_TABLE,
+  SOROBAN_ERROR_CATEGORIES,
+  mapSorobanError,
+  classifySorobanError,
+  isRetryableSorobanError,
+  type SorobanContractErrorCode,
+  type SorobanContractErrorName,
+  type SorobanErrorCategory,
+  type SorobanErrorMapping,
+} from "./soroban/errors.js";
 
 // Solana
 export {

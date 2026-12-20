@@ -132,14 +132,14 @@ Minimum size: 16 bytes. Rent-exempt minimum: 890_880 lamports.
 | Space includes the 8-byte discriminator | Pass (documented, not enforced) | Pass (derived, and validated at import) |
 | Space accounts for every field | Pass (arithmetic correct) | Pass (derived from field-size table, plus an independent byte-map drift gate) |
 | No magic numbers | **Fail** (F1, F9, F12, F14) | **Pass for the SDK and relayer**; the devnet harness still carries its own 65-byte layout (F15), unresolved by design |
-| Rent computed from real account size | **Fail** (F2) | **Pass** — SDK, relayer, and devnet harness all query `getMinimumBalanceForRentExemption` with the derived size |
-| Payer balance checked incl. rent + fees | **Fail** (F3) | **Pass** — `assertPayerCanFund` in the SDK client, the relayer preflight, and the devnet harness |
+| Rent computed from real account size | **Fail** (F2) | **Pass** — SDK and relayer query `getMinimumBalanceForRentExemption` with the size derived from the program account layout (never a constant); the devnet harness still uses its own layout (F15) |
+| Payer balance checked incl. rent + fees | **Fail** (F3) | **Pass** — `assertPayerCanFund` runs in the SDK client and the relayer preflight; the devnet harness remains follow-up work |
 | `init_if_needed` not used / guarded | Pass (unused) | Pass (no Anchor program is present to add an on-chain regression test) |
 | Client size matches on-chain size | **Fail** (F8 — untestable) | **Partial** — SDK layout/offset drift is now genuinely gated; there is still no on-chain source to compare |
 | Errors never swallowed | **Fail** (F10) | **Pass** — RPC failures are hard errors (`rpc_unavailable`); duplicate PDA is `already_initialized` / `unexpected_account_balance` |
 | Simulation before send | **Fail** (F4) | **Pass** — `simulateTransactionOrThrow` runs explicitly in both the SDK client and the relayer, with logs attached to the thrown error |
 | Post-init verification | **Fail** (F5) | **Pass** — owner, exact size, and rent exemption re-checked after confirmation |
-| Tests exist for the invariants | **Fail** (no sizing test file) | **Pass** — `test/solana-account-sizing.test.ts`, 43 cases |
+| Tests exist for the invariants | **Fail** (no sizing test file) | **Pass** — `test/solana-account-sizing.test.ts`, 43 cases, including mocked cases for rent changes, insufficient payer balance, and already-initialized accounts |
 
 ---
 
@@ -156,7 +156,8 @@ The single source of truth. Exports:
   type; `HTLC_ORDER_ACCOUNT_SIZE` and `ORDER_REGISTRY_ACCOUNT_SIZE` are now
   **computed** from it
 - `accountSizeFor(layout)` / `assertAccountSize(expected, actual, label)`
-- `getRentExemptMinimum(connection, size)`
+- `getRentExemptMinimum(connection, size)` — always called with the size
+  returned by the program layout (`accountSizeFor(layout)`), never a literal
 - `assertPayerCanFund(...)` — required vs. available lamports
 - `assertAccountIsUninitialised(...)` — `AccountAlreadyInitialized`,
   `UnexpectedAccountBalance`
@@ -166,14 +167,55 @@ The single source of truth. Exports:
   `InvalidAccountSizeError`, `InsufficientRentError`,
   `AccountAlreadyInitializedError`, `UnexpectedAccountBalanceError`
 
+### Preflight validation (#1042)
+
+Before any transaction is signed or broadcast, the SDK client and the relayer
+run the same preflight sequence:
+
+1. **Rent from the actual layout size.** The account size is taken from
+   `SOLANA_ANCHOR_ACCOUNT_LAYOUTS` via `accountSizeFor(layout)` and passed to
+   `getMinimumBalanceForRentExemption`. No rent constant is used anywhere in
+   the preflight path, so a layout change automatically changes the rent
+   estimate.
+2. **Rent change detection.** The freshly queried rent-exempt minimum is
+   compared against the amount the caller budgeted. If the network rent has
+   moved (up or down) since the estimate was produced, the preflight fails
+   with `InsufficientRentError` (or a rent-changed diagnostic) instead of
+   submitting a transaction that would fail at execution.
+3. **Insufficient payer balance.** `assertPayerCanFund` checks the payer's
+   lamport balance against `amount + safety_deposit + rent_exempt_minimum +
+   fee`. An underfunded payer is rejected before broadcast with the required
+   and available lamports attached to the error.
+4. **Already-initialized accounts.** `assertAccountIsUninitialised` probes the
+   PDA. An account that already exists with data raises
+   `AccountAlreadyInitializedError`; a PDA holding lamports but no data raises
+   `UnexpectedAccountBalanceError`. RPC failures during the probe are hard
+   errors (`rpc_unavailable`), never downgraded to warnings.
+
+### Preflight diagnostics
+
+Every preflight failure and the preflight summary surfaced before submission
+include:
+
+- **Estimated rent** — the lamport rent-exempt minimum computed from the
+  layout-derived account size, plus the size it was computed for.
+- **Payer identity** — the payer public key (base58) whose balance was
+  checked, together with the required and available lamports.
+
+These fields are attached to the thrown typed error and to the simulation
+diagnostics produced by `simulateTransactionOrThrow`, so a failure after user
+approval is actionable without re-deriving the numbers by hand.
+
 ### Changed
 
 - `packages/sdk/src/solana/idl/htlc.ts` — `HTLC_ORDER_ACCOUNT_SIZE` now derived
   from the field table, not a literal. `ORDER_SEED` retained.
 - `packages/sdk/src/solana/index.ts` — `createOrder` gains a preflight
-  (payer solvency incl. rent + fee, uninitialised-PDA check) and a
+  (rent estimated from the layout-derived account size, rent-change check,
+  payer solvency incl. rent + fee, uninitialised-PDA check) and a
   post-confirmation verification pass. `_buildSignSend` simulates first and
-  surfaces logs. All new failures throw typed errors with diagnostics.
+  surfaces logs. All new failures throw typed errors carrying the estimated
+  rent and payer identity.
 - `relayer/src/services/solana-contract.ts` and `e2e/devnet-sim.ts` are not
   changed in this branch. Their account creation, fee/rent checks, and account
   layouts remain follow-up work; the devnet script also uses a different PDA
@@ -190,3 +232,9 @@ Changing a field without changing the size (or vice versa) fails the test.
 This only checks consistency among the SDK layout, exported size, and offsets;
 it cannot prove that the SDK matches a deployed program because the on-chain
 source is not in this repository.
+
+`test/solana-account-sizing.test.ts` exercises the preflight with mocked RPC
+responses: a rent change between estimate and submission, an insufficient
+payer balance, and an already-initialized (or pre-funded) PDA. Each case
+asserts that the transaction is rejected before broadcast and that the error
+carries the estimated rent and payer identity.

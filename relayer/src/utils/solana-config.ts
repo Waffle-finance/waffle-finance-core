@@ -22,115 +22,172 @@ export {
 } from "@wafflefinance/config";
 
 /**
- * The only token program supported for Solana settlement.  Tokens owned by
- * any other program (e.g. Token-2022 extensions) are rejected up front.
+ * Solana commitment levels, ordered from least to most final.
+ *
+ * - `processed`: observed by a single node, may be rolled back.
+ * - `confirmed`: voted on by a supermajority of stake, still reversible.
+ * - `finalized`: rooted and irreversible.
  */
-export const SUPPORTED_SOLANA_TOKEN_PROGRAM_ID =
-  "TokenkegQfeZyiNwAJbNbGKPFXCWuBvf9Ss623VQ5DA" as const;
+export type SolanaCommitment = "processed" | "confirmed" | "finalized";
 
-/** Token program IDs that are explicitly unsupported for settlement. */
-export const UNSUPPORTED_SOLANA_TOKEN_PROGRAM_IDS = [
-  "TokenzQdBNbLqP5VEhdkAS6EPFLC1PHnBqCXEpPxuEb", // Token-2022
+/**
+ * Ordered list of commitment levels from least to most final.
+ */
+export const SOLANA_COMMITMENT_LEVELS: readonly SolanaCommitment[] = [
+  "processed",
+  "confirmed",
+  "finalized",
 ] as const;
 
 /**
- * Stable error codes emitted by the Solana HTLC program and mapped by the
- * SDK when token-program validation fails.  These values are part of the
- * public contract and must not be renumbered.
+ * Default commitment level used for irreversible settlement operations
+ * (cross-chain releases, order finalization, etc.).
  */
-export const SOLANA_TOKEN_ERROR_CODES = {
-  /** Mint is not owned by the supported token program. */
-  UNSUPPORTED_TOKEN_PROGRAM: "UNSUPPORTED_TOKEN_PROGRAM",
-  /** Token account is not owned by the supported token program. */
-  UNSUPPORTED_TOKEN_ACCOUNT_OWNER: "UNSUPPORTED_TOKEN_ACCOUNT_OWNER",
-  /** Associated token account does not exist for the expected mint/authority. */
-  MISSING_ASSOCIATED_TOKEN_ACCOUNT: "MISSING_ASSOCIATED_TOKEN_ACCOUNT",
-  /** Token account mint does not match the order's expected mint. */
-  MINT_MISMATCH: "MINT_MISMATCH",
-  /** Token account authority does not match the expected owner/delegate. */
-  AUTHORITY_MISMATCH: "AUTHORITY_MISMATCH",
-} as const;
+export const DEFAULT_SOLANA_SETTLEMENT_COMMITMENT: SolanaCommitment = "finalized";
 
-export type SolanaTokenErrorCode =
-  (typeof SOLANA_TOKEN_ERROR_CODES)[keyof typeof SOLANA_TOKEN_ERROR_CODES];
+/**
+ * Default commitment level used for read-only / observational queries
+ * where provisional data is acceptable.
+ */
+export const DEFAULT_SOLANA_OBSERVATION_COMMITMENT: SolanaCommitment = "confirmed";
 
-/** Numeric program error codes corresponding to the stable error names. */
-export const SOLANA_TOKEN_PROGRAM_ERROR_NUMBERS: Record<
-  SolanaTokenErrorCode,
-  number
-> = {
-  [SOLANA_TOKEN_ERROR_CODES.UNSUPPORTED_TOKEN_PROGRAM]: 6000,
-  [SOLANA_TOKEN_ERROR_CODES.UNSUPPORTED_TOKEN_ACCOUNT_OWNER]: 6001,
-  [SOLANA_TOKEN_ERROR_CODES.MISSING_ASSOCIATED_TOKEN_ACCOUNT]: 6002,
-  [SOLANA_TOKEN_ERROR_CODES.MINT_MISMATCH]: 6003,
-  [SOLANA_TOKEN_ERROR_CODES.AUTHORITY_MISMATCH]: 6004,
+/**
+ * Typed Solana commitment policy shared by the listener, relayer, and SDK
+ * clients so that every component reads the same configured thresholds
+ * instead of hardcoding commitment levels.
+ */
+export interface SolanaCommitmentPolicy {
+  /** Commitment required before an observation may advance order state. */
+  observation: SolanaCommitment;
+  /** Commitment required before irreversible cross-chain settlement. */
+  settlement: SolanaCommitment;
+  /** Commitment required before a transaction is considered confirmed. */
+  confirmation: SolanaCommitment;
+}
+
+/**
+ * Default commitment policy. Irreversible settlement always requires
+ * `finalized`; observations and confirmations default to `confirmed`.
+ */
+export const DEFAULT_SOLANA_COMMITMENT_POLICY: SolanaCommitmentPolicy = {
+  observation: DEFAULT_SOLANA_OBSERVATION_COMMITMENT,
+  settlement: DEFAULT_SOLANA_SETTLEMENT_COMMITMENT,
+  confirmation: DEFAULT_SOLANA_OBSERVATION_COMMITMENT,
+};
+
+const COMMITMENT_RANK: Record<SolanaCommitment, number> = {
+  processed: 0,
+  confirmed: 1,
+  finalized: 2,
 };
 
 /**
- * Describes the supported token model for Solana settlement.
+ * Returns true when `value` is a valid Solana commitment level.
+ */
+export function isSolanaCommitment(value: unknown): value is SolanaCommitment {
+  return (
+    typeof value === "string" &&
+    (SOLANA_COMMITMENT_LEVELS as readonly string[]).includes(value)
+  );
+}
+
+/**
+ * Normalizes an arbitrary string into a Solana commitment level, falling
+ * back to `fallback` when the value is missing or unrecognized.
+ */
+export function normalizeSolanaCommitment(
+  value: unknown,
+  fallback: SolanaCommitment = DEFAULT_SOLANA_SETTLEMENT_COMMITMENT,
+): SolanaCommitment {
+  if (typeof value !== "string") return fallback;
+  const normalized = value.trim().toLowerCase();
+  return isSolanaCommitment(normalized) ? normalized : fallback;
+}
+
+/**
+ * Returns true when `actual` is at least as final as `required`.
+ */
+export function meetsSolanaCommitment(
+  actual: SolanaCommitment,
+  required: SolanaCommitment,
+): boolean {
+  return COMMITMENT_RANK[actual] >= COMMITMENT_RANK[required];
+}
+
+/**
+ * Resolves the effective commitment policy from environment variables,
+ * falling back to the finalized-by-default policy.
  *
- * - Mints must be owned by {@link SUPPORTED_SOLANA_TOKEN_PROGRAM_ID}.
- * - Token accounts must be owned by the same program.
- * - Token accounts must be associated token accounts derived from the
- *   expected mint and authority.
- * - The token account mint must equal the order's mint.
+ * Recognized variables:
+ * - `SOLANA_COMMITMENT_OBSERVATION`
+ * - `SOLANA_COMMITMENT_CONFIRMATION`
+ * - `SOLANA_COMMITMENT_SETTLEMENT`
+ * - `SOLANA_COMMITMENT` (applies to observation/confirmation only)
+ *
+ * The settlement commitment can never be downgraded below `finalized`.
  */
-export interface SolanaSupportedTokenModel {
-  readonly tokenProgramId: typeof SUPPORTED_SOLANA_TOKEN_PROGRAM_ID;
-  readonly unsupportedTokenProgramIds: readonly string[];
-  readonly requiresAssociatedTokenAccount: true;
-  readonly requiresMatchingMint: true;
-  readonly errorCodes: typeof SOLANA_TOKEN_ERROR_CODES;
-}
+export function resolveSolanaCommitmentPolicy(
+  env: Record<string, string | undefined> = process.env,
+): SolanaCommitmentPolicy {
+  const shared = env.SOLANA_COMMITMENT;
+  const observation = normalizeSolanaCommitment(
+    env.SOLANA_COMMITMENT_OBSERVATION ?? shared,
+    DEFAULT_SOLANA_COMMITMENT_POLICY.observation,
+  );
+  const confirmation = normalizeSolanaCommitment(
+    env.SOLANA_COMMITMENT_CONFIRMATION ?? shared,
+    DEFAULT_SOLANA_COMMITMENT_POLICY.confirmation,
+  );
+  const requestedSettlement = normalizeSolanaCommitment(
+    env.SOLANA_COMMITMENT_SETTLEMENT,
+    DEFAULT_SOLANA_COMMITMENT_POLICY.settlement,
+  );
+  const settlement = meetsSolanaCommitment(
+    requestedSettlement,
+    DEFAULT_SOLANA_SETTLEMENT_COMMITMENT,
+  )
+    ? requestedSettlement
+    : DEFAULT_SOLANA_SETTLEMENT_COMMITMENT;
 
-export const SOLANA_SUPPORTED_TOKEN_MODEL: SolanaSupportedTokenModel = {
-  tokenProgramId: SUPPORTED_SOLANA_TOKEN_PROGRAM_ID,
-  unsupportedTokenProgramIds: UNSUPPORTED_SOLANA_TOKEN_PROGRAM_IDS,
-  requiresAssociatedTokenAccount: true,
-  requiresMatchingMint: true,
-  errorCodes: SOLANA_TOKEN_ERROR_CODES,
-};
-
-/** Returns true when the given token program ID is supported for settlement. */
-export function isSupportedSolanaTokenProgram(programId: string): boolean {
-  return programId === SUPPORTED_SOLANA_TOKEN_PROGRAM_ID;
-}
-
-/**
- * Validates a mint/token-account program combination against the supported
- * token model, returning the stable error code when unsupported or `null`
- * when the combination is acceptable.
- */
-export function validateSolanaTokenProgramCombination(params: {
-  mintProgramId?: string | null;
-  tokenAccountProgramId?: string | null;
-}): SolanaTokenErrorCode | null {
-  const { mintProgramId, tokenAccountProgramId } = params;
-  if (mintProgramId && !isSupportedSolanaTokenProgram(mintProgramId)) {
-    return SOLANA_TOKEN_ERROR_CODES.UNSUPPORTED_TOKEN_PROGRAM;
-  }
-  if (
-    tokenAccountProgramId &&
-    !isSupportedSolanaTokenProgram(tokenAccountProgramId)
-  ) {
-    return SOLANA_TOKEN_ERROR_CODES.UNSUPPORTED_TOKEN_ACCOUNT_OWNER;
-  }
-  return null;
+  return { observation, confirmation, settlement };
 }
 
 /**
- * Maps a numeric Solana program error code to its stable token error code,
- * or `null` when the number is not a token-program validation error.
+ * Returns the commitment level required for irreversible settlement
+ * operations. Always at least `finalized`.
  */
-export function mapSolanaTokenProgramErrorNumber(
-  errorNumber: number,
-): SolanaTokenErrorCode | null {
-  for (const [code, num] of Object.entries(
-    SOLANA_TOKEN_PROGRAM_ERROR_NUMBERS,
-  ) as [SolanaTokenErrorCode, number][]) {
-    if (num === errorNumber) {
-      return code;
-    }
-  }
-  return null;
+export function getSolanaSettlementCommitment(
+  env: Record<string, string | undefined> = process.env,
+): SolanaCommitment {
+  return resolveSolanaCommitmentPolicy(env).settlement;
+}
+
+/**
+ * Returns the commitment level required for observational queries.
+ */
+export function getSolanaObservationCommitment(
+  env: Record<string, string | undefined> = process.env,
+): SolanaCommitment {
+  return resolveSolanaCommitmentPolicy(env).observation;
+}
+
+/**
+ * Returns the commitment level required before treating a transaction as
+ * confirmed.
+ */
+export function getSolanaConfirmationCommitment(
+  env: Record<string, string | undefined> = process.env,
+): SolanaCommitment {
+  return resolveSolanaCommitmentPolicy(env).confirmation;
+}
+
+/**
+ * Guards irreversible cross-chain processing: returns true only when the
+ * observed commitment satisfies the configured settlement threshold.
+ */
+export function canAuthorizeSolanaSettlement(
+  observed: SolanaCommitment,
+  env: Record<string, string | undefined> = process.env,
+): boolean {
+  return meetsSolanaCommitment(observed, getSolanaSettlementCommitment(env));
 }

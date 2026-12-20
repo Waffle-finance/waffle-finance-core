@@ -9,7 +9,11 @@ import {
   type SorobanCheckpoint,
   type SorobanRecoveryMarker
 } from "../persistence/orders-repo.js";
-import { canTransition, isTerminal } from "../state-machine/order-machine.js";
+import {
+  canTransition,
+  isTerminal,
+  isKnownTransition,
+} from "../state-machine/order-machine.js";
 import {
   ordersTotal,
   orderLifecycleTransitions,
@@ -335,7 +339,7 @@ export class OrderService {
       );
     }
 
-    if (!canTransition(order.status, "src_locked") && order.status !== "src_locked") {
+    if (!isKnownTransition(order.status, "src_locked") && order.status !== "src_locked") {
       throw new OrderValidationError(`cannot record src lock from status ${order.status}`);
     }
     await this.repo.recordSrcLock(input);
@@ -419,7 +423,7 @@ export class OrderService {
       );
     }
 
-    if (!canTransition(order.status, "dst_locked") && order.status !== "dst_locked") {
+    if (!isKnownTransition(order.status, "dst_locked") && order.status !== "dst_locked") {
       throw new OrderValidationError(`cannot record dst lock from status ${order.status}`);
     }
     await this.repo.recordDstLock(input);
@@ -497,7 +501,7 @@ export class OrderService {
       );
     }
 
-    if (!canTransition(order.status, "secret_revealed") && order.status !== "secret_revealed") {
+    if (!isKnownTransition(order.status, "secret_revealed") && order.status !== "secret_revealed") {
       throw new OrderValidationError(`cannot record secret from status ${order.status}`);
     }
     await this.repo.recordSecretRevealed({ publicId, preimage, txHash, encVersion });
@@ -554,7 +558,7 @@ export class OrderService {
       );
     }
 
-    if (!canTransition(order.status, status)) {
+    if (!isKnownTransition(order.status, status)) {
       throw new OrderValidationError(`cannot transition from ${order.status} to ${status}`);
     }
     await this.repo.setStatus(publicId, status);
@@ -783,6 +787,17 @@ export class OrderService {
         this.log.warn(
           { publicId: order.publicId, status: order.status },
           "expireStaleOrders: candidate is already terminal — skipping (candidate query drift)"
+        );
+        continue;
+      }
+
+      // Shared transition table guard: only expire states the authoritative
+      // lifecycle table allows to move to `expired`.
+      if (!canTransition(order.status, "expired")) {
+        ordersExpiredSkippedTotal.inc();
+        this.log.debug(
+          { publicId: order.publicId, status: order.status },
+          "expireStaleOrders: transition to expired not permitted by shared table — skipping"
         );
         continue;
       }

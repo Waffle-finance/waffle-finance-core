@@ -359,6 +359,30 @@ export const listenerCursorResetsTotal = new Counter({
   registers: [registry],
 });
 
+/**
+ * Soroban listener RPC page-fetch failures, by reason.
+ *
+ * `reason` values:
+ *  - `timeout`       the RPC page fetch exceeded its deadline.
+ *  - `cursor_expired` the RPC node rejected our cursor as expired/unknown.
+ *  - `rpc_error`     any other transport or RPC-level failure.
+ *
+ * A failed page fetch MUST NOT advance the durable checkpoint or cursor; the
+ * listener retries from the last known-good position.  Alert when the failure
+ * rate for a chain is sustained: the listener is not making progress and the
+ * reconciler will have to backfill once the RPC recovers.
+ *
+ * Operator recovery action: verify the Soroban RPC endpoint is reachable and
+ * healthy; if `cursor_expired` persists, the listener will perform a bounded
+ * replay from the last durable checkpoint (see `listenerReplayWindowLedgers`).
+ */
+export const listenerRpcFetchFailuresTotal = new Counter({
+  name: "coordinator_listener_rpc_fetch_failures_total",
+  help: "Soroban listener RPC page-fetch failures by chain and reason (timeout|cursor_expired|rpc_error)",
+  labelNames: ["chain", "reason"] as const,
+  registers: [registry],
+});
+
 /** HTTP request duration histogram */
 export const httpRequestDuration = new Histogram({
   name: 'coordinator_http_request_duration_seconds',

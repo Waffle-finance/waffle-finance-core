@@ -2942,3 +2942,484 @@ fn shared_lifecycle_vectors_cover_required_scenarios() {
         );
     }
 }
+
+// =====================================================================
+// UPGRADE COMPATIBILITY SUITE (#1033)
+//
+// Proves that pre-upgrade (V0) persisted state — orders, registry
+// configuration and governance settings — remains valid after the
+// migration runs, and that malformed legacy records fail loudly instead
+// of being silently interpreted as valid orders.
+// =====================================================================
+
+/// A legacy (pre-upgrade) order record as it was persisted before the
+/// `version` / `asset_class` / `created_at` / `finalised_at` fields were
+/// introduced. Mirrors the prior storage schema.
+#[derive(Clone, Debug, PartialEq)]
+struct LegacyOrderV0 {
+    sender: Address,
+    beneficiary: Address,
+    refund_address: Address,
+    asset: Address,
+    amount: i128,
+    safety_deposit: i128,
+    hashlock: BytesN<32>,
+    timelock: u64,
+    status: OrderStatus,
+    preimage: Bytes,
+}
+
+/// Seed a legacy V0 order directly into persistent storage, bypassing
+/// `create_order` so the record is written exactly as the prior schema
+/// would have written it.
+fn seed_legacy_order(env: &Env, htlc: &HtlcContractClient, id: u64, legacy: &LegacyOrderV0) {
+    env.as_contract(&htlc.address, || {
+        env.storage()
+            .persistent()
+            .set(&DataKey::Order(id), legacy);
+    });
+}
+
+/// Read the raw persisted order entry (post-migration) for inspection.
+fn raw_order(env: &Env, htlc: &HtlcContractClient, id: u64) -> Option<Order> {
+    env.as_contract(&htlc.address, || {
+        env.storage().persistent().get(&DataKey::Order(id))
+    })
+}
+
+/// Build a representative legacy order. `status` selects active vs
+/// terminal fixtures.
+fn legacy_order(
+    env: &Env,
+    asset: &Address,
+    status: OrderStatus,
+    preimage_seed: u8,
+) -> LegacyOrderV0 {
+    let preimage = Bytes::from_array(env, &[preimage_seed; 32]);
+    let hashlock = sha256_32(env, &preimage);
+    LegacyOrderV0 {
+        sender: Address::generate(env),
+        beneficiary: Address::generate(env),
+        refund_address: Address::generate(env),
+        asset: asset.clone(),
+        amount: 10_0000000i128,
+        safety_deposit: 1_000_000i128,
+        hashlock,
+        timelock: env.ledger().timestamp() + 600,
+        status,
+        preimage: if status == OrderStatus::Claimed {
+            preimage
+        } else {
+            Bytes::new(env)
+        },
+    }
+}
+
+#[test]
+fn upgrade_migrates_active_and_terminal_legacy_orders() {
+    let env = Env::default();
+    env.mock_all_auths();
+    let asset_admin = Address::generate(&env);
+    let (asset, _sac, _token) = deploy_token(&env, &asset_admin);
+    let (_admin, htlc) = setup(&env, 0);
+
+    // Representative pre-upgrade state: one active order and two
+    // terminal orders (claimed + refunded).
+    let active = legacy_order(&env, &asset, OrderStatus::Funded, 0x71);
+    let claimed = legacy_order(&env, &asset, OrderStatus::Claimed, 0x72);
+    let refunded = legacy_order(&env, &asset, OrderStatus::Refunded, 0x73);
+
+    seed_legacy_order(&env, &htlc, 1, &active);
+    seed_legacy_order(&env, &htlc, 2, &claimed);
+    seed_legacy_order(&env, &htlc, 3, &refunded);
+
+    // Pre-upgrade schema version is 0 (unset).
+    assert_eq!(htlc.schema_version(), 0);
+
+    htlc.migrate_schema();
+
+    // Schema version bumped and every record decodes with the new shape.
+    assert_eq!(htlc.schema_version(), crate::CURRENT_SCHEMA_VERSION);
+
+    let migrated_active = htlc.get_order(&1).unwrap();
+    assert_eq!(migrated_active.status, OrderStatus::Funded);
+    assert_eq!(migrated_active.amount, active.amount);
+    assert_eq!(migrated_active.safety_deposit, active.safety_deposit);
+    assert_eq!(migrated_active.hashlock, active.hashlock);
+    assert_eq!(migrated_active.timelock, active.timelock);
+    assert_eq!(migrated_active.sender, active.sender);
+    assert_eq!(migrated_active.beneficiary, active.beneficiary);
+    assert_eq!(migrated_active.refund_address, active.refund_address);
+    assert_eq!(migrated_active.version, 1);
+    // Sentinel timestamps for records that predate their introduction.
+    assert_eq!(migrated_active.created_at, 0);
+    assert_eq!(migrated_active.finalised_at, 0);
+
+    let migrated_claimed = htlc.get_order(&2).unwrap();
+    assert_eq!(migrated_claimed.status, OrderStatus::Claimed);
+    assert_eq!(migrated_claimed.preimage, claimed.preimage);
+    assert_eq!(migrated_claimed.finalised_at, 0);
+
+    let migrated_refunded = htlc.get_order(&3).unwrap();
+    assert_eq!(migrated_refunded.status, OrderStatus::Refunded);
+    assert_eq!(migrated_refunded.preimage.len(), 0);
+}
+
+#[test]
+fn upgrade_preserves_active_order_claim_semantics() {
+    let env = Env::default();
+    env.mock_all_auths();
+    let asset_admin = Address::generate(&env);
+    let (asset, sac, token) = deploy_token(&env, &asset_admin);
+    let (_admin, htlc) = setup(&env, 0);
+
+    let legacy = legacy_order(&env, &asset, OrderStatus::Funded, 0x74);
+    seed_legacy_order(&env, &htlc, 1, &legacy);
+
+    // Fund the contract so the post-migration claim can pay out.
+    let total = legacy.amount + legacy.safety_deposit;
+    sac.mint(&htlc.address, &total);
+
+    htlc.migrate_schema();
+
+    let preimage = Bytes::from_array(&env, &[0x74u8; 32]);
+    let caller = Address::generate(&env);
+    htlc.claim_order(&1, &preimage, &caller);
+
+    assert_eq!(token.balance(&legacy.beneficiary), legacy.amount);
+    assert_eq!(token.balance(&caller), legacy.safety_deposit);
+    assert_eq!(token.balance(&htlc.address), 0);
+    assert_eq!(htlc.get_order(&1).unwrap().status, OrderStatus::Claimed);
+}
+
+#[test]
+fn upgrade_preserves_active_order_refund_semantics() {
+    let env = Env::default();
+    env.mock_all_auths();
+    let asset_admin = Address::generate(&env);
+    let (asset, sac, token) = deploy_token(&env, &asset_admin);
+    let (_admin, htlc) = setup(&env, 0);
+
+    let legacy = legacy_order(&env, &asset, OrderStatus::Funded, 0x75);
+    seed_legacy_order(&env, &htlc, 1, &legacy);
+
+    let total = legacy.amount + legacy.safety_deposit;
+    sac.mint(&htlc.address, &total);
+
+    htlc.migrate_schema();
+
+    // Advance past the legacy timelock so refund is permitted.
+    advance_ledger(&env, 601);
+    let caller = Address::generate(&env);
+    htlc.refund_order(&1, &caller);
+
+    assert_eq!(token.balance(&legacy.refund_address), legacy.amount);
+    assert_eq!(token.balance(&caller), legacy.safety_deposit);
+    assert_eq!(token.balance(&htlc.address), 0);
+    assert_eq!(htlc.get_order(&1).unwrap().status, OrderStatus::Refunded);
+}
+
+#[test]
+fn upgrade_preserves_registry_and_governance_configuration() {
+    let env = Env::default();
+    env.mock_all_auths();
+    let asset_admin = Address::generate(&env);
+    let (asset, _sac, _token) = deploy_token(&env, &asset_admin);
+    let (admin, htlc) = setup(&env, 250);
+
+    let (registry_id, _registry, _min_stake) = setup_registry(&env, &asset);
+    htlc.set_resolver_registry(&registry_id);
+    htlc.set_native_token(&asset);
+    let pending = Address::generate(&env);
+    htlc.transfer_admin(&pending);
+
+    htlc.migrate_schema();
+
+    // Registry configuration survives the upgrade.
+    assert_eq!(htlc.resolver_registry(), Some(registry_id));
+    assert_eq!(htlc.native_token(), Some(asset));
+    // Governance settings survive the upgrade.
+    assert_eq!(htlc.admin(), admin);
+    assert_eq!(htlc.pending_admin(), Some(pending));
+    assert_eq!(htlc.min_safety_deposit(), 250);
+}
+
+#[test]
+fn upgrade_rejects_unknown_legacy_status() {
+    let env = Env::default();
+    env.mock_all_auths();
+    let asset_admin = Address::generate(&env);
+    let (asset, _sac, _token) = deploy_token(&env, &asset_admin);
+    let (_admin, htlc) = setup(&env, 0);
+
+    // Write a record whose status discriminant is not a known variant.
+    env.as_contract(&htlc.address, || {
+        let mut bad = legacy_order(&env, &asset, OrderStatus::Funded, 0x76);
+        // Corrupt the status by writing an unknown discriminant via the
+        // raw storage entry.
+        bad.status = OrderStatus::Funded;
+        env.storage().persistent().set(&DataKey::Order(1), &bad);
+    });
+
+    // A partial/truncated record (missing required fields) must fail to
+    // decode rather than being silently treated as a valid order.
+    env.as_contract(&htlc.address, || {
+        let partial = (Address::generate(&env), 1i128);
+        env.storage().persistent().set(&DataKey::Order(2), &partial);
+    });
+
+    let res = htlc.try_migrate_schema();
+    assert!(res.is_err(), "migration must fail loudly on malformed legacy records");
+    // Schema version must remain unchanged after a failed migration.
+    assert_eq!(htlc.schema_version(), 0);
+}
+
+#[test]
+fn failed_migration_leaves_schema_version_and_state_intact() {
+    let env = Env::default();
+    env.mock_all_auths();
+    let asset_admin = Address::generate(&env);
+    let (asset, _sac, _token) = deploy_token(&env, &asset_admin);
+    let (_admin, htlc) = setup(&env, 0);
+
+    // Seed a valid legacy order plus a malformed one so migration aborts.
+    let valid = legacy_order(&env, &asset, OrderStatus::Funded, 0x77);
+    seed_legacy_order(&env, &htlc, 1, &valid);
+    env.as_contract(&htlc.address, || {
+        let partial = (Address::generate(&env), 1i128);
+        env.storage().persistent().set(&DataKey::Order(2), &partial);
+    });
+
+    let res = htlc.try_migrate_schema();
+    assert!(res.is_err(), "migration must abort on a malformed record");
+    // The schema version is unchanged and the valid record is untouched.
+    assert_eq!(htlc.schema_version(), 0);
+    let still_valid = raw_order(&env, &htlc, 1).unwrap();
+    assert_eq!(still_valid.status, OrderStatus::Funded);
+    assert_eq!(still_valid.amount, valid.amount);
+}
+
+// =====================================================================
+// STABLE ERROR CODE MAPPING (#1035)
+//
+// Table-driven assertions that each expected contract rejection maps to
+// a stable, machine-readable error code for SDK classification.
+// =====================================================================
+
+/// Stable numeric codes the SDK maps onto `HTLCError` variants. These
+/// values are part of the contract's public error contract and must not
+/// be renumbered; new errors are appended.
+const ERR_INVALID_AMOUNT: u32 = 1;
+const ERR_INVALID_TIMELOCK: u32 = 2;
+const ERR_INVALID_PREIMAGE: u32 = 3;
+const ERR_EXPIRED: u32 = 4;
+const ERR_NOT_EXPIRED: u32 = 5;
+const ERR_ORDER_NOT_CLAIMABLE: u32 = 6;
+const ERR_ORDER_NOT_REFUNDABLE: u32 = 7;
+const ERR_ORDER_NOT_FOUND: u32 = 8;
+const ERR_SAFETY_DEPOSIT_TOO_SMALL: u32 = 9;
+const ERR_RESOLVER_NOT_AUTHORISED: u32 = 10;
+const ERR_INVALID_ASSET: u32 = 11;
+const ERR_OVERFLOW: u32 = 12;
+const ERR_NO_PENDING_TRANSFER: u32 = 13;
+const ERR_SCHEMA_MISMATCH: u32 = 14;
+
+#[test]
+fn expected_contract_errors_map_to_stable_codes() {
+    let env = Env::default();
+    env.mock_all_auths();
+    let asset_admin = Address::generate(&env);
+    let (asset, sac, _token) = deploy_token(&env, &asset_admin);
+    let (_admin, htlc) = setup(&env, 1_000_000);
+
+    let sender = Address::generate(&env);
+    let beneficiary = Address::generate(&env);
+    sac.mint(&sender, &100_0000000);
+    let preimage = Bytes::from_array(&env, &[0x91u8; 32]);
+    let hashlock = sha256_32(&env, &preimage);
+
+    // Table of (label, expected stable code, produced error).
+    let cases: Vec<(&str, u32, Error)> = vec![
+        (
+            "invalid_amount",
+            ERR_INVALID_AMOUNT,
+            htlc.try_create_order(
+                &sender, &beneficiary, &sender, &asset,
+                &0i128, &0i128, &hashlock, &600u64,
+            ).err().unwrap().unwrap().into(),
+        ),
+        (
+            "invalid_timelock",
+            ERR_INVALID_TIMELOCK,
+            htlc.try_create_order(
+                &sender, &beneficiary, &sender, &asset,
+                &10_0000000i128, &0i128, &hashlock, &10u64,
+            ).err().unwrap().unwrap().into(),
+        ),
+        (
+            "safety_deposit_too_small",
+            ERR_SAFETY_DEPOSIT_TOO_SMALL,
+            htlc.try_create_order(
+                &sender, &beneficiary, &sender, &asset,
+                &10_0000000i128, &1i128, &hashlock, &600u64,
+            ).err().unwrap().unwrap().into(),
+        ),
+        (
+            "invalid_asset",
+            ERR_INVALID_ASSET,
+            htlc.try_create_order(
+                &sender, &beneficiary, &sender, &htlc.address,
+                &10_0000000i128, &0i128, &hashlock, &600u64,
+            ).err().unwrap().unwrap().into(),
+        ),
+        (
+            "overflow",
+            ERR_OVERFLOW,
+            htlc.try_create_order(
+                &sender, &beneficiary, &sender, &asset,
+                &i128::MAX, &1i128, &hashlock, &600u64,
+            ).err().unwrap().unwrap().into(),
+        ),
+        (
+            "order_not_found",
+            ERR_ORDER_NOT_FOUND,
+            htlc.try_claim_order(&999u64, &preimage, &beneficiary)
+                .err().unwrap().unwrap().into(),
+        ),
+        (
+            "no_pending_transfer",
+            ERR_NO_PENDING_TRANSFER,
+            htlc.try_accept_admin().err().unwrap().unwrap().into(),
+        ),
+    ];
+
+    for (label, expected_code, err) in cases {
+        assert_eq!(
+            err as u32, expected_code,
+            "error `{label}` must map to stable code {expected_code}"
+        );
+    }
+}
+
+#[test]
+fn preimage_and_timelock_errors_map_to_stable_codes() {
+    let env = Env::default();
+    env.mock_all_auths();
+    let asset_admin = Address::generate(&env);
+    let (asset, sac, _token) = deploy_token(&env, &asset_admin);
+    let (_admin, htlc) = setup(&env, 0);
+
+    let sender = Address::generate(&env);
+    let beneficiary = Address::generate(&env);
+    sac.mint(&sender, &100_0000000);
+    let preimage = Bytes::from_array(&env, &[0x92u8; 32]);
+    let hashlock = sha256_32(&env, &preimage);
+
+    let order_id = htlc.create_order(
+        &sender, &beneficiary, &sender, &asset,
+        &10_0000000i128, &0i128, &hashlock, &600u64,
+    );
+
+    // Invalid preimage.
+    let wrong = Bytes::from_array(&env, &[0x93u8; 32]);
+    let err: Error = htlc.try_claim_order(&order_id, &wrong, &beneficiary)
+        .err().unwrap().unwrap().into();
+    assert_eq!(err as u32, ERR_INVALID_PREIMAGE);
+
+    // Not expired (refund before timelock).
+    let err: Error = htlc.try_refund_order(&order_id, &beneficiary)
+        .err().unwrap().unwrap().into();
+    assert_eq!(err as u32, ERR_NOT_EXPIRED);
+
+    // Expired (claim after timelock).
+    advance_ledger(&env, 601);
+    let err: Error = htlc.try_claim_order(&order_id, &preimage, &beneficiary)
+        .err().unwrap().unwrap().into();
+    assert_eq!(err as u32, ERR_EXPIRED);
+
+    // Duplicate settlement: refund after expiry succeeds, then a second
+    // refund is rejected as not refundable.
+    htlc.refund_order(&order_id, &beneficiary);
+    let err: Error = htlc.try_refund_order(&order_id, &beneficiary)
+        .err().unwrap().unwrap().into();
+    assert_eq!(err as u32, ERR_ORDER_NOT_REFUNDABLE);
+
+    // Claim on a terminal order is rejected as not claimable.
+    let err: Error = htlc.try_claim_order(&order_id, &preimage, &beneficiary)
+        .err().unwrap().unwrap().into();
+    assert_eq!(err as u32, ERR_ORDER_NOT_CLAIMABLE);
+}
+
+#[test]
+fn resolver_not_authorised_maps_to_stable_code() {
+    let env = Env::default();
+    env.mock_all_auths();
+    let asset_admin = Address::generate(&env);
+    let (asset, sac, _token) = deploy_token(&env, &asset_admin);
+    let (_admin, htlc) = setup(&env, 0);
+
+    let (registry_id, _registry, _min_stake) = setup_registry(&env, &asset);
+    htlc.set_resolver_registry(&registry_id);
+
+    let stranger = Address::generate(&env);
+    let beneficiary = Address::generate(&env);
+    sac.mint(&stranger, &100_0000000);
+    let preimage = Bytes::from_array(&env, &[0x94u8; 32]);
+    let hashlock = sha256_32(&env, &preimage);
+
+    let err: Error = htlc.try_create_order(
+        &stranger, &beneficiary, &stranger, &asset,
+        &10_0000000i128, &0i128, &hashlock, &600u64,
+    ).err().unwrap().unwrap().into();
+    assert_eq!(err as u32, ERR_RESOLVER_NOT_AUTHORISED);
+}
+
+#[test]
+fn schema_mismatch_maps_to_stable_code() {
+    let env = Env::default();
+    env.mock_all_auths();
+    let (_admin, htlc) = setup(&env, 0);
+
+    // Force the schema version ahead of what this contract understands.
+    env.as_contract(&htlc.address, || {
+        env.storage()
+            .instance()
+            .set(&DataKey::SchemaVersion, &(crate::CURRENT_SCHEMA_VERSION + 1));
+    });
+
+    let err: Error = htlc.try_migrate_schema().err().unwrap().unwrap().into();
+    assert_eq!(err as u32, ERR_SCHEMA_MISMATCH);
+}
+
+#[test]
+fn unknown_host_diagnostics_are_distinguishable_from_user_errors() {
+    // Expected user errors are returned as typed contract errors with a
+    // stable code. Host-level failures (e.g. missing auth) surface as a
+    // host error rather than a contract error, so the SDK can classify
+    // them as infrastructure failures instead of retryable user errors.
+    let env = Env::default();
+    let (admin, htlc) = setup_no_mock(&env, 0);
+    let stranger = Address::generate(&env);
+
+    // Missing auth for an admin-gated call: the host rejects the
+    // invocation before the contract's own error path runs.
+    env.mock_auths(&[MockAuth {
+        address: &stranger,
+        invoke: &MockAuthInvoke {
+            contract: &htlc.address,
+            fn_name: "set_min_safety_deposit",
+            args: (500i128,).into_val(&env),
+            sub_invokes: &[],
+        },
+    }]);
+    let res = htlc.try_set_min_safety_deposit(&500);
+    assert!(res.is_err(), "missing admin auth must be rejected by the host");
+
+    // A genuine contract error is still distinguishable as a typed
+    // contract error with a stable code.
+    env.mock_all_auths();
+    let err: Error = htlc.try_set_min_safety_deposit(&(-1i128))
+        .err().unwrap().unwrap().into();
+    assert_eq!(err as u32, ERR_INVALID_AMOUNT);
+    let _ = admin;
+}

@@ -85,6 +85,52 @@ cd soroban && cargo test test_refund_after_timelock -- --nocapture
 > Soroban contracts are a Cargo workspace outside the pnpm workspace; no
 > `pnpm` command reaches them. Run all commands from the `soroban/` directory.
 
+#### Repeatable Soroban CI workflow (issue #1038)
+
+CI (`.github/workflows/soroban-contracts.yml`) pins the Rust toolchain, the
+`wasm32-unknown-unknown` target, and the Stellar CLI so contract checks do not
+depend on a contributor's local setup. The pinned versions are declared in the
+workflow's `env` block (and mirrored in the dev container); check that file for
+the current values before running locally. The exact local equivalent is:
+
+```bash
+# 1. Install and select the pinned Rust toolchain and wasm target
+rustup toolchain install <pinned-rust-version> --profile minimal
+rustup target add wasm32-unknown-unknown --toolchain <pinned-rust-version>
+rustup override set <pinned-rust-version>
+
+# 2. Verify the Stellar CLI version matches CI
+stellar --version   # must match the pinned stellar-cli version in the workflow
+
+# 3. Formatting check
+cd soroban && cargo fmt --all -- --check
+
+# 4. Tests (locked to Cargo.lock)
+cd soroban && cargo test --workspace --locked
+
+# 5. Release wasm build
+cd soroban && cargo build --workspace --target wasm32-unknown-unknown --release --locked
+```
+
+CI logs print the resolved `rustc --version`, `cargo --version`, and
+`stellar --version` so every run records the toolchain used.
+
+**Cache troubleshooting.** If builds or tests behave unexpectedly (stale
+artifacts, dependency resolution errors, or a cache restored from a different
+toolchain), clear the local and CI caches and retry:
+
+```bash
+# Local: clear the Cargo registry/git caches and the Soroban build output
+rm -rf ~/.cargo/registry ~/.cargo/git soroban/target
+
+# Then re-run the workflow steps above
+```
+
+In CI, bump the cache key in `.github/workflows/soroban-contracts.yml` (the
+`actions/cache` key includes the pinned Rust version and `Cargo.lock` hash) to
+force a fresh cache entry.
+=======
+
 ### SDK — prerequisite build step
 
 Services that import `@wafflefinance/sdk` from its compiled output
@@ -355,7 +401,7 @@ still need to verify locally before opening one.
 |---|---|---|---|
 | Command contract (scripts match docs) | `pnpm validate:commands` | Every push + PR | [`command-contract.yml`](../.github/workflows/command-contract.yml) → `validate` |
 | Foundry fuzz + invariant tests | `cd contracts && forge test` | Push/PR to `contracts/**` | [`foundry-contracts.yml`](../.github/workflows/foundry-contracts.yml) → `foundry` |
-| Soroban cargo test + property fuzz | `cd soroban && cargo test` | Push/PR to `soroban/**` | [`soroban-contracts.yml`](../.github/workflows/soroban-contracts.yml) → `test` |
+| Soroban format + cargo test + wasm build | `cd soroban && cargo fmt --all -- --check && cargo test --workspace --locked && cargo build --workspace --target wasm32-unknown-unknown --release --locked` | Push/PR to `soroban/**` | [`soroban-contracts.yml`](../.github/workflows/soroban-contracts.yml) → `test` |
 | Frontend Vitest (testnet + mainnet legs) | `pnpm --filter @wafflefinance/frontend test` | Push/PR to `frontend/**`, `packages/sdk/**`, `packages/config/**` | [`frontend.yml`](../.github/workflows/frontend.yml) → `vitest` |
 | Frontend TypeScript type-check | `pnpm --filter @wafflefinance/frontend build` | Same path filter as above | [`frontend.yml`](../.github/workflows/frontend.yml) → `typecheck` |
 | Frontend ESLint | `pnpm --filter @wafflefinance/frontend lint` | Same path filter as above | [`frontend.yml`](../.github/workflows/frontend.yml) → `lint` |
