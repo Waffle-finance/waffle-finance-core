@@ -260,6 +260,25 @@ export class SorobanListener {
     return discriminator ? `${kind}:${txHash}:${discriminator}` : `${kind}:${txHash}`;
   }
 
+  /**
+   * Deterministically order a batch of RPC events by ledger, then event index,
+   * then id / txHash.  RPC pages can overlap, arrive out of order, or contain
+   * gaps; sorting before dispatch ensures replay never regresses order state.
+   */
+  private sortEventsDeterministically(events: SorobanRpcEvent[]): SorobanRpcEvent[] {
+    return [...events].sort((a, b) => {
+      if (a.ledger !== b.ledger) return a.ledger - b.ledger;
+      const ai = a.eventIndex ?? Number.MAX_SAFE_INTEGER;
+      const bi = b.eventIndex ?? Number.MAX_SAFE_INTEGER;
+      if (ai !== bi) return ai - bi;
+      const aid = a.id ?? "";
+      const bid = b.id ?? "";
+      if (aid !== bid) return aid < bid ? -1 : 1;
+      if (a.txHash !== b.txHash) return a.txHash < b.txHash ? -1 : 1;
+      return 0;
+    });
+  }
+
   /** Returns true if this (kind, txHash, discriminator) tuple was already processed in-process. */
   isDuplicate(kind: string, txHash: string, discriminator: string = ""): boolean {
     return this.processedEventKeys.has(this.dedupKey(kind, txHash, discriminator));
@@ -413,8 +432,12 @@ export class SorobanListener {
         "Soroban listener starting bounded replay/recovery"
       );
 
+      // Collect every page first so overlapping / out-of-order / gapped pages
+      // can be deduplicated and ordered deterministically before dispatch.
+      const collected: SorobanRpcEvent[] = [];
       let pageCursor: string | undefined;
       let startLedger: number | undefined = boundedFrom;
+      let lastPageCursor: string | undefined;
       do {
         const events = await this.server.getEvents({
           filters: [{ type: "contract", contractIds: [contractId] }],
@@ -424,17 +447,32 @@ export class SorobanListener {
         });
 
         for (const ev of events.events) {
-          const rpcEv = ev as unknown as SorobanRpcEvent;
-          if (await this.processSorobanEvent(rpcEv, "recovery")) applied++;
-          this.lastProcessedLedger = Math.max(this.lastProcessedLedger, rpcEv.ledger);
+          collected.push(ev as unknown as SorobanRpcEvent);
         }
 
-        pageCursor = events.cursor ?? undefined;
+        const nextCursor = events.cursor ?? undefined;
+        // A stale node may echo the same cursor back; stop instead of looping.
+        if (nextCursor !== undefined && nextCursor === lastPageCursor) {
+          this.log.warn(
+            { contract: contractId, reason, cursor: nextCursor },
+            "Soroban replay page returned a stale cursor — stopping pagination"
+          );
+          break;
+        }
+        lastPageCursor = nextCursor;
+        pageCursor = nextCursor;
         // Adopt the cursor so the live loop resumes exactly where replay ended.
         if (pageCursor) this.cursor = pageCursor;
         if (events.events.length < REPLAY_PAGE_LIMIT) break;
         startLedger = undefined;
       } while (pageCursor && !this.stopped);
+
+      // Deterministic ordering by ledger, then event index, then id/txHash.
+      const ordered = this.sortEventsDeterministically(collected);
+      for (const rpcEv of ordered) {
+        if (await this.processSorobanEvent(rpcEv, "recovery")) applied++;
+        this.lastProcessedLedger = Math.max(this.lastProcessedLedger, rpcEv.ledger);
+      }
 
       // Recovery reconciled the whole window: the safe point is now the tip.
       this.lastProcessedLedger = Math.max(this.lastProcessedLedger, tip);
@@ -492,7 +530,12 @@ export class SorobanListener {
         }
 
         let gapDetected = false;
-        for (const ev of events.events) {
+        // Order the page deterministically by ledger and event index so
+        // overlapping / out-of-order page contents cannot regress order state.
+        const pageEvents = this.sortEventsDeterministically(
+          events.events.map((ev) => ev as unknown as SorobanRpcEvent)
+        );
+        for (const ev of pageEvents) {
           // ── Guard 1: out-of-order event ──────────────────────────────────
           // Stellar consensus is BFT-finalized — out-of-order delivery is a
           // node-level inconsistency, not a chain reorg.  Skip and count.
@@ -533,7 +576,7 @@ export class SorobanListener {
             ev.ledger
           );
 
-          await this.processSorobanEvent(ev as unknown as SorobanRpcEvent, "live");
+          await this.processSorobanEvent(ev, "live");
         }
 
         recordListenerProgress("soroban", processedLedger, latest.sequence);
