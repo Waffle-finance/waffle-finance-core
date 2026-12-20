@@ -1,5 +1,75 @@
 # Change Log
 
+## SDK Error Contract, Strict Asset Resolution, Conformance Suite, and Export-Map Verification — 2026-09-24
+
+### Stable `HTLCError` codes and retryability contract (#1053)
+
+The Ethereum, Soroban, and Solana adapters now map equivalent failure classes to
+the same stable `HTLCError` codes, and the SDK publishes a documented
+retryability contract for each chain.
+
+**Retryability classes:**
+
+- **Retry-safe** — failures that occurred before any transaction was submitted
+  (e.g. wallet rejection, pre-flight validation failures, RPC connection
+  failures). Callers may retry immediately.
+- **Status lookup required** — ambiguous outcomes where a transaction may or may
+  not have been submitted (e.g. RPC timeout after broadcast, dropped
+  connection). Callers **must** query transaction status before retrying.
+- **Terminal user errors** — contract rejections and invalid inputs. Retrying
+  will not succeed without changing the request.
+
+**Migration notes:**
+
+- Ambiguous outcomes are no longer marked retry-safe. Any caller that
+  previously retried on timeout or transport errors must first perform a status
+  lookup.
+- Error codes that were previously chain-specific have been normalized to the
+  shared codes; update any string comparisons against the old codes.
+- See the SDK documentation for the full code-to-retryability table per chain.
+
+### Strict asset resolution before transaction creation (#1054)
+
+Added a strict asset-resolution path that returns either a fully validated
+asset or a typed unsupported-asset error. The bridge form, coordinator quote
+validation, and SDK order builders now use strict resolution.
+
+**Migration notes:**
+
+- Unsupported tokens can no longer fall back to a native asset during order
+  construction; they fail with a typed unsupported-asset error instead.
+- Lenient `resolve*` helpers are retained **only** for documented compatibility
+  and read-only paths. Do not use them in transaction or order-creation flows.
+- Existing supported routes resolve to the same chain identifiers as before.
+
+### `IHTLCClient` conformance suite (#1055)
+
+Added a shared conformance suite covering create, fetch, claim, refund, and
+status mapping, run against the Ethereum, Soroban, and Solana adapters with
+chain-specific fixtures. Chain-specific unsupported features now fail with
+explicit typed errors rather than missing methods or silent no-ops.
+
+**Migration notes:**
+
+- Adapters must implement the full `IHTLCClient` contract; unsupported
+  operations should throw typed errors.
+- New adapters should be added to the shared conformance suite.
+
+### Automated export-map verification (#1056)
+
+Added package-level tests that import every declared SDK subpath from the built
+artifact and assert that representative internal deep imports are rejected by
+the package export map.
+
+**Migration notes:**
+
+- Internal modules are no longer reachable via package exports; import only
+  from declared public subpaths.
+- Any new public entry point must be added to `packages/sdk/package.json`
+  exports or the verification tests will fail.
+
+---
+
 ## Operational Docs: Drift Detection, Maintenance Calendar, Backlog Hygiene, Release Notes — 2026-09-23
 
 Added four operational documents to address recurring drift, scheduled maintenance,

@@ -141,3 +141,81 @@ export function assertGuard<T>(result: GuardResult<T>, label: string): T {
   if (result.ok) return result.value;
   throw new GuardError(label, result.issues);
 }
+
+/**
+ * Strict asset-resolution result for transaction flows.
+ *
+ * Lenient `resolve*` helpers intentionally keep fallback behaviour for legacy
+ * read paths (e.g. falling back to a native asset when a token or route is
+ * unknown). Order construction must never use those fallbacks: an unsupported
+ * token silently becoming a native asset produces a wrong settlement.
+ *
+ * This type makes the two outcomes explicit and discriminated, so callers
+ * cannot accidentally treat an unsupported asset as a resolved one:
+ *   • `ok: true`  → `asset` is a fully validated asset.
+ *   • `ok: false` → `error` is a typed `UnsupportedAssetError` describing why
+ *     resolution failed (no native fallback is ever substituted).
+ */
+export type UnsupportedAssetError = {
+  readonly code: 'UNSUPPORTED_ASSET';
+  /** The asset identifier that could not be resolved (chain id, symbol, address, …). */
+  readonly asset: string;
+  /** Optional chain identifier the asset was expected on. */
+  readonly chainId?: string;
+  /** Human-readable reason, suitable for surfacing in a form or quote error. */
+  readonly message: string;
+};
+
+export type StrictAssetResult<TAsset> =
+  | { readonly ok: true; readonly asset: TAsset }
+  | { readonly ok: false; readonly error: UnsupportedAssetError };
+
+/** Build a strict asset-resolution success result. */
+export function strictAssetOk<TAsset>(asset: TAsset): StrictAssetResult<TAsset> {
+  return { ok: true, asset };
+}
+
+/** Build a strict asset-resolution failure result. */
+export function strictAssetFail(
+  asset: string,
+  message: string,
+  chainId?: string
+): StrictAssetResult<never> {
+  return {
+    ok: false,
+    error: {
+      code: 'UNSUPPORTED_ASSET',
+      asset,
+      ...(chainId !== undefined ? { chainId } : {}),
+      message,
+    },
+  };
+}
+
+/** Type guard for the failure arm of `StrictAssetResult`. */
+export function isUnsupportedAssetError(
+  error: unknown
+): error is UnsupportedAssetError {
+  return (
+    typeof error === 'object' &&
+    error !== null &&
+    (error as { code?: unknown }).code === 'UNSUPPORTED_ASSET'
+  );
+}
+
+/**
+ * Unwrap a `StrictAssetResult`, throwing `GuardError` on failure.
+ *
+ * Mirrors `assertGuard` so strict asset resolution can be used at trust
+ * boundaries where continuing with an unresolved asset is not an option.
+ */
+export function assertStrictAsset<TAsset>(
+  result: StrictAssetResult<TAsset>,
+  label = 'Asset resolution'
+): TAsset {
+  if (result.ok) return result.asset;
+  const field = result.error.chainId
+    ? `${result.error.asset}@${result.error.chainId}`
+    : result.error.asset;
+  throw new GuardError(label, [{ field, message: result.error.message }]);
+}

@@ -58,3 +58,24 @@ export class CoordinatorValidationError extends CoordinatorError {
     this.name = "CoordinatorValidationError";
   }
 }
+
+/**
+ * An asset or route referenced by a transaction flow is not supported.
+ *
+ * Raised by strict asset resolution so unsupported tokens can never silently
+ * fall back to a native asset during quote or order validation.
+ */
+export class UnsupportedAssetError extends CoordinatorValidationError {
+  public readonly code = "UNSUPPORTED_ASSET" as const;
+
+  constructor(
+    message: string,
+    public readonly asset?: string,
+    public readonly route?: string,
+    public readonly chainId?: number,
+    details: string[] = []
+  ) {
+    super(message, "asset", details);
+    this.name = "UnsupportedAssetError";
+  }
+}

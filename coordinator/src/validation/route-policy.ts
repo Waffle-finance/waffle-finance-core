@@ -138,7 +138,8 @@ export type RouteDenialCode =
   | "ROUTE_PLANNED"
   | "CHAIN_MISMATCH"
   | "SAME_CHAIN_ROUTE"
-  | "ROUTE_LIFECYCLE_LOCKED";
+  | "ROUTE_LIFECYCLE_LOCKED"
+  | "UNSUPPORTED_ASSET";
 
 /** A route refusal with a stable code, a human-readable reason, and an optional field path. */
 export interface RouteDenial {
@@ -188,7 +189,33 @@ export interface RoutePolicyInput {
   direction: string;
   srcChain: string;
   dstChain: string;
+  /**
+   * Optional asset identifiers for the source and destination legs.
+   *
+   * When supplied, they are validated strictly against the canonical assets
+   * for the resolved route. Unsupported tokens are rejected with a typed
+   * `UNSUPPORTED_ASSET` denial instead of silently falling back to a native
+   * asset. Omitting them preserves the legacy chain-only behaviour for
+   * read-only callers.
+   */
+  srcAsset?: string;
+  dstAsset?: string;
 }
+
+/**
+ * Canonical asset identifiers per direction.
+ *
+ * Transaction flows must resolve to exactly these assets. Any other token
+ * identifier is rejected rather than being coerced to the native asset.
+ */
+export const POLICY_DIRECTION_ASSETS: Readonly<
+  Record<Direction, { src: string; dst: string }>
+> = {
+  eth_to_xlm: { src: "ETH", dst: "XLM" },
+  xlm_to_eth: { src: "XLM", dst: "ETH" },
+  eth_to_sol: { src: "ETH", dst: "SOL" },
+  sol_to_eth: { src: "SOL", dst: "ETH" },
+} as const;
 
 /**
  * Evaluate a route-policy check for a coordinator order announcement.
@@ -277,6 +304,29 @@ export function checkRoutePolicy(input: RoutePolicyInput): RouteVerdict {
     );
   }
 
+  // ── 6. Assets (when supplied) must match the canonical route assets ───────
+  const assetEntry = POLICY_DIRECTION_ASSETS[direction as Direction];
+  if (assetEntry) {
+    if (input.srcAsset !== undefined && input.srcAsset !== assetEntry.src) {
+      return deny(
+        "UNSUPPORTED_ASSET",
+        `direction "${direction}" requires srcAsset="${assetEntry.src}" ` +
+          `but the request declares srcAsset="${input.srcAsset}" — ` +
+          `unsupported tokens cannot fall back to a native asset`,
+        "srcAsset"
+      );
+    }
+    if (input.dstAsset !== undefined && input.dstAsset !== assetEntry.dst) {
+      return deny(
+        "UNSUPPORTED_ASSET",
+        `direction "${direction}" requires dstAsset="${assetEntry.dst}" ` +
+          `but the request declares dstAsset="${input.dstAsset}" — ` +
+          `unsupported tokens cannot fall back to a native asset`,
+        "dstAsset"
+      );
+    }
+  }
+
   // ── All checks passed ─────────────────────────────────────────────────────
   return {
     allowed: true,
@@ -308,11 +358,15 @@ export function listLiveRoutes(): Array<{
   direction: Direction;
   srcChain: Chain;
   dstChain: Chain;
+  srcAsset: string;
+  dstAsset: string;
 }> {
   return LIVE_DIRECTIONS.map((d) => ({
     direction: d,
     srcChain: POLICY_DIRECTION_CHAINS[d].src,
     dstChain: POLICY_DIRECTION_CHAINS[d].dst,
+    srcAsset: POLICY_DIRECTION_ASSETS[d].src,
+    dstAsset: POLICY_DIRECTION_ASSETS[d].dst,
   }));
 }
 
