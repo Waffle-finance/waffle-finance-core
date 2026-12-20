@@ -18,6 +18,34 @@ import { globalStalenessMonitor } from "../telemetry.js";
 const CHAIN = "ethereum";
 
 /**
+ * Narrow factory for the Ethereum read/event client used by the listener.
+ *
+ * The listener only needs `watchEvent`, so tests can inject a controlled
+ * fake without standing up a live RPC endpoint.  Production callers use
+ * {@link createDefaultEthereumPublicClient}, which preserves the current
+ * chain selection and HTTP transport options.
+ */
+export interface EthereumPublicClientLike {
+  watchEvent: PublicClient["watchEvent"];
+}
+
+export type EthereumPublicClientFactory = (
+  cfg: ResolverConfig
+) => EthereumPublicClientLike;
+
+/**
+ * Production default factory for the Ethereum listener client.
+ */
+export function createDefaultEthereumPublicClient(
+  cfg: ResolverConfig
+): PublicClient {
+  return createPublicClient({
+    chain: cfg.ethereum.chainId === 1 ? mainnet : sepolia,
+    transport: http(cfg.ethereum.rpcUrl)
+  });
+}
+
+/**
  * Maximum number of event keys retained in the deduplication Set before it is
  * pruned.  Events are emitted at most once per block and the resolver is
  * observe-only, so a window of 10 000 keys is large enough to survive any
@@ -54,7 +82,7 @@ function dedupKey(txHash: string, eventType: string): string {
  * when the limit is reached so memory stays bounded across long uptimes.
  */
 export class EthereumListener {
-  private readonly client: PublicClient;
+  private readonly client: EthereumPublicClientLike;
   private readonly log: Logger;
   private readonly cfg: ResolverConfig;
   private unwatchOrderCreated?: () => void;
@@ -68,13 +96,14 @@ export class EthereumListener {
    */
   private readonly processedEvents = new Set<string>();
 
-  constructor(cfg: ResolverConfig, log: Logger) {
+  constructor(
+    cfg: ResolverConfig,
+    log: Logger,
+    clientFactory: EthereumPublicClientFactory = createDefaultEthereumPublicClient
+  ) {
     this.cfg = cfg;
     this.log = log.child({ component: "EthereumListener" });
-    this.client = createPublicClient({
-      chain: cfg.ethereum.chainId === 1 ? mainnet : sepolia,
-      transport: http(cfg.ethereum.rpcUrl)
-    });
+    this.client = clientFactory(cfg);
   }
 
   // ── Deduplication helpers ─────────────────────────────────────────────────

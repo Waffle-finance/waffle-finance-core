@@ -82,7 +82,10 @@ export const POLICY_DIRECTION_CHAINS: Readonly<
  */
 export const PLACEHOLDER_CHAINS: Readonly<
   Partial<Record<Chain, string>>
-> = {} as const;
+> = {
+  solana:
+    "solana settlement is not yet implemented (planned route — requires explicit activation)",
+} as const;
 
 /**
  * Directions that should be refused even if their chain alignment is correct.
@@ -132,6 +135,7 @@ export const LIVE_DIRECTIONS: ReadonlyArray<Direction> = (
 export type RouteDenialCode =
   | "DIRECTION_UNSUPPORTED"
   | "DIRECTION_BLOCKED"
+  | "ROUTE_PLANNED"
   | "CHAIN_MISMATCH"
   | "SAME_CHAIN_ROUTE"
   | "ROUTE_LIFECYCLE_LOCKED"
@@ -261,8 +265,9 @@ export function checkRoutePolicy(input: RoutePolicyInput): RouteVerdict {
   const blockedReason = BLOCKED_DIRECTIONS.get(direction as Direction);
   if (blockedReason) {
     return deny(
-      "DIRECTION_BLOCKED",
-      `direction "${direction}" is blocked by route policy: ${blockedReason}`,
+      "ROUTE_PLANNED",
+      `direction "${direction}" is a planned route and cannot be used until ` +
+        `explicitly activated: ${blockedReason}`,
       "direction"
     );
   }
@@ -384,4 +389,19 @@ export function listBlockedRoutes(): Array<{
       dstChain: POLICY_DIRECTION_CHAINS[d].dst,
       reason: BLOCKED_DIRECTIONS.get(d)!,
     }));
+}
+
+/**
+ * List every direction that is declared but planned (not yet live), paired
+ * with its canonical chain mapping and the stable denial reason. Planned
+ * routes are rejected with `ROUTE_PLANNED` before any transaction
+ * construction can occur.
+ */
+export function listPlannedRoutes(): Array<{
+  direction: Direction;
+  srcChain: Chain;
+  dstChain: Chain;
+  reason: string;
+}> {
+  return listBlockedRoutes();
 }
