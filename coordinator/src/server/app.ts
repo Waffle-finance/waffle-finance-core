@@ -11,18 +11,27 @@ import { secretsRoutes } from "./routes/secrets.js";
 import { quotesRoutes } from "./routes/quotes.js";
 import { adminRoutes } from "./routes/admin.js";
 import { auditRoutes } from "./routes/audit.js";
+import { exportRoutes } from "./routes/export.js";
+import { sseRoutes } from "./routes/sse.js";
+import type { SseBroker } from "../sse/sse-broker.js";
+import { apiVersionMiddleware } from "./versioning.js";
 import type { OrderService } from "../services/order-service.js";
+import type { OrderExportService } from "../services/order-export.js";
 import type { SecretService } from "../services/secret-service.js";
 import type { QuoteService } from "../services/quote-service.js";
 import type { ReconciliationStatus } from "../reconciliation/reconciler.js";
 import type { StaleCleanupResult } from "../services/stale-cleanup.js";
 import type { ExpiryResult } from "./routes/admin.js";
 import { requestIdMiddleware, REQUEST_ID_HEADER } from "./middleware/request-id.js";
+import { getRequestContext } from "../request-context.js";
+import { sensitiveSerializers } from "../sensitive/sensitive-fields.js";
 import { AbuseDetector } from "./middleware/abuse-detection.js";
 import { sanitizeForLog } from "../utils/sanitize-for-log.js";
 import { SecretRevealError } from "../services/secret-errors.js";
 import type { AuditRepository } from "../audit/audit-repo.js";
+import type { OrdersRepository } from "../persistence/orders-repo.js";
 import { AuditExporter } from "../audit/audit-exporter.js";
+import { assertRouteAuthorizationCoverage } from "./authorization-policy.js";
 
 export interface AppDeps {
   log: Logger;
@@ -32,6 +41,10 @@ export interface AppDeps {
   quotes: QuoteService;
   /** Optional — when provided, the audit replay endpoints are mounted. */
   auditRepo?: AuditRepository;
+  /** Optional — when provided, enables the /timeline endpoint in audit routes. */
+  ordersRepo?: OrdersRepository;
+  /** Optional — when provided, the order export endpoints are mounted. */
+  orderExport?: OrderExportService;
   getReconciliationStatus?: () => ReconciliationStatus;
   getReadinessChecks?: ReadinessCheckProvider;
   /**
@@ -52,6 +65,12 @@ export interface AppDeps {
    * Omitting this disables the endpoint (the route is not mounted).
    */
   runExpiry?: () => Promise<ExpiryResult>;
+  getReconciliationCursors?: () => ReturnType<OrderService["getReconciliationCursorState"]>;
+  /**
+   * When provided, the SSE endpoint `GET /api/orders/:id/events` is mounted
+   * and OrderService transitions broadcast events to connected clients.
+   */
+  sseBroker?: SseBroker;
 }
 
 export function createApp(deps: AppDeps): Express {
@@ -66,18 +85,46 @@ export function createApp(deps: AppDeps): Express {
   // handler, including the pino-http logger which picks it up via the logger
   // mixin bound to the AsyncLocalStorage store.
   app.use(requestIdMiddleware);
+
+  // API versioning middleware — extracts version from Accept header and attaches
+  // to req.apiVersion for downstream handlers to use in response shaping.
+  app.use(apiVersionMiddleware());
+
   app.use(
     pinoHttp({
       logger: deps.log,
-      // Echo the correlation ID into the pino-http access log record so the
-      // HTTP log line and downstream service log lines share the same field.
+      // Echo the correlation ID and order ID into the pino-http access log record
+      // so the HTTP log line and downstream service log lines share the same fields.
       customProps(_req, res) {
         const r = res as express.Response;
-        const id = r.locals["requestId"] as string | undefined;
-        return id ? { requestId: id } : {};
-      }
+        const ctx = getRequestContext();
+        const requestId = (r.locals["requestId"] as string | undefined) ?? ctx?.requestId;
+        const correlationId = (r.locals["correlationId"] as string | undefined) ?? ctx?.correlationId ?? requestId;
+        const orderId = (r.locals["orderId"] as string | undefined) ?? ctx?.orderId ?? undefined;
+        const props: Record<string, unknown> = {};
+        if (requestId) props.requestId = requestId;
+        if (correlationId) props.correlationId = correlationId;
+        if (orderId) props.orderId = orderId;
+        return props;
+      },
+      serializers: sensitiveSerializers(),
     })
   );
+  // Per-route payload size limits must be registered BEFORE express.json()
+  // so they can reject oversized bodies before the JSON parser buffers them.
+  // The global express.json({ limit: "1mb" }) below is a last-resort safety
+  // net for routes without an explicit per-route limit.
+  //
+  // Each LIMITS.* middleware checks Content-Length first (zero body read),
+  // then installs a streaming byte counter. When a request exceeds the limit,
+  // it responds with 413 and destroys the socket before express.json() can
+  // attempt to parse the body.
+  const express_json_limit_8k = express.json({ limit: `${8_192}b` });
+  const express_json_limit_2k = express.json({ limit: `${2_048}b` });
+  app.use("/api/orders/announce", express_json_limit_8k);
+  app.use("/api/secrets/reveal", express_json_limit_2k);
+  app.use("/api/orders/:id/src-locked", express_json_limit_2k);
+  app.use("/api/orders/:id/dst-locked", express_json_limit_2k);
   app.use(express.json({ limit: "1mb" }));
   app.use(
     cors({
@@ -107,6 +154,10 @@ export function createApp(deps: AppDeps): Express {
   // surfaced through the application's structured log stream.  The shared
   // abuse detector is also threaded through so cross-route enumeration is
   // tracked automatically.
+  // Static export paths must precede /orders/:id.
+  if (deps.orderExport) {
+    app.use("/api", exportRoutes(deps.orderExport, deps.log));
+  }
   app.use("/api", ordersRoutes(deps.orders, deps.log, abuseDetector));
   app.use("/api", secretsRoutes(deps.secrets, deps.log, abuseDetector));
   // quotes routes expose /api/quotes/eth-xlm, /api/quotes/eth-sol, and
@@ -123,6 +174,7 @@ export function createApp(deps: AppDeps): Express {
         runReconcile: deps.runReconcile,
         runStaleCleanup: deps.runStaleCleanup,
         runExpiry: deps.runExpiry,
+        getReconciliationCursors: deps.getReconciliationCursors,
       })
     );
   }
@@ -130,17 +182,39 @@ export function createApp(deps: AppDeps): Express {
   // Audit replay endpoints — only mounted when an AuditRepository is injected.
   if (deps.auditRepo) {
     const exporter = new AuditExporter(deps.auditRepo);
-    app.use("/api", auditRoutes(deps.auditRepo, exporter, deps.log));
+    app.use("/api", auditRoutes(deps.auditRepo, exporter, deps.log, deps.ordersRepo));
+  }
+
+  // SSE endpoint — only mounted when a SseBroker is injected.
+  // Provides GET /api/orders/:id/events for real-time push delivery.
+  if (deps.sseBroker) {
+    app.use("/api", sseRoutes(deps.orders, deps.sseBroker, deps.log));
   }
 
   // Final error handler - never leak a stack trace to clients.
   app.use(
     (
-      err: Error,
+      err: Error & { type?: string; status?: number; statusCode?: number },
       _req: express.Request,
       res: express.Response,
       _next: express.NextFunction
     ) => {
+      // body-parser (express.json) emits an error with type "entity.too.large"
+      // and status 413 when the per-route JSON limit is exceeded. Convert it
+      // to our standard payload_too_large envelope so the response shape is
+      // consistent with what the payload-limits middleware produces.
+      if (
+        (err.type === "entity.too.large" || err.status === 413 || err.statusCode === 413)
+      ) {
+        if (!res.headersSent) {
+          res.status(413).json({
+            error: "payload_too_large",
+            message: "Request body exceeds the size limit for this endpoint",
+          });
+        }
+        return;
+      }
+
       const isSafe = err instanceof SecretRevealError;
       const safeErr = isSafe ? err : sanitizeForLog(err);
       
@@ -148,6 +222,9 @@ export function createApp(deps: AppDeps): Express {
       res.status(500).json({ error: "internal_error", message: safeErr.message });
     }
   );
+
+  // A route mounted without an explicit policy entry must never ship.
+  assertRouteAuthorizationCoverage(app);
 
   return app;
 }

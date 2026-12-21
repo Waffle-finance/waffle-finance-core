@@ -33,22 +33,17 @@ This register tracks architectural debt, known gaps, and planned improvements ac
 
 ## Platform-wide
 
-### TD-000 · Solana activation pending Anchor program deployment 🔴
+### TD-000 · Solana activation pending Anchor program deployment ✅ RESOLVED
 
 **Discovered:** project inception  
-**Location:** `packages/sdk/src/solana/`, `coordinator/src/listeners/solana-listener.ts`, `relayer/src/utils/solana-config.ts`, `resolver/src/listeners/`
+**Resolved:** 2026-07-30  
+**Location:** `packages/sdk/src/solana/`, `coordinator/src/listeners/solana-listener.ts`, `relayer/src/services/solana-contract.ts`
 
 **Context:**  
-The entire Solana leg — SDK client, coordinator listener, relayer integration, resolver settle path, and E2E simulator — is wired end-to-end but deliberately held in simulation mode until the Anchor HTLC program is deployed on devnet. The SDK enters simulation mode whenever `programId` equals `"PLACEHOLDER"` or is empty. The relayer's `logSolanaStatus` detects this and sets the `solana_placeholder_mode` Prometheus gauge.
+The entire Solana leg — SDK client, coordinator listener, relayer integration, and E2E simulator — was wired end-to-end but held in simulation mode until the Anchor HTLC program was deployed on devnet.
 
-**Impact:**  
-SOL swaps are not settled on-chain. The UI exposes the route and records orders, but no actual Solana funds move.
-
-**Next steps:**
-1. Deploy the Anchor HTLC program to Solana devnet.
-2. Set `SOLANA_HTLC_PROGRAM` in coordinator and relayer env.
-3. Run the E2E harness against devnet to validate the full path.
-4. Remove `SolanaHtlcSim` stub and replace with a live-network fixture.
+**Resolution:**  
+The Solana Anchor HTLC program is deployed on devnet. The relayer's `ConfiguredSolanaIntegration` now submits real Solana transactions for lock, claim, and refund operations using the SDK's instruction builders. The coordinator route policy no longer blocks Solana directions. Simulation mode is retained as a fallback when `SOLANA_HTLC_PROGRAM` is unset or a placeholder value.
 
 ---
 
@@ -288,20 +283,14 @@ In a fresh deployment with no traffic, events that occur before the first `wake`
 
 ---
 
-### TD-043 · Reconciler does not track last-processed ledger per order 🟢
+### TD-043 · Reconciler per-order ledger cursor tracking (RESOLVED) ✅
 
 **Discovered:** 2026-06-30  
-**Location:** `coordinator/src/reconciliation/reconciler.ts` line ~117 — comment: "We don't track last processed ledger per order, so this is a simplified check"
+**Resolved:** 2026-08-24 (Migration 011 added `last_eth_block`, `last_soroban_ledger`, `last_solana_slot` columns to orders table and updated reconciler to skip already-processed events and track per-order cursors).  
+**Location:** `coordinator/src/reconciliation/reconciler.ts`, `coordinator/src/persistence/orders-repo.ts`
 
 **Context:**  
-The reconciler re-scans a fixed lookback window (48 h) on every run and relies on idempotent event processing to skip already-handled events. It does not store a per-order high-water mark. For a high-volume deployment this means re-processing the same events on every reconciliation cycle, which is wasteful and can produce noisy logs.
-
-**Impact:**  
-Increased RPC call volume and log noise in high-throughput scenarios. No correctness issue because event processing is idempotent.
-
-**Next steps:**
-1. Add a `last_eth_block` / `last_soroban_ledger` / `last_solana_slot` column per order in the DB schema.
-2. Update the reconciler to use those cursors as the lower bound instead of the fixed lookback window.
+The reconciler previously re-scanned a fixed lookback window on every run. With TD-043, per-order high-water marks track the highest processed block/ledger/slot per order across Ethereum, Soroban, and Solana, preventing redundant processing and lowering RPC overhead.
 
 ---
 
@@ -364,35 +353,50 @@ Log aggregation tools (Loki, CloudWatch, Datadog) cannot parse relayer output. C
 ### TD-052 · Hardcoded ETH/USD = $3500 fallback inside calculateDynamicSafetyDeposit 🟡
 
 **Discovered:** 2026-06-30  
-**Location:** `relayer/src/index.ts` — `calculateDynamicSafetyDeposit`, `const ETH_USD_PRICE = 3500`
+**Location:** `relayer/src/services/pricing-service.ts`
 
 **Context:**  
-The function has a comment `// $3500 per ETH` and a real-time CoinGecko price cache (`getPriceSnapshot`) is available elsewhere in the same file. However, `calculateDynamicSafetyDeposit` uses the hardcoded constant directly and never calls `getPriceSnapshot`. If ETH price moves significantly, safety deposits will be mis-sized — too small at high ETH prices, over-charging at low prices.
+The async deposit calculator reads the shared price snapshot through
+`getRealTimePrices`. The upstream helper falls back to $3,500/ETH on unavailable
+or malformed input; the calculator also retains a defensive $3,500 default.
+The cache serves stale prices for 15–60 seconds and replaces expired snapshots
+with the fallback if refresh fails. This preserves availability but may mis-size
+market-relative deposits during a feed outage.
 
-**Impact:**  
-Incorrectly priced safety deposits. Over-charging discourages resolver participation; under-charging means refund incentives are insufficient.
+**Coverage:**  
+[Pricing behavior](../relayer/SAFETY_DEPOSIT_PRICING.md) records the exact tiers
+and fallback. `relayer/test/pricing-safety-deposit.test.ts` adds mocked-feed
+regressions for fresh/stale/expired/unavailable input, synthetic price scaling,
+and the testnet minimum. These tests were added without execution for #929.
 
 **Next steps:**
-1. Refactor `calculateDynamicSafetyDeposit` to be async and call `getPriceSnapshot()` internally.
-2. Keep the `3500` fallback only inside `fetchPricesFromCoinGecko`'s `fallback` object, not in the deposit calculation.
-3. Add a unit test that mocks `getPriceSnapshot` and verifies the deposit scales with price.
+1. Centralize the duplicated fallback and define a policy for prolonged outages.
+2. Monitor fallback usage and evaluate a second price source.
 
 ---
 
 ### TD-053 · Two divergent EscrowFactory ABIs for testnet vs mainnet 🟡
 
 **Discovered:** 2026-06-30  
-**Location:** `relayer/src/index.ts` — `MAINNET_ESCROW_FACTORY_ABI` (1inch pattern) vs `TESTNET_ESCROW_FACTORY_ABI` (custom pattern)
+**Location:** `relayer/src/config/networks.ts`
 
 **Context:**  
-The testnet uses a custom `EscrowFactory` with a `createEscrow(config)` signature. The mainnet targets the 1inch `EscrowFactory` with a `createDstEscrow(dstImmutables, srcCancellationTimestamp)` signature. The two interfaces are fundamentally different: different function names, different parameter shapes, different event signatures. The relayer switches between them with a runtime `getEscrowFactoryABI(isMainnet)` call.
+Testnet uses the custom `createEscrow(config)` interface; mainnet uses the 1inch
+`createDstEscrow(dstImmutables, srcCancellationTimestamp)` interface. Runtime
+`getEscrowFactoryABI(isMainnet)` selects different methods, tuples, and events.
+The [network-to-ABI table](../relayer/NETWORK_ABI_REFERENCE.md) records selection
+and coverage limitations without duplicating deployment addresses.
 
-**Impact:**  
-Any code path that handles contract interactions must branch on network mode. Tests only cover the testnet ABI. The mainnet path is untested.
+**Impact and coverage:**  
+Offline branching assertions and optional mainnet-fork factory read tests exist
+in `contracts/test/mainnet-fork/escrow-factory.test.ts`. Fork blocks skip without
+configured RPC access. Its WaffleFinance HTLCEscrow settlement tests do not prove
+end-to-end relayer compatibility with the deployed 1inch factory. Testnet
+success cannot establish mainnet ABI compatibility.
 
 **Next steps:**
-1. Write integration tests for the `MAINNET_ESCROW_FACTORY_ABI` path against a forked mainnet (Hardhat mainnet fork).
-2. Consider abstracting the two ABIs behind a common adapter interface so the rest of the relayer is ABI-agnostic.
+1. Record actual fork execution and skipped checks for each release.
+2. Add end-to-end mainnet factory creation, event decoding, and settlement coverage.
 
 ---
 

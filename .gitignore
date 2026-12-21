@@ -16,7 +16,6 @@ out/
 .env.production.local
 
 # IDE and editors
-.vscode/
 .idea/
 *.swp
 *.swo
@@ -32,7 +31,7 @@ ehthumbs.db
 Thumbs.db
 
 # Logs
-logs
+logs/
 *.log
 npm-debug.log*
 yarn-debug.log*
@@ -46,36 +45,26 @@ pids
 *.seed
 *.pid.lock
 
-# Coverage directory used by tools like istanbul
+# Coverage
 coverage/
+.coverage/
 *.lcov
-
-# nyc test coverage
 .nyc_output
 
-# Solidity
+# Solidity / Hardhat / Foundry
 artifacts/
 cache/
 forge-cache/
 typechain-types/
-
-# Hardhat
 artifacts-zk/
 cache-zk/
 
-# Frontend specific
-# Vite
+# Vite / Frontend
 .vite/
-
-# React
 .eslintcache
 
 # Stellar
 .stellar/
-
-# Relayer
-logs/
-temp/
 
 # Database files
 *.db
@@ -86,28 +75,61 @@ temp/
 wafflefinance.db
 coordinator/oversync.db
 
-# Package manager lockfiles (keep only one)
+# Package manager lockfiles (keep only pnpm)
 package-lock.json
 yarn.lock
 
-# Keep pnpm lockfile
-# pnpm-lock.yaml
+# TypeScript build info
+*.tsbuildinfo
 
-# Testing
-.coverage/
+# Test snapshots and artifacts
+**/__snapshots__/
+**/*.snap
+*.snap.new
+**/snapshots/
+**/test-snapshots/
+**/test_snapshots/
+
+# Vitest / Jest cache and reports
+.vitest-cache/
+.jest-cache/
+html-report/
+blob-reports/
 junit.xml
 testsnapshot*
 testsnapshots/
 
-# Miscellaneous
+# Playwright / Cypress / E2E artifacts
+e2e-results/
+playwright-report/
+cypress/videos/
+cypress/screenshots/
+
+# Cursor stores (runtime state — not source)
+.cursor/
+.soroban-cursor/
+
+# Kiro agent workspace (local tooling state)
+.kilo/
+
+# Rust
+target/
+*.wasm
+soroban/target/
+
+# Docker
+docker-compose.override.yml
+
+# Turbo
+.turbo/
+
+# Misc build/tool caches
 .cache/
 .parcel-cache/
 .next/
 .nuxt/
 .vercel/
 .netlify/
-
-# Temporary folders
 tmp/
 temp/
 
@@ -116,4 +138,21 @@ temp/
 !.vscode/extensions.json
 !.vscode/settings.json
 !.vscode/tasks.json
-!.vscode/launch.json 
+!.vscode/launch.json
+
+# Test snapshots
+**/__snapshots__/
+**/*.snap
+**/test-snapshots/
+
+# Local config files
+*.local
+# Test snapshots and artifacts
+**/__snapshots__/
+**/*.snap
+proptest-regressions/
+
+# Miscellaneous
+AGENTS.md
+.kilocode/
+ 

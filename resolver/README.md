@@ -36,11 +36,111 @@ described below for whichever chain(s) are configured.
 | `RESOLVER_METRICS_PORT` | Prometheus `/metrics` port (default `3002`). |
 | `RESOLVER_HEALTH_PORT` | `/healthz` `/readyz` `/health` port (default `3003`). |
 | `RESOLVER_STATUS_POLL_INTERVAL_MS` | How often the registration/stake status monitor polls each configured registry (default `60000`). |
+| `RESOLVER_SHUTDOWN_DRAIN_MS` | How long in-flight operations get to finish after `SIGTERM`/`SIGINT`/`SIGHUP` (default `10000`, clamped below the 15 s hard shutdown timeout). |
+| `RESOLVER_AMBIGUOUS_TX_LOG` | Optional path to a JSON-lines journal of transactions that were submitted but not confirmed when shutdown finished. |
+| `RESOLVER_ETH_PRIVATE_KEY_NEXT` / `RESOLVER_STELLAR_SECRET_NEXT` | Replacement signing key. When set, the resolver starts mid-rotation: new orders use the NEXT key, orders already in flight keep the current one. See [docs/key-rotation.md](docs/key-rotation.md). |
+| `RESOLVER_KEY_OVERLAP_MS` | Minimum time the previous key keeps serving its in-flight orders after a rotation (default `86400000`, 24 h). |
+| `RESOLVER_MAX_CONCURRENT_PER_CHAIN` | Event handlers allowed to run at once per chain (default `4`). |
+| `RESOLVER_MAX_QUEUED_PER_CHAIN` | Handlers allowed to wait for a slot per chain before new work is rejected (default `256`). |
+| `RESOLVER_MAX_ATTEMPTS_PER_ORDER` | Handler runs allowed per order and action within the attempt window (default `5`). |
+| `RESOLVER_ORDER_ATTEMPT_WINDOW_MS` | Sliding window for the per-order attempt budget (default `60000`). |
+| `RESOLVER_DEDUP_TTL_MS` | How long a successfully handled event absorbs identical replays (default `30000`). |
 
 A resolver without a signing key/secret for a chain runs **observe-only** on
 that chain: it still watches events and exposes metrics, but never attempts a
 claim/refund there, and the status monitor described below skips it (there is
 no on-chain identity to check).
+
+## Graceful shutdown and draining
+
+On a termination signal the resolver shuts down in a fixed order
+(`src/shutdown-drain.ts`):
+
+1. **Stop intake.** New operations are refused immediately, the supervisor
+   is stopped and listeners are torn down. Events that arrive from here on
+   are not processed; they are seen again from the persisted cursor after
+   restart.
+2. **Drain.** Operations already running get up to `RESOLVER_SHUTDOWN_DRAIN_MS`
+   to finish.
+3. **Report.** If a transaction was submitted but not confirmed by the
+   deadline (or its confirmation wait failed during the drain), it is logged
+   as *ambiguous*, with chain, action, order id and tx hash, and appended to
+   `RESOLVER_AMBIGUOUS_TX_LOG` if that is set. Check each hash on-chain
+   before retrying the order. Operations that had not submitted anything are
+   logged as *abandoned* and can be retried.
+4. **Close clients.** HTTP servers and clients are closed only after the
+   drain finishes.
+
+If a second signal arrives during shutdown, it is ignored and the first
+shutdown sequence keeps running. Code that broadcasts a transaction must run
+inside `DrainCoordinator.run()` and call `op.recordTx(hash)` as soon as the
+transaction is submitted.
+
+## Work limits and deduplication
+
+Listeners can deliver the same event more than once: Ethereum subscriptions
+re-deliver logs after reconnects, Soroban polling re-reads a page from the
+persisted cursor after a failed tick, and supervisor restarts replay from the
+cursor. `retry.ts` bounds each RPC *call*, but nothing bounded how often one
+order's handler ran. Every event handler now runs through a
+`ResolverWorkLimiter` (`src/work-limiter.ts`):
+
+- **Per-order deduplication.** Work is keyed by chain, action and order id.
+  A copy of work that is already running, or that succeeded within
+  `RESOLVER_DEDUP_TTL_MS`, is absorbed without calling RPC or signing.
+  Failures are not remembered, so a real retry still runs.
+- **Per-order attempt budget.** At most `RESOLVER_MAX_ATTEMPTS_PER_ORDER`
+  runs per order and action in any `RESOLVER_ORDER_ATTEMPT_WINDOW_MS`. Each
+  action has its own budget, so replayed `order_created` events can never use
+  up the budget of a time-sensitive claim or refund.
+- **Per-chain concurrency.** Up to `RESOLVER_MAX_CONCURRENT_PER_CHAIN` handlers
+  run per chain. Extra work waits in a queue of up to
+  `RESOLVER_MAX_QUEUED_PER_CHAIN` entries and is rejected after that. Claims
+  and refunds move ahead of queued new-order work. Each chain has its own
+  slots, so a backlog on one chain never holds up another.
+
+Rejected, deduplicated and deferred work is counted in
+`resolver_work_rejected_total`, `resolver_work_deduplicated_total` and
+`resolver_work_deferred_total`. Current load is in `resolver_work_in_flight` and
+`resolver_work_queue_depth`.
+
+## Local development keys (test identities only)
+
+Resolver keys authorize on-chain actions. Never copy a production key into a
+local `.env`, a frontend config, or coordinator config — those files are
+shared, logged, and bundled differently. For local runs, generate throwaway
+test-only identities and keep signing keys in the resolver process alone.
+
+Supported formats:
+
+- `RESOLVER_ETH_PRIVATE_KEY` — `0x`-prefixed 32-byte hex (`/^0x[0-9a-fA-F]{64}$/`,
+  must be a usable secp256k1 key). Empty/unset means Ethereum observe-only.
+- `RESOLVER_STELLAR_SECRET` — `S...` StrKey Ed25519 secret seed
+  (`StrKey.isValidEd25519SecretSeed`). Empty/unset means Soroban observe-only.
+- `NETWORK_MODE=testnet` selects the `*_TESTNET` registry addresses; use
+  testnet endpoints (`SEPOLIA_RPC_URL`, `SOROBAN_RPC_URL`, `STELLAR_HORIZON_URL`)
+  for local runs.
+
+Generate local-only identities (testnet/dev only — outputs stay redacted):
+
+```bash
+# Ethereum test identity (writes a random key to a local file, never prints it)
+node -e "const {randomBytes}=require('node:crypto');require('node:fs').writeFileSync('./.resolver-eth-test.key','0x'+randomBytes(32).toString('hex'),{mode:0o600})"
+RESOLVER_ETH_PRIVATE_KEY="$(cat ./.resolver-eth-test.key)" NETWORK_MODE=testnet pnpm --filter @wafflefinance/resolver dev
+
+# Stellar test identity (fund via Friendbot on testnet; secret stays in the file)
+npx -y @stellar/stellar-cli key generate --fund --network testnet --output-json /tmp/friendbot.json >/dev/null
+```
+
+Operational rules:
+
+- Keep `RESOLVER_ETH_PRIVATE_KEY` / `RESOLVER_STELLAR_SECRET` in the resolver
+  `.env` only — never in `frontend/.env`, coordinator config, screenshots, or
+  chat logs. Redact them in pastes (`RESOLVER_ETH_PRIVATE_KEY=[redacted]`).
+- Frontend and coordinator configs need only public addresses/contract ids
+  (`ETH_*`, `SOROBAN_*`); they must never contain signing secrets.
+- If a real key was ever pasted or committed, rotate it: generate a fresh key
+  and treat the exposed one as compromised.
 
 ## Operational policy: registration, stake maintenance, and slashing
 
@@ -114,3 +214,36 @@ started and stopped alongside the rest of the daemon in `src/commands/run.ts`.
 A probe failure (RPC error, timeout) is logged at `warn` and the previously
 known state is kept — it never throws out of the poll loop, and never resets
 a resolver from `active` to `unregistered` just because one poll failed.
+
+### Registry failure policy: new work vs in-flight orders
+
+Registry standing controls whether the resolver takes **new** work. It never
+makes the resolver walk away from an order it already accepted, because
+abandoning an accepted order is what puts user funds at risk.
+`OrderEligibilityGate` (`src/order-eligibility.ts`) applies the policy to every
+order event:
+
+| What the registry says about this chain | New order | Claim for an accepted order | Refund for an accepted order |
+|---|---|---|---|
+| No registry configured (probe returns nothing) | accept | run | run |
+| `active`, recently read, last probe succeeded | accept | run | run |
+| `inactive` / `low_stake` / `slashed` / `unbonding` / `unregistered` | **refuse** | run | run |
+| Never read, or the most recent probe failed | **refuse** | run | run |
+| Last good read older than twice the poll interval (stale) | **refuse** | run | run |
+
+- A claim for an order this resolver never accepted counts as new work and
+  is refused under the same conditions. If the registry is unreachable, the
+  resolver cannot show it may complete the order, so it does not start.
+- A refund for an order this resolver never accepted is refused, because it
+  has nothing to return.
+- Any doubt (unknown, stale or failed probe) refuses new work. The cached
+  state is still reported, but it is not used to take on work.
+- An order refused while the resolver is ineligible is not remembered as
+  handled. If the event is seen again after the resolver becomes `active`,
+  the order is processed.
+
+Decisions are counted in
+`resolver_order_eligibility_decisions_total{chain,action,result}`.
+Integration tests that cover each row are in
+`test/registry-eligibility.integration.test.ts`, and the fixtures are in
+`test/fixtures/registry.ts`.

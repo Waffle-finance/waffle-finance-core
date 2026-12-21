@@ -22,6 +22,41 @@ use soroban_sdk::{
     vec, Address, Bytes, Env, IntoVal,
 };
 
+// ─── Upgrade compatibility helpers ────────────────────────────────────────────
+
+/// Storage key used by the governance module for the contract mode.
+/// Mirrors the layout written by `set_mode` so tests can seed prior-schema
+/// state directly and then run the migration.
+fn legacy_mode_key(env: &Env) -> soroban_sdk::Symbol {
+    soroban_sdk::Symbol::new(env, "mode")
+}
+
+/// Seed a prior-schema governance mode directly into persistent storage,
+/// bypassing the contract's transition validation (as an older contract
+/// version would have done).
+fn seed_legacy_mode(env: &Env, contract: &Address, mode: &ContractMode) {
+    env.as_contract(contract, || {
+        env.storage().persistent().set(&legacy_mode_key(env), mode);
+    });
+}
+
+/// Seed a raw, invalid legacy mode discriminant into persistent storage.
+/// This simulates a corrupted or partially-written record from a prior
+/// schema that must be rejected explicitly rather than silently decoded.
+fn seed_invalid_legacy_mode(env: &Env, contract: &Address) {
+    env.as_contract(contract, || {
+        env.storage().persistent().set(&legacy_mode_key(env), &99u32);
+    });
+}
+
+/// Apply the contract's migration entry point (if exposed) so that any
+/// storage normalisation runs before assertions.
+fn apply_migration(env: &Env, htlc: &HtlcContractClient<'_>) {
+    // `migrate` is idempotent and safe to call on an already-current layout.
+    let _ = htlc.try_migrate();
+    let _ = env;
+}
+
 // ─── Helpers ──────────────────────────────────────────────────────────────────
 
 fn deploy_token<'a>(
@@ -510,4 +545,122 @@ fn live_mode_permits_create_claim_and_refund_unchanged() {
     advance_ledger(&env, 601);
     htlc.refund_order(&refunded_id, &caller);
     assert_eq!(token.balance(&refund_to), amount);
+}
+
+// ─── Upgrade compatibility: governance settings ──────────────────────────────
+
+#[test]
+fn upgrade_preserves_live_governance_mode() {
+    let env = Env::default();
+    env.mock_all_auths();
+    let (_admin, htlc) = setup(&env);
+
+    // Seed prior-schema governance state (Live).
+    seed_legacy_mode(&env, &htlc.address, &ContractMode::Live);
+    apply_migration(&env, &htlc);
+
+    assert_eq!(
+        htlc.contract_mode(),
+        ContractMode::Live,
+        "Live mode must decode correctly after upgrade"
+    );
+}
+
+#[test]
+fn upgrade_preserves_paused_governance_mode_and_access_rules() {
+    let env = Env::default();
+    env.mock_all_auths();
+    let asset_admin = Address::generate(&env);
+    let (asset, sac, _tok) = deploy_token(&env, &asset_admin);
+    let (_admin, htlc) = setup(&env);
+
+    // Create an active order before the upgrade.
+    let (order_id, preimage) = fund_order(&env, &htlc, &asset, &sac);
+
+    // Seed prior-schema governance state (Paused) and migrate.
+    seed_legacy_mode(&env, &htlc.address, &ContractMode::Paused);
+    apply_migration(&env, &htlc);
+
+    assert_eq!(
+        htlc.contract_mode(),
+        ContractMode::Paused,
+        "Paused mode must decode correctly after upgrade"
+    );
+
+    // Paused must still block create and claim after upgrade.
+    let sender = Address::generate(&env);
+    let beneficiary = Address::generate(&env);
+    sac.mint(&sender, &100_0000000);
+    let hashlock = sha256_32(&env, &Bytes::from_array(&env, &[0x77u8; 32]));
+    let res = htlc.try_create_order(
+        &sender, &beneficiary, &sender, &asset,
+        &10_0000000i128, &0i128, &hashlock, &600u64,
+    );
+    assert_eq!(res.err().unwrap().unwrap(), Error::ContractPaused.into());
+
+    let caller = Address::generate(&env);
+    let res = htlc.try_claim_order(&order_id, &preimage, &caller);
+    assert_eq!(res.err().unwrap().unwrap(), Error::ContractPaused.into());
+}
+
+#[test]
+fn upgrade_preserves_maintenance_mode_and_allows_refund() {
+    let env = Env::default();
+    env.mock_all_auths();
+    let asset_admin = Address::generate(&env);
+    let (asset, sac, token) = deploy_token(&env, &asset_admin);
+    let (_admin, htlc) = setup(&env);
+
+    // Create an active order before the upgrade.
+    let sender = Address::generate(&env);
+    let beneficiary = Address::generate(&env);
+    sac.mint(&sender, &100_0000000);
+    let preimage = Bytes::from_array(&env, &[0x88u8; 32]);
+    let hashlock = sha256_32(&env, &preimage);
+    let amount = 10_0000000i128;
+    let order_id = htlc.create_order(
+        &sender, &beneficiary, &sender, &asset,
+        &amount, &0i128, &hashlock, &600u64,
+    );
+
+    // Seed prior-schema governance state (Maintenance) and migrate.
+    seed_legacy_mode(&env, &htlc.address, &ContractMode::Maintenance);
+    apply_migration(&env, &htlc);
+
+    assert_eq!(
+        htlc.contract_mode(),
+        ContractMode::Maintenance,
+        "Maintenance mode must decode correctly after upgrade"
+    );
+
+    // Maintenance must still block claim after upgrade.
+    let caller = Address::generate(&env);
+    let res = htlc.try_claim_order(&order_id, &preimage, &caller);
+    assert_eq!(res.err().unwrap().unwrap(), Error::ContractInMaintenance.into());
+
+    // ...but refund must remain allowed so locked funds are recoverable.
+    advance_ledger(&env, 601);
+    htlc.refund_order(&order_id, &caller);
+    assert_eq!(
+        token.balance(&sender),
+        100_0000000i128,
+        "refund must succeed in Maintenance after upgrade"
+    );
+}
+
+#[test]
+fn upgrade_rejects_invalid_legacy_governance_state() {
+    let env = Env::default();
+    env.mock_all_auths();
+    let (_admin, htlc) = setup(&env);
+
+    // Seed a corrupted legacy mode discriminant.
+    seed_invalid_legacy_mode(&env, &htlc.address);
+
+    // Reading the mode must fail explicitly rather than silently defaulting.
+    let res = htlc.try_contract_mode();
+    assert!(
+        res.is_err(),
+        "invalid legacy governance state must fail explicitly"
+    );
 }

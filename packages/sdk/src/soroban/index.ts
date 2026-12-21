@@ -2,7 +2,6 @@ import {
   Address as SorobanAddress,
   BASE_FEE,
   Contract,
-  Networks,
   TransactionBuilder,
   nativeToScVal,
   scValToNative,
@@ -11,6 +10,19 @@ import {
   type Transaction
 } from "@stellar/stellar-sdk";
 import { hex32ToBuffer } from "../shared-utils/index.js";
+import { HTLCError } from "../htlc-client.js";
+import {
+  orchestrateTransaction,
+  type OrchestrationConfig,
+  type OrchestratedResult,
+} from "./orchestrator.js";
+import {
+  validateNetworkPassphrase,
+  validateRpcUrl,
+  validateSorobanAddress,
+} from "../config-validation.js";
+
+export { type OrchestrationConfig, type OrchestratedResult } from "./orchestrator.js";
 
 export interface SorobanHTLCClientOptions {
   /** Soroban RPC endpoint, e.g. https://soroban-testnet.stellar.org */
@@ -21,6 +33,8 @@ export interface SorobanHTLCClientOptions {
   contractId: string;
   /** Allow plain HTTP (for local sandboxes). */
   allowHttp?: boolean;
+  /** Orchestration policy (retry, fee-bump, polling). Defaults apply when omitted. */
+  orchestration?: OrchestrationConfig;
 }
 
 export interface SorobanCreateOrderInput {
@@ -41,41 +55,53 @@ export interface SorobanCreateOrderInput {
  * The class builds the transaction envelopes; signing is delegated to
  * the caller's wallet (Freighter, headless keypair, etc) via a
  * `signTransaction` callback. This avoids the SDK holding any keys.
+ *
+ * All mutating methods now run through the orchestration layer which
+ * provides retry, sequence-refresh, fee-bump, and status polling.
  */
 export class SorobanHTLCClient {
   public readonly contractId: string;
   private readonly server: rpc.Server;
   private readonly contract: Contract;
   private readonly networkPassphrase: string;
+  private readonly orchestrationConfig: OrchestrationConfig;
 
   constructor(opts: SorobanHTLCClientOptions) {
-    this.contractId = opts.contractId;
-    this.server = new rpc.Server(opts.rpcUrl, { allowHttp: opts.allowHttp ?? false });
-    this.contract = new Contract(opts.contractId);
-    this.networkPassphrase = opts.networkPassphrase ?? Networks.TESTNET;
+    const allowHttp = opts.allowHttp ?? false;
+    const rpcUrl = validateRpcUrl(opts.rpcUrl, "soroban.rpcUrl", { allowHttp });
+    const contractId = validateSorobanAddress(opts.contractId, "soroban.contractId");
+    this.contractId = contractId;
+    this.server = new rpc.Server(rpcUrl, { allowHttp });
+    this.contract = new Contract(contractId);
+    this.networkPassphrase = validateNetworkPassphrase(opts.networkPassphrase, "soroban.networkPassphrase");
+    this.orchestrationConfig = opts.orchestration ?? {};
   }
 
-  private async buildTx(
-    callerAccountId: string,
+  private buildTxFactoryFor(
+    sourceAccountId: string,
     operation: ReturnType<Contract["call"]>
-  ): Promise<Transaction> {
-    const account = await this.server.getAccount(callerAccountId);
-    return new TransactionBuilder(account, {
-      fee: BASE_FEE,
-      networkPassphrase: this.networkPassphrase
-    })
-      .addOperation(operation)
-      .setTimeout(180)
-      .build();
+  ): (server: rpc.Server) => Promise<Transaction> {
+    const networkPassphrase = this.networkPassphrase;
+    return async (server: rpc.Server) => {
+      const account = await server.getAccount(sourceAccountId);
+      return new TransactionBuilder(account, {
+        fee: BASE_FEE,
+        networkPassphrase,
+      })
+        .addOperation(operation)
+        .setTimeout(180)
+        .build();
+    };
   }
 
   /**
-   * Build, simulate, sign and submit a `create_order` transaction.
+   * Build, simulate, sign, submit, and poll a `create_order` transaction.
    * Returns the on-chain transaction hash.
    */
   async createOrder(
     input: SorobanCreateOrderInput,
-    signer: SorobanSigner
+    signer: SorobanSigner,
+    orchestrationOverride?: OrchestrationConfig
   ): Promise<string> {
     const op = this.contract.call(
       "create_order",
@@ -88,14 +114,23 @@ export class SorobanHTLCClient {
       nativeToScVal(hex32ToBuffer(input.hashlockHex, "hashlock"), { type: "bytes" }),
       nativeToScVal(input.timelockSeconds, { type: "u64" })
     );
-    return this.simulateSignSubmit(input.sender, op, signer);
+    const result = await orchestrateTransaction({
+      server: this.server,
+      networkPassphrase: this.networkPassphrase,
+      signer,
+      sourceAccountId: input.sender,
+      buildTx: this.buildTxFactoryFor(input.sender, op),
+      config: { ...this.orchestrationConfig, ...orchestrationOverride },
+    });
+    return result.hash;
   }
 
   async claimOrder(
     callerAccountId: string,
     orderId: bigint,
     preimageHex: `0x${string}`,
-    signer: SorobanSigner
+    signer: SorobanSigner,
+    orchestrationOverride?: OrchestrationConfig
   ): Promise<string> {
     const op = this.contract.call(
       "claim_order",
@@ -103,20 +138,37 @@ export class SorobanHTLCClient {
       nativeToScVal(hex32ToBuffer(preimageHex, "preimage"), { type: "bytes" }),
       new SorobanAddress(callerAccountId).toScVal()
     );
-    return this.simulateSignSubmit(callerAccountId, op, signer);
+    const result = await orchestrateTransaction({
+      server: this.server,
+      networkPassphrase: this.networkPassphrase,
+      signer,
+      sourceAccountId: callerAccountId,
+      buildTx: this.buildTxFactoryFor(callerAccountId, op),
+      config: { ...this.orchestrationConfig, ...orchestrationOverride },
+    });
+    return result.hash;
   }
 
   async refundOrder(
     callerAccountId: string,
     orderId: bigint,
-    signer: SorobanSigner
+    signer: SorobanSigner,
+    orchestrationOverride?: OrchestrationConfig
   ): Promise<string> {
     const op = this.contract.call(
       "refund_order",
       nativeToScVal(orderId, { type: "u64" }),
       new SorobanAddress(callerAccountId).toScVal()
     );
-    return this.simulateSignSubmit(callerAccountId, op, signer);
+    const result = await orchestrateTransaction({
+      server: this.server,
+      networkPassphrase: this.networkPassphrase,
+      signer,
+      sourceAccountId: callerAccountId,
+      buildTx: this.buildTxFactoryFor(callerAccountId, op),
+      config: { ...this.orchestrationConfig, ...orchestrationOverride },
+    });
+    return result.hash;
   }
 
   async getOrder(orderId: bigint): Promise<unknown | null> {
@@ -133,37 +185,28 @@ export class SorobanHTLCClient {
       .addOperation(op)
       .setTimeout(180)
       .build();
-    const sim = await this.server.simulateTransaction(tx);
-    if ("error" in sim && sim.error) {
-      throw new Error(`Simulation failed: ${sim.error}`);
+    let sim: rpc.Api.SimulateTransactionResponse;
+    try {
+      sim = await this.server.simulateTransaction(tx);
+    } catch (err) {
+      throw new HTLCError({
+        code: "chain_error",
+        message: `Soroban RPC error fetching order ${orderId}: ${err instanceof Error ? err.message : String(err)}`,
+        retryable: true,
+        cause: err,
+      });
+    }
+    if (rpc.Api.isSimulationError(sim)) {
+      throw new HTLCError({
+        code: "simulation_failed",
+        message: `Soroban simulation failed for get_order(${orderId}): ${sim.error}`,
+        retryable: false,
+        cause: new Error(sim.error),
+      });
     }
     const result = (sim as any).result;
     if (!result || !result.retval) return null;
     return scValToNative(result.retval);
-  }
-
-  private async simulateSignSubmit(
-    sourceAccountId: string,
-    op: ReturnType<Contract["call"]>,
-    signer: SorobanSigner
-  ): Promise<string> {
-    let tx = await this.buildTx(sourceAccountId, op);
-    const sim = await this.server.simulateTransaction(tx);
-    if ("error" in sim && sim.error) {
-      throw new Error(`Simulation failed: ${sim.error}`);
-    }
-    tx = rpc.assembleTransaction(tx, sim).build();
-    const signedXdr = await signer({
-      xdr: tx.toXDR(),
-      networkPassphrase: this.networkPassphrase,
-      publicKey: sourceAccountId
-    });
-    const signedTx = TransactionBuilder.fromXDR(signedXdr, this.networkPassphrase) as Transaction;
-    const submitted = await this.server.sendTransaction(signedTx);
-    if (submitted.status === "ERROR") {
-      throw new Error(`Submit failed: ${submitted.errorResult?.toXDR("base64") ?? "unknown"}`);
-    }
-    return submitted.hash;
   }
 }
 
