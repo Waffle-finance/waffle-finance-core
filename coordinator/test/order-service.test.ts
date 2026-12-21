@@ -198,6 +198,72 @@ describe("OrderService", () => {
     const list2 = await orders.get(order.publicId);
     expect(list2!.status).toBe("dst_locked");
   });
+
+  it("rejects conflicting srcLock updates for the same order", async () => {
+    const db = await freshDb();
+    const orders = new OrderService(new OrdersRepository(db), log);
+    const order = await orders.announce({
+      direction: "eth_to_xlm",
+      hashlock: VALID_HASHLOCK,
+      srcChain: "ethereum",
+      srcAddress: VALID_ETH_ADDR,
+      srcAsset: "native",
+      srcAmount: "1",
+      srcSafetyDeposit: "1",
+      dstChain: "stellar",
+      dstAddress: VALID_STELLAR_ADDR,
+      dstAsset: "native",
+      dstAmount: "1",
+    });
+
+    await orders.recordSrcLock({
+      publicId: order.publicId,
+      orderId: "101",
+      txHash: "0xfirst",
+      blockNumber: 1,
+      timelock: 0,
+    });
+
+    await expect(
+      orders.recordSrcLock({
+        publicId: order.publicId,
+        orderId: "102",
+        txHash: "0xsecond",
+        blockNumber: 2,
+        timelock: 0,
+      })
+    ).rejects.toThrowError(OrderValidationError);
+  });
+
+  it("rejects conflicting preimage writes once a secret is recorded", async () => {
+    const db = await freshDb();
+    const orders = new OrderService(new OrdersRepository(db), log);
+    const order = await orders.announce({
+      direction: "eth_to_xlm",
+      hashlock: VALID_HASHLOCK,
+      srcChain: "ethereum",
+      srcAddress: VALID_ETH_ADDR,
+      srcAsset: "native",
+      srcAmount: "1",
+      srcSafetyDeposit: "1",
+      dstChain: "stellar",
+      dstAddress: VALID_STELLAR_ADDR,
+      dstAsset: "native",
+      dstAmount: "1",
+    });
+    await orders.recordSrcLock({
+      publicId: order.publicId,
+      orderId: "1",
+      txHash: "0xsrc",
+      blockNumber: 1,
+      timelock: 0,
+    });
+    await orders.recordSecret(order.publicId, "0x" + "a".repeat(64), "0xsecret");
+
+    await expect(
+      orders.recordSecret(order.publicId, "0x" + "b".repeat(64), "0xsecret2")
+    ).rejects.toThrowError(OrderValidationError);
+  });
 });
 
 describe("SecretService", () => {
@@ -377,6 +443,39 @@ describe("expireStaleOrders", () => {
 
     const expired = await orders.expireStaleOrders();
     expect(expired).toBe(0);
+  });
+
+  it("publishes the expired-orders backlog gauge as orders expire and settle", async () => {
+    const { expiredOrdersBacklog } = await import("../src/metrics.js");
+
+    const db = await freshDb();
+    const orders = new OrderService(new OrdersRepository(db), log);
+
+    const order = await orders.announce(BASE_ANNOUNCE_INPUT);
+    const pastTimelock = Math.floor(Date.now() / 1000) - 3600;
+    await orders.recordSrcLock({
+      publicId: order.publicId,
+      orderId: "7",
+      txHash: "0xexpired-backlog",
+      blockNumber: 1,
+      timelock: pastTimelock,
+    });
+
+    // The gauge is derived from a module-level snapshot shared across tests,
+    // so assert on the delta this test's transitions produce.
+    const gaugeValue = async (): Promise<number> =>
+      (await expiredOrdersBacklog.get()).values.find(
+        (v) => v.labels.direction === "eth_to_xlm"
+      )?.value ?? 0;
+
+    const before = await gaugeValue();
+
+    await orders.expireStaleOrders();
+    expect(await gaugeValue()).toBe(before + 1);
+
+    // Once the expired order settles, the backlog gauge steps back down.
+    await orders.markStatus(order.publicId, "refunded");
+    expect(await gaugeValue()).toBe(before);
   });
 });
 

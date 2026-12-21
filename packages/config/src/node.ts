@@ -16,6 +16,11 @@ import {
   formatConfigReport,
   type SorobanChainConfigInput,
 } from "./soroban-chain-config.js";
+import {
+  validateCrossFieldConfig,
+  formatCrossFieldReport,
+  type CrossFieldConfigInput,
+} from "./cross-field-validation.js";
 
 /**
  * Traverses up from the current directory to find the nearest .env file.
@@ -70,6 +75,11 @@ export function loadCoordinatorConfig(
     secretStorageKey: rawEnv.SECRET_STORAGE_KEY,
     apiKeys: rawEnv.COORDINATOR_API_KEYS ?? "",
     trustedProxies: rawEnv.COORDINATOR_TRUSTED_PROXIES ?? "",
+    featureFlags: {
+      solanaSimulationMode: rawEnv.FEATURE_SOLANA_SIMULATION_MODE ?? "false",
+      sorobanEarlySupport: rawEnv.FEATURE_SOROBAN_EARLY_SUPPORT ?? "false",
+      experimentalUiRoutes: rawEnv.FEATURE_EXPERIMENTAL_UI_ROUTES ?? "false",
+    },
     ethereum: {
       rpcUrl: resolveEthereumRpcUrl(isMainnet ? "mainnet" : "testnet", rawEnv),
       chainId: isMainnet ? 1 : 11_155_111,
@@ -92,32 +102,28 @@ export function loadCoordinatorConfig(
     },
   };
 
-  const cfg = coordinatorConfigSchema.parse(mapped);
-
   // ── Soroban/chain config contract validation ─────────────────────────────
-  //
-  // Run the typed config contract after Zod parsing so that field shapes are
-  // already validated.  This second pass catches semantic problems: chain ID
-  // mismatch, placeholder contract IDs, passphrase drift, etc.  Errors are
-  // surfaced as a detailed report rather than a raw Zod ZodError so operators
-  // get actionable messages even when they don't have access to the source.
+  // Run the typed config contract before Zod parsing so that semantic and
+  // connectivity problems (endpoint format, chain ID mismatch, placeholder IDs)
+  // produce formatted, actionable reports instead of raw Zod errors.
   const chainInput: SorobanChainConfigInput = {
-    network: cfg.network,
+    network: mapped.network,
     soroban: {
-      rpcUrl: cfg.soroban.rpcUrl,
-      horizonUrl: cfg.soroban.horizonUrl,
-      networkPassphrase: cfg.soroban.networkPassphrase,
-      htlcContract: cfg.soroban.htlcContract,
-      resolverRegistry: cfg.soroban.resolverRegistry,
+      rpcUrl: mapped.soroban.rpcUrl,
+      horizonUrl: mapped.soroban.horizonUrl,
+      networkPassphrase: mapped.soroban.networkPassphrase,
+      htlcContract: mapped.soroban.htlcContract,
+      resolverRegistry: mapped.soroban.resolverRegistry,
     },
     ethereum: {
-      rpcUrl: cfg.ethereum.rpcUrl,
-      chainId: cfg.ethereum.chainId,
-      htlcEscrow: cfg.ethereum.htlcEscrow ?? null,
-      resolverRegistry: cfg.ethereum.resolverRegistry ?? null,
+      rpcUrl: mapped.ethereum.rpcUrl,
+      chainId: mapped.ethereum.chainId,
+      htlcEscrow: mapped.ethereum.htlcEscrow ?? null,
+      resolverRegistry: mapped.ethereum.resolverRegistry ?? null,
     },
     solana: {
-      programId: cfg.solana.programId,
+      programId: mapped.solana.programId,
+      rpcUrl: mapped.solana.rpcUrl,
     },
   };
   const chainResult = validateSorobanChainConfig(chainInput);
@@ -136,6 +142,42 @@ export function loadCoordinatorConfig(
       `Coordinator configuration rejected by Soroban/chain contract — ` +
       `${chainResult.errors.length} error(s):\n${details}`
     );
+  }
+
+  const cfg = coordinatorConfigSchema.parse(mapped);
+
+  // ── Cross-field configuration validation ─────────────────────────────────
+  // Runs after schema parsing so that every field has a concrete type, and
+  // before listeners are created so that conflicting combinations (network
+  // mode vs chain ID, missing contract addresses, etc.) fail fast with an
+  // actionable, secret-redacted report.
+  const crossFieldInput: CrossFieldConfigInput = {
+    service: "coordinator",
+    network: cfg.network,
+    ethereum: {
+      chainId: cfg.ethereum.chainId,
+      rpcUrl: cfg.ethereum.rpcUrl,
+      htlcEscrow: cfg.ethereum.htlcEscrow,
+      resolverRegistry: cfg.ethereum.resolverRegistry,
+    },
+    soroban: {
+      rpcUrl: cfg.soroban.rpcUrl,
+      horizonUrl: cfg.soroban.horizonUrl,
+      networkPassphrase: cfg.soroban.networkPassphrase,
+      htlcContract: cfg.soroban.htlcContract,
+      resolverRegistry: cfg.soroban.resolverRegistry,
+    },
+    solana: {
+      rpcUrl: cfg.solana.rpcUrl,
+      programId: cfg.solana.programId,
+    },
+    secrets: {
+      SECRET_STORAGE_KEY: cfg.secretStorageKey,
+    },
+  };
+  const crossFieldResult = validateCrossFieldConfig(crossFieldInput);
+  if (!crossFieldResult.ok) {
+    throw new Error(formatCrossFieldReport(crossFieldResult, "Coordinator"));
   }
 
   return cfg;
@@ -164,6 +206,11 @@ export function loadRelayerConfig(
     nodeEnv: rawEnv.NODE_ENV ?? "development",
     enableMockMode: rawEnv.ENABLE_MOCK_MODE ?? "false",
     debug: rawEnv.DEBUG ?? "false",
+    featureFlags: {
+      solanaSimulationMode: rawEnv.FEATURE_SOLANA_SIMULATION_MODE ?? "false",
+      sorobanEarlySupport: rawEnv.FEATURE_SOROBAN_EARLY_SUPPORT ?? "false",
+      experimentalUiRoutes: rawEnv.FEATURE_EXPERIMENTAL_UI_ROUTES ?? "false",
+    },
     resolverAllowlist: rawEnv.RELAYER_RESOLVER_ADDRESSES,
     rpcTimeoutMs: rawEnv.RELAYER_RPC_TIMEOUT_MS ?? "30000",
     ethereum: {
@@ -187,6 +234,12 @@ export function loadRelayerConfig(
       publicKey: rawEnv.RELAYER_STELLAR_PUBLIC ?? "",
       startLedger: rawEnv.START_LEDGER_STELLAR ?? "0",
       minConfirmations: rawEnv.STELLAR_MIN_CONFIRMATIONS ?? "1",
+    },
+    solana: {
+      rpcUrl: rawEnv.SOLANA_RPC_URL ?? (isMainnet ? "https://api.mainnet-beta.solana.com" : "https://api.devnet.solana.com"),
+      privateKey: rawEnv.SOLANA_PRIVATE_KEY ?? "",
+      programId: rawEnv.SOLANA_HTLC_PROGRAM ?? rawEnv.SOLANA_HTLC_PROGRAM_TESTNET ?? rawEnv.SOLANA_HTLC_PROGRAM_MAINNET ?? "PLACEHOLDER",
+      commitment: (rawEnv.SOLANA_COMMITMENT as "processed" | "confirmed" | "finalized") ?? "confirmed",
     },
     fees: {
       feeRate: rawEnv.RELAYER_FEE_RATE ?? "50",
@@ -235,8 +288,11 @@ export function loadRelayerConfig(
       resolverRegistry:
         rawEnv[isMainnet ? "ETH_RESOLVER_REGISTRY_MAINNET" : "ETH_RESOLVER_REGISTRY_TESTNET"] ?? null,
     },
-    // Relayer does not interact with Solana directly.
-    solana: { programId: null },
+    // Relayer uses Solana for direct settlement when configured.
+    solana: {
+      programId: relayCfg.solana.programId,
+      rpcUrl: relayCfg.solana.rpcUrl,
+    },
   };
   const relayerChainResult = validateSorobanChainConfig(relayerChainInput);
 
@@ -252,6 +308,41 @@ export function loadRelayerConfig(
       `Relayer configuration rejected by Soroban/chain contract — ` +
       `${relayerChainResult.errors.length} error(s):\n${details}`
     );
+  }
+
+  // ── Cross-field configuration validation ─────────────────────────────────
+  const relayerCrossFieldInput: CrossFieldConfigInput = {
+    service: "relayer",
+    network: relayCfg.network,
+    ethereum: {
+      chainId: isMainnet ? 1 : 11_155_111,
+      rpcUrl: relayCfg.ethereum.rpcUrl,
+      htlcEscrow: rawEnv[isMainnet ? "ETH_HTLC_ESCROW_MAINNET" : "ETH_HTLC_ESCROW_TESTNET"] ?? null,
+      resolverRegistry:
+        rawEnv[isMainnet ? "ETH_RESOLVER_REGISTRY_MAINNET" : "ETH_RESOLVER_REGISTRY_TESTNET"] ?? null,
+    },
+    soroban: {
+      rpcUrl: rawEnv.SOROBAN_RPC_URL ??
+        (isMainnet ? "https://mainnet.sorobanrpc.com" : "https://soroban-testnet.stellar.org"),
+      horizonUrl: relayCfg.stellar.horizonUrl,
+      networkPassphrase: relayCfg.stellar.networkPassphrase,
+      htlcContract: null,
+      resolverRegistry: null,
+    },
+    solana: {
+      rpcUrl: relayCfg.solana.rpcUrl,
+      programId: relayCfg.solana.programId,
+    },
+    secrets: {
+      RELAYER_PRIVATE_KEY: relayCfg.ethereum.privateKey,
+      RELAYER_STELLAR_SECRET: relayCfg.stellar.secretKey,
+      SOLANA_PRIVATE_KEY: relayCfg.solana.privateKey,
+      ONEINCH_API_KEY: relayCfg.ethereum.fusionApiKey,
+    },
+  };
+  const relayerCrossFieldResult = validateCrossFieldConfig(relayerCrossFieldInput);
+  if (!relayerCrossFieldResult.ok) {
+    throw new Error(formatCrossFieldReport(relayerCrossFieldResult, "Relayer"));
   }
 
   return relayCfg;
@@ -273,6 +364,11 @@ export function loadResolverConfig(
     pollIntervalMs: rawEnv.RESOLVER_POLL_INTERVAL_MS ?? "15000",
     coordinatorUrl: rawEnv.COORDINATOR_URL ?? "http://localhost:3001",
     logLevel: rawEnv.LOG_LEVEL ?? "info",
+    featureFlags: {
+      solanaSimulationMode: rawEnv.FEATURE_SOLANA_SIMULATION_MODE ?? "false",
+      sorobanEarlySupport: rawEnv.FEATURE_SOROBAN_EARLY_SUPPORT ?? "false",
+      experimentalUiRoutes: rawEnv.FEATURE_EXPERIMENTAL_UI_ROUTES ?? "false",
+    },
     ethereum: {
       rpcUrl: resolveEthereumRpcUrl(isMainnet ? "mainnet" : "testnet", rawEnv),
       chainId: isMainnet ? 1 : 11_155_111,
@@ -330,6 +426,34 @@ export function loadResolverConfig(
       `Resolver configuration rejected by Soroban/chain contract — ` +
       `${resolverChainResult.errors.length} error(s):\n${details}`
     );
+  }
+
+  // ── Cross-field configuration validation ─────────────────────────────────
+  const resolverCrossFieldInput: CrossFieldConfigInput = {
+    service: "resolver",
+    network: resolverCfg.network,
+    ethereum: {
+      chainId: resolverCfg.ethereum.chainId,
+      rpcUrl: resolverCfg.ethereum.rpcUrl,
+      htlcEscrow: resolverCfg.ethereum.htlcEscrow,
+      resolverRegistry: resolverCfg.ethereum.resolverRegistry,
+    },
+    soroban: {
+      rpcUrl: resolverCfg.soroban.rpcUrl,
+      horizonUrl: resolverCfg.soroban.horizonUrl,
+      networkPassphrase: resolverCfg.soroban.networkPassphrase,
+      htlcContract: resolverCfg.soroban.htlc,
+      resolverRegistry: resolverCfg.soroban.resolverRegistry,
+    },
+    solana: { programId: null },
+    secrets: {
+      RESOLVER_ETH_PRIVATE_KEY: resolverCfg.ethereum.resolverPrivateKey,
+      RESOLVER_STELLAR_SECRET: resolverCfg.soroban.resolverSecret,
+    },
+  };
+  const resolverCrossFieldResult = validateCrossFieldConfig(resolverCrossFieldInput);
+  if (!resolverCrossFieldResult.ok) {
+    throw new Error(formatCrossFieldReport(resolverCrossFieldResult, "Resolver"));
   }
 
   return resolverCfg;

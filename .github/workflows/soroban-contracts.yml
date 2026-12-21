@@ -1,0 +1,99 @@
+name: Soroban Contracts
+
+# Runs the Soroban contract test target — unit tests, the adversarial
+# state-machine harness (harness.rs), and the property-based fuzz suites
+# (prop_tests.rs + governance_props.rs) — on every push to main and every PR
+# that touches the contracts. A failing property sequence is shrunk by proptest
+# and its minimal reproduction is persisted under each contract's
+# `proptest-regressions/` directory, so CI fails loudly with a replayable case.
+
+on:
+  push:
+    branches: [main]
+    paths:
+      - "soroban/**"
+      - ".github/workflows/soroban-contracts.yml"
+  pull_request:
+    paths:
+      - "soroban/**"
+      - ".github/workflows/soroban-contracts.yml"
+
+# Cancel superseded runs on the same ref to save CI minutes.
+concurrency:
+  group: soroban-contracts-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  test:
+    name: cargo test (htlc + resolver-registry)
+    runs-on: ubuntu-latest
+    defaults:
+      run:
+        working-directory: soroban
+    env:
+      # Pinned toolchain versions so contract checks are reproducible and do not
+      # depend on a contributor's local setup. Keep these in sync with the
+      # dev-container setup and docs/COMMANDS.md.
+      RUST_TOOLCHAIN: "1.84.0"
+      STELLAR_CLI_VERSION: "22.0.1"
+      # Deterministic, meaningful case count for the property suites. proptest
+      # reads PROPTEST_CASES and overrides the per-test default, so CI explores
+      # more sequences than a local `cargo test` while staying reproducible.
+      PROPTEST_CASES: "256"
+      # Surface a full backtrace and the failing seed on any harness panic.
+      RUST_BACKTRACE: "1"
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Install Rust toolchain
+        uses: dtolnay/rust-toolchain@master
+        with:
+          toolchain: ${{ env.RUST_TOOLCHAIN }}
+          targets: wasm32-unknown-unknown
+          components: rustfmt
+
+      - name: Cache cargo registry and build
+        uses: actions/cache@v4
+        with:
+          path: |
+            ~/.cargo/registry
+            ~/.cargo/git
+            soroban/target
+          key: soroban-cargo-${{ runner.os }}-${{ env.RUST_TOOLCHAIN }}-${{ hashFiles('soroban/Cargo.lock') }}
+          restore-keys: |
+            soroban-cargo-${{ runner.os }}-${{ env.RUST_TOOLCHAIN }}-
+
+      - name: Install Stellar CLI (pinned)
+        run: |
+          if ! command -v stellar >/dev/null 2>&1 || [ "$(stellar --version | awk '{print $2}')" != "${STELLAR_CLI_VERSION}" ]; then
+            cargo install --locked stellar-cli --version "${STELLAR_CLI_VERSION}"
+          fi
+
+      - name: Log toolchain versions
+        run: |
+          echo "Rust toolchain: $(rustc --version)"
+          echo "Cargo: $(cargo --version)"
+          echo "Stellar CLI: $(stellar --version)"
+
+      - name: Check formatting
+        run: cargo fmt --all -- --check
+
+      - name: Build tests
+        run: cargo test --workspace --no-run --locked
+
+      - name: Run contract tests (unit + harness + property fuzz)
+        run: cargo test --workspace --locked -- --nocapture
+
+      - name: Build wasm artifacts
+        run: cargo build --workspace --target wasm32-unknown-unknown --release --locked
+
+      # If a property test failed, proptest wrote a minimal reproduction file.
+      # Print any regression seeds so the failing case is visible directly in
+      # the CI log and can be replayed locally with the same `cargo test`.
+      - name: Show proptest regression seeds on failure
+        if: failure()
+        run: |
+          echo "::group::proptest regression seeds"
+          find contracts -path '*/proptest-regressions/*.txt' -print -exec cat {} + || true
+          echo "::endgroup::"
+          echo "Replay a state-machine harness failure with: HARNESS_SEED=<seed> cargo test -p wafflefinance-htlc harness -- --nocapture"

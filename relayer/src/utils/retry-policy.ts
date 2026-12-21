@@ -7,7 +7,23 @@
  * The jitter spreads retries across time so a burst of failures doesn't
  * cause a thundering-herd of simultaneous reconnection attempts against
  * the same public RPC endpoint.
+ *
+ * This module is a thin adapter over the shared retry primitive
+ * (`@shared/retry`). Relayer-specific option names (`baseDelayMs`,
+ * `maxDelayMs`, `maxRetries`, `jitterFactor`, `onRetry`) are preserved so
+ * existing callers keep working, while the retry mechanics (attempts,
+ * jitter, cancellation, timeout, classification) live in the shared module.
  */
+
+import {
+  calculateBackoffDelay,
+  retry as sharedRetry,
+  RetryAbortError,
+  RetryTimeoutError,
+  type RetryPolicy,
+} from '../../shared/retry';
+
+export { RetryAbortError, RetryTimeoutError };
 
 export interface RetryOptions {
   /** Base delay in ms (doubles each attempt). Defaults to 1_000. */
@@ -20,9 +36,15 @@ export interface RetryOptions {
   jitterFactor?: number;
   /** Called before each retry attempt. Useful for logging. */
   onRetry?: (attempt: number, delayMs: number, error: Error) => void;
+  /** Abort signal to cancel pending retries. */
+  signal?: AbortSignal;
+  /** Per-attempt timeout in ms. */
+  timeoutMs?: number;
+  /** Relayer-specific classification: return false to stop retrying. */
+  isRetryable?: (error: Error) => boolean;
 }
 
-const DEFAULTS: Required<RetryOptions> = {
+const DEFAULTS: Required<Omit<RetryOptions, 'signal' | 'timeoutMs' | 'isRetryable'>> = {
   baseDelayMs: 1_000,
   maxDelayMs: 30_000,
   maxRetries: 5,
@@ -40,9 +62,31 @@ export function calculateDelay(
   maxMs: number,
   jitterFactor: number = 0.2,
 ): number {
-  const exponential = Math.min(maxMs, baseMs * Math.pow(2, attempt));
-  const jitter = jitterFactor * exponential * (Math.random() - 0.5);
-  return Math.max(0, Math.round(exponential + jitter));
+  return calculateBackoffDelay(attempt, {
+    baseDelayMs: baseMs,
+    maxDelayMs: maxMs,
+    jitterFactor,
+  });
+}
+
+/**
+ * Translate relayer options into the shared retry policy.
+ */
+export function toRetryPolicy(options: RetryOptions = {}): RetryPolicy {
+  const { baseDelayMs, maxDelayMs, maxRetries, jitterFactor, onRetry } = {
+    ...DEFAULTS,
+    ...options,
+  };
+  return {
+    attempts: maxRetries + 1,
+    baseDelayMs,
+    maxDelayMs,
+    jitterFactor,
+    signal: options.signal,
+    timeoutMs: options.timeoutMs,
+    isRetryable: options.isRetryable,
+    onRetry: (attempt, delayMs, error) => onRetry(attempt, delayMs, error),
+  };
 }
 
 /**
@@ -55,23 +99,5 @@ export async function withRetry<T>(
   fn: () => Promise<T>,
   options: RetryOptions = {},
 ): Promise<T> {
-  const { baseDelayMs, maxDelayMs, maxRetries, jitterFactor, onRetry } = {
-    ...DEFAULTS,
-    ...options,
-  };
-
-  let lastError: Error | undefined;
-  for (let attempt = 0; attempt <= maxRetries; attempt++) {
-    try {
-      return await fn();
-    } catch (err: unknown) {
-      lastError = err instanceof Error ? err : new Error(String(err));
-      if (attempt < maxRetries) {
-        const delay = calculateDelay(attempt, baseDelayMs, maxDelayMs, jitterFactor);
-        onRetry(attempt, delay, lastError);
-        await new Promise((resolve) => setTimeout(resolve, delay));
-      }
-    }
-  }
-  throw lastError!;
+  return sharedRetry(fn, toRetryPolicy(options));
 }

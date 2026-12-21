@@ -238,7 +238,7 @@ export async function fetchSorobanRegistryInfo(cfg: ResolverConfig, log: Logger)
     simulateSorobanRead(server, publicKey, networkPassphrase, resolverRegistry, "min_stake", []),
   ]);
 
-  const minStake = BigInt(minStakeNative as bigint | number);
+  const minStake = toBigIntSafe(minStakeNative as bigint | number | string, "minStake");
 
   // `get()` returns Option<ResolverInfo> — scValToNative decodes None as
   // null/undefined and Some(x) as the plain decoded struct.
@@ -247,29 +247,80 @@ export async function fetchSorobanRegistryInfo(cfg: ResolverConfig, log: Logger)
   }
 
   const info = infoNative as {
-    stake: bigint;
-    total_slashed: bigint;
+    stake: bigint | number | string;
+    total_slashed: bigint | number | string;
     active: boolean;
-    unbonding_at?: bigint | null;
+    unbonding_at?: bigint | number | string | null;
   };
 
   return {
     registered: true,
     active: Boolean(info.active),
-    stake: BigInt(info.stake),
+    stake: toBigIntSafe(info.stake, "stake"),
     minStake,
-    totalSlashed: BigInt(info.total_slashed ?? 0n),
-    unbondingAt: info.unbonding_at != null ? BigInt(info.unbonding_at) : null,
+    totalSlashed: toBigIntSafe(info.total_slashed ?? 0n, "total_slashed"),
+    unbondingAt: info.unbonding_at != null ? toBigIntSafe(info.unbonding_at, "unbonding_at") : null,
   };
 }
 
-// ── Monitor ──────────────────────────────────────────────────────────────────
+// ── Safe bigint conversion ────────────────────────────────────────────────────
+
+/**
+ * Convert a value from on-chain decoding to bigint safely.
+ *
+ * Accepted inputs:
+ *   - bigint  : passed through unchanged.
+ *   - string  : passed directly to the BigInt() constructor (full precision).
+ *   - number  : only accepted when it is a finite, safe integer
+ *               (Number.isSafeInteger). A JS number outside the safe range
+ *               has already been rounded by IEEE-754, so converting it with
+ *               BigInt() would silently propagate the rounded — and therefore
+ *               wrong — value. Stake amounts and registration timestamps are
+ *               large enough (wei-denominated) to overflow Number.MAX_SAFE_INTEGER,
+ *               so we guard against that here.
+ *
+ * @throws {RangeError} when a numeric value is not a finite safe integer.
+ */
+export function toBigIntSafe(value: bigint | number | string, field: string): bigint {
+  if (typeof value === "bigint") return value;
+  if (typeof value === "string") return BigInt(value);
+  // typeof value === "number"
+  if (!Number.isFinite(value) || !Number.isSafeInteger(value)) {
+    throw new RangeError(
+      `${field} has an unsafe numeric value (${value}). ` +
+      "Use bigint or a string representation to avoid silent precision loss."
+    );
+  }
+  return BigInt(value);
+}
+
+
 
 /** Poll interval when none is supplied. Registration/stake status changes far less often than order events, so this is deliberately much coarser than the chain listeners' poll interval. */
 export const DEFAULT_STATUS_POLL_INTERVAL_MS = 60_000;
 
+/**
+ * Age after which a cached registry status is considered stale.
+ * Defaults to twice the poll interval: one missed poll is tolerated, two
+ * consecutive misses (or an equivalent time span without a successful read)
+ * mark the cached value stale. Staleness never changes readiness — it only
+ * tells operators/UI whether the last-known value is still fresh.
+ */
+export const DEFAULT_STATUS_STALE_AFTER_MS = 2 * DEFAULT_STATUS_POLL_INTERVAL_MS;
+
+export interface RegistryChainStatus {
+  chain: RegistryChain;
+  state: ResolverLifecycleState;
+  /** Epoch ms of the last successful probe for this chain, or null if never read. */
+  lastUpdatedAt: number | null;
+  /** True when no successful read has occurred within `staleAfterMs`. */
+  stale: boolean;
+}
+
 export interface ResolverStatusMonitorOptions {
   intervalMs?: number;
+  /** Age in ms after which cached status counts as stale. Defaults to `DEFAULT_STATUS_STALE_AFTER_MS`. */
+  staleAfterMs?: number;
   /** Overrideable probes — primarily for testing without live RPC (mirrors validation.ts's probe injection). */
   evmProbe?: RegistryProbe;
   sorobanProbe?: RegistryProbe;
@@ -297,6 +348,12 @@ export class ResolverStatusMonitor {
   private readonly evmProbe: RegistryProbe;
   private readonly sorobanProbe: RegistryProbe;
   private readonly lastState = new Map<RegistryChain, ResolverLifecycleState>();
+  private readonly lastUpdatedAt = new Map<RegistryChain, number>();
+  /** Epoch ms of the most recent failed probe per chain. */
+  private readonly lastErrorAt = new Map<RegistryChain, number>();
+  /** Chains whose probe returned null: no registry participation configured. */
+  private readonly untracked = new Set<RegistryChain>();
+  private readonly staleAfterMs: number;
   private timer?: ReturnType<typeof setTimeout>;
   private stopped = true;
 
@@ -304,6 +361,7 @@ export class ResolverStatusMonitor {
     this.cfg = cfg;
     this.log = log.child({ component: "ResolverStatusMonitor" });
     this.intervalMs = options.intervalMs ?? DEFAULT_STATUS_POLL_INTERVAL_MS;
+    this.staleAfterMs = options.staleAfterMs ?? DEFAULT_STATUS_STALE_AFTER_MS;
     this.evmProbe = options.evmProbe ?? fetchEvmRegistryInfo;
     this.sorobanProbe = options.sorobanProbe ?? fetchSorobanRegistryInfo;
   }
@@ -343,6 +401,63 @@ export class ResolverStatusMonitor {
     return this.lastState.get(chain);
   }
 
+  /** Epoch ms of the last successful probe for a chain, or null if never read. */
+  getLastUpdatedAt(chain: RegistryChain): number | null {
+    return this.lastUpdatedAt.get(chain) ?? null;
+  }
+
+  /**
+   * Whether the cached status for a chain is stale: never successfully read,
+   * or the last successful read is older than `staleAfterMs`. A failed
+   * refresh preserves the last-known state but still marks it stale once it
+   * ages out — staleness is reported separately so health never depends on an
+   * old successful read.
+   */
+  isStale(chain: RegistryChain, now: number = Date.now()): boolean {
+    if (!this.lastState.has(chain)) return true;
+    const updatedAt = this.lastUpdatedAt.get(chain);
+    if (updatedAt == null) return true;
+    return now - updatedAt > this.staleAfterMs;
+  }
+
+  /** Freshness-annotated snapshot of every chain with a cached status. */
+  getStatusSnapshot(now: number = Date.now()): RegistryChainStatus[] {
+    const out: RegistryChainStatus[] = [];
+    for (const [chain, state] of this.lastState) {
+      const lastUpdatedAt = this.lastUpdatedAt.get(chain) ?? null;
+      out.push({
+        chain,
+        state,
+        lastUpdatedAt,
+        stale: lastUpdatedAt == null || now - lastUpdatedAt > this.staleAfterMs,
+      });
+    }
+    return out;
+  }
+
+  /**
+   * Whether this chain has registry participation configured.  Returns
+   * `undefined` until the first probe completes (successfully or with null),
+   * because a probe that has only ever failed tells us nothing either way.
+   */
+  isTracked(chain: RegistryChain): boolean | undefined {
+    if (this.untracked.has(chain)) return false;
+    if (this.lastState.has(chain) || this.lastErrorAt.has(chain)) return true;
+    return undefined;
+  }
+
+  /**
+   * True when the most recent probe for this chain failed (i.e. a failure is
+   * newer than the last successful read).  The cached state is kept for
+   * observability but must not be trusted for decisions that take new work.
+   */
+  lastProbeFailed(chain: RegistryChain): boolean {
+    const err = this.lastErrorAt.get(chain);
+    if (err === undefined) return false;
+    const ok = this.lastUpdatedAt.get(chain);
+    return ok === undefined || err >= ok;
+  }
+
   /** True unless a currently-tracked chain is in a non-ready state. Chains never probed (not configured) don't block readiness. */
   isReady(): boolean {
     for (const state of this.lastState.values()) {
@@ -357,13 +472,21 @@ export class ResolverStatusMonitor {
       info = await probe(this.cfg, this.log);
     } catch (err) {
       this.log.warn({ chain, err }, "failed to fetch resolver registry status");
+      this.lastErrorAt.set(chain, Date.now());
+      // Preserve last-known state and its timestamp: a failed refresh must
+      // not erase useful data nor reset the freshness clock.
       return;
     }
-    if (info === null) return;
+    if (info === null) {
+      this.untracked.add(chain);
+      return;
+    }
+    this.untracked.delete(chain);
 
     const state = deriveLifecycleState(info);
     const previous = this.lastState.get(chain);
     this.lastState.set(chain, state);
+    this.lastUpdatedAt.set(chain, Date.now());
 
     registrationInfo.set({ chain }, state === "active" ? 1 : 0);
     for (const s of ALL_LIFECYCLE_STATES) {

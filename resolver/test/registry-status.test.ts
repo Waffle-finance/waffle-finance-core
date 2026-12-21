@@ -6,6 +6,7 @@ import {
   isOperationallyReady,
   ResolverStatusMonitor,
   ALL_LIFECYCLE_STATES,
+  toBigIntSafe,
   type RawRegistryInfo,
   type ResolverLifecycleState,
 } from "../src/registry-status.js";
@@ -276,5 +277,169 @@ describe("ResolverStatusMonitor", () => {
     } finally {
       vi.useRealTimers();
     }
+  });
+
+  it("stop() called before the first tick prevents any RPC request", async () => {
+    vi.useFakeTimers();
+    try {
+      const cfg = baseConfig();
+      const evmProbe = vi.fn().mockResolvedValue(info());
+      const sorobanProbe = vi.fn().mockResolvedValue(null);
+      const monitor = new ResolverStatusMonitor(cfg, log, {
+        evmProbe,
+        sorobanProbe,
+        intervalMs: 1000,
+      });
+
+      // Start the monitor, let the initial tick fire, then stop.
+      monitor.start();
+      await vi.advanceTimersByTimeAsync(0); // drain the first async tick
+      const callsAfterFirstTick = evmProbe.mock.calls.length;
+
+      monitor.stop();
+
+      // Advance well past multiple intervals — no further probes should fire.
+      await vi.advanceTimersByTimeAsync(5000);
+
+      expect(evmProbe).toHaveBeenCalledTimes(callsAfterFirstTick);
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+
+  it("repeated stop() calls are harmless (idempotent)", () => {
+    const cfg = baseConfig();
+    const monitor = new ResolverStatusMonitor(cfg, log, {
+      evmProbe: vi.fn().mockResolvedValue(null),
+      sorobanProbe: vi.fn().mockResolvedValue(null),
+    });
+    expect(() => {
+      monitor.stop();
+      monitor.stop();
+      monitor.stop();
+    }).not.toThrow();
+  });
+});
+
+// ── Cache freshness ─────────────────────────────────────────────────────────
+
+describe("ResolverStatusMonitor — status cache freshness", () => {
+  it("marks a fresh successful read as not stale with a freshness timestamp", async () => {
+    const cfg = baseConfig();
+    const evmProbe = vi.fn().mockResolvedValue(info());
+    const monitor = new ResolverStatusMonitor(cfg, log, {
+      evmProbe,
+      sorobanProbe: vi.fn().mockResolvedValue(null),
+      staleAfterMs: 60_000,
+    });
+
+    await monitor.checkNow();
+
+    expect(monitor.getState("ethereum")).toBe("active");
+    expect(monitor.getLastUpdatedAt("ethereum")).toEqual(expect.any(Number));
+    expect(monitor.isStale("ethereum")).toBe(false);
+    // Fresh status counts toward readiness — health may rely on it.
+    expect(monitor.isReady()).toBe(true);
+    const snapshot = monitor.getStatusSnapshot();
+    expect(snapshot).toHaveLength(1);
+    expect(snapshot[0]).toMatchObject({ chain: "ethereum", state: "active", stale: false });
+    expect(snapshot[0].lastUpdatedAt).toEqual(expect.any(Number));
+  });
+
+  it("marks cached status stale after the threshold without a refresh", async () => {
+    vi.useFakeTimers();
+    try {
+      const cfg = baseConfig();
+      const evmProbe = vi.fn().mockResolvedValue(info());
+      const monitor = new ResolverStatusMonitor(cfg, log, {
+        evmProbe,
+        sorobanProbe: vi.fn().mockResolvedValue(null),
+        staleAfterMs: 1_000,
+      });
+
+      await monitor.checkNow();
+      expect(monitor.isStale("ethereum")).toBe(false);
+
+      // Advance past the cache threshold with no further successful read.
+      vi.setSystemTime(Date.now() + 1_001);
+      expect(monitor.isStale("ethereum")).toBe(true);
+      // Stale data is distinguishable from fresh status via the snapshot.
+      const snapshot = monitor.getStatusSnapshot();
+      expect(snapshot[0].stale).toBe(true);
+      expect(snapshot[0].state).toBe("active");
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+
+  it("failed refresh preserves last-known data and marks it stale rather than overstating readiness", async () => {
+    vi.useFakeTimers();
+    try {
+      const cfg = baseConfig();
+      const evmProbe = vi.fn().mockResolvedValue(info());
+      const monitor = new ResolverStatusMonitor(cfg, log, {
+        evmProbe,
+        sorobanProbe: vi.fn().mockResolvedValue(null),
+        staleAfterMs: 1_000,
+      });
+
+      await monitor.checkNow();
+      const lastUpdated = monitor.getLastUpdatedAt("ethereum");
+      expect(lastUpdated).toEqual(expect.any(Number));
+
+      // Next read rejects (RPC error): last-known value must be preserved
+      // and the freshness clock must NOT reset.
+      evmProbe.mockRejectedValueOnce(new Error("RPC down"));
+      vi.setSystemTime(Date.now() + 1_001);
+      await monitor.checkNow();
+
+      expect(monitor.getState("ethereum")).toBe("active");
+      expect(monitor.getLastUpdatedAt("ethereum")).toBe(lastUpdated);
+      expect(monitor.isStale("ethereum")).toBe(true);
+      // Readiness still reflects the last-known value, but consumers can see
+      // it is stale instead of mistaking it for a current read.
+      expect(monitor.getStatusSnapshot()[0]).toMatchObject({ state: "active", stale: true });
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+});
+
+// ── toBigIntSafe ──────────────────────────────────────────────────────────────
+
+describe("toBigIntSafe — safe integer range guard", () => {
+  it("passes through bigint values unchanged", () => {
+    expect(toBigIntSafe(123n, "stake")).toBe(123n);
+    expect(toBigIntSafe(0n, "stake")).toBe(0n);
+  });
+
+  it("converts a string representation with full precision", () => {
+    // A value larger than Number.MAX_SAFE_INTEGER — can only be represented as
+    // a string or bigint without precision loss.
+    const large = "9007199254740993"; // MAX_SAFE_INTEGER + 2
+    expect(toBigIntSafe(large, "stake")).toBe(9007199254740993n);
+  });
+
+  it("converts a safe integer number", () => {
+    expect(toBigIntSafe(42, "stake")).toBe(42n);
+    expect(toBigIntSafe(Number.MAX_SAFE_INTEGER, "stake")).toBe(BigInt(Number.MAX_SAFE_INTEGER));
+  });
+
+  it("throws RangeError for a number larger than MAX_SAFE_INTEGER", () => {
+    const unsafe = Number.MAX_SAFE_INTEGER + 1; // already rounded — cannot be exact
+    expect(() => toBigIntSafe(unsafe, "stake")).toThrow(RangeError);
+    expect(() => toBigIntSafe(unsafe, "stake")).toThrow(/stake/);
+  });
+
+  it("throws RangeError for a floating-point number", () => {
+    expect(() => toBigIntSafe(1.5, "totalSlashed")).toThrow(RangeError);
+  });
+
+  it("throws RangeError for Infinity", () => {
+    expect(() => toBigIntSafe(Infinity, "minStake")).toThrow(RangeError);
+  });
+
+  it("throws RangeError for NaN", () => {
+    expect(() => toBigIntSafe(NaN, "minStake")).toThrow(RangeError);
   });
 });

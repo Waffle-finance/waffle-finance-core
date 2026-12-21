@@ -111,4 +111,52 @@ describe("resolver metrics", () => {
     expect(resolverMetrics.operationFailuresTotal).toBeDefined();
     expect(resolverMetrics.activeOperations).toBeDefined();
   });
+
+  it("uses only bounded label names (no per-order high-cardinality labels)", async () => {
+    const { registry: reg } = await import("../src/metrics.js");
+    const allowedLabels = new Set([
+      "chain",
+      "event_type",
+      "error_type",
+      "result",
+      "reason",
+      "state",
+      "from",
+      "to",
+      "action",
+      "operation",
+      "failure_reason",
+      // Node.js default metrics (collectDefaultMetrics) may add these
+      "type",
+      "quantile",
+      "le",
+      "version",
+      "major",
+      "minor",
+      "patch",
+      "gc_type",
+      "cpuMode",
+    ]);
+    const forbidden = ["order_id", "orderid", "tx_hash", "txhash", "hash", "secret", "url", "endpoint"];
+    // Only check application-defined metrics (not Node.js built-ins from collectDefaultMetrics)
+    const appMetrics = (reg as any).getMetricsAsArray().filter(
+      (m: any) => !m.name.startsWith("resolver_nodejs_") && !m.name.startsWith("resolver_process_")
+    );
+    for (const metric of appMetrics) {
+      const names: string[] = metric.labelNames ?? [];
+      for (const name of names) {
+        expect(allowedLabels.has(name), `unexpected label "${name}" on ${metric.name}`).toBe(true);
+        expect(forbidden).not.toContain(name.toLowerCase());
+      }
+    }
+    const exposition = await reg.metrics();
+    const labelLines = exposition.split("\n").filter((l) => l.includes("{"));
+    expect(labelLines.length).toBeGreaterThan(0);
+    for (const line of labelLines) {
+      expect(line).not.toMatch(/order_?id\s*=/i);
+      expect(line).not.toMatch(/tx_?hash\s*=/i);
+      expect(line).not.toMatch(/secret\s*=/i);
+      expect(line).not.toMatch(/https?:\/\//);
+    }
+  });
 });

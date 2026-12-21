@@ -5,6 +5,26 @@
 
 import { EventType, EventMessage, EventListener } from './event-handlers.js';
 import FusionEventManager from './event-handlers.js';
+import { getLogger } from '../logger.js';
+
+const log = getLogger().child({ component: 'client-subscriptions' });
+
+// ---------------------------------------------------------------------------
+// Errors
+// ---------------------------------------------------------------------------
+
+/**
+ * Thrown by `registerClient` when a caller attempts to register an ID that
+ * is already associated with an active client.  Callers should map this to
+ * an HTTP 409 Conflict response.
+ */
+export class ConflictError extends Error {
+  readonly code = 'CONFLICT' as const;
+  constructor(message: string) {
+    super(message);
+    this.name = 'ConflictError';
+  }
+}
 
 // Client subscription configuration
 export interface ClientSubscriptionConfig {
@@ -152,9 +172,17 @@ export class ClientSubscriptionManager {
   }
 
   /**
-   * Register new client
+   * Register new client.
+   *
+   * Throws a `ConflictError` when the supplied ID is already active so that
+   * callers can return a meaningful error response (e.g. HTTP 409) instead of
+   * silently replacing the existing connection and detaching its callbacks.
    */
   registerClient(clientInfo: Omit<ClientInfo, 'quotaUsage' | 'connectedAt' | 'lastActivity'>): string {
+    if (this.clients.has(clientInfo.id)) {
+      throw new ConflictError(`Client ID already registered: ${clientInfo.id}`);
+    }
+
     const client: ClientInfo = {
       ...clientInfo,
       connected: true,
@@ -165,7 +193,7 @@ export class ClientSubscriptionManager {
     };
 
     this.clients.set(client.id, client);
-    console.log(`👤 Client registered: ${client.id} (${client.connectionType})`);
+    log.info({ clientId: client.id, connectionType: client.connectionType }, 'client registered');
     
     return client.id;
   }
@@ -175,7 +203,10 @@ export class ClientSubscriptionManager {
    */
   unregisterClient(clientId: string): boolean {
     const client = this.clients.get(clientId);
-    if (!client) return false;
+    if (!client) {
+      log.warn({ clientId }, 'unknown client unregistration attempted');
+      return false;
+    }
 
     // Remove client's subscription
     if (client.subscription) {
@@ -187,7 +218,7 @@ export class ClientSubscriptionManager {
 
     // Remove client
     this.clients.delete(clientId);
-    console.log(`👤 Client unregistered: ${clientId}`);
+    log.info({ clientId }, 'client unregistered');
     
     return true;
   }
@@ -208,12 +239,18 @@ export class ClientSubscriptionManager {
       throw new Error('Subscription limit exceeded');
     }
 
+    // Reject empty event-type sets
+    const resolvedEventTypes = eventTypes ?? [];
+    if (resolvedEventTypes.length === 0) {
+      throw new Error('At least one event type is required');
+    }
+
     // Create subscription
     const subscriptionId = this.generateId();
     const subscription: ClientSubscription = {
       id: subscriptionId,
       clientId,
-      eventTypes: new Set(eventTypes || []),
+      eventTypes: new Set(resolvedEventTypes),
       filters: {
         orderHashes: filters?.orderHashes ? new Set(filters.orderHashes) : undefined,
         resolvers: filters?.resolvers ? new Set(filters.resolvers) : undefined,
@@ -260,7 +297,7 @@ export class ClientSubscriptionManager {
       callback: (event) => this.handleEventForSubscription(subscription, event)
     });
 
-    console.log(`📡 Subscription created: ${subscriptionId} for client ${clientId}`);
+    log.info({ subscriptionId, clientId }, 'subscription created');
     return subscriptionId;
   }
 
@@ -305,7 +342,7 @@ export class ClientSubscriptionManager {
 
     subscription.updatedAt = Date.now();
     
-    console.log(`📡 Subscription updated: ${subscription.id}`);
+    log.info({ subscriptionId: subscription.id }, 'subscription updated');
     return true;
   }
 
@@ -333,7 +370,7 @@ export class ClientSubscriptionManager {
     // Remove from delivery queue
     this.deliveryQueue = this.deliveryQueue.filter(item => item.clientId !== clientId);
     
-    console.log(`📡 Subscription cancelled: ${subscription.id}`);
+    log.info({ subscriptionId: subscription.id }, 'subscription cancelled');
     return true;
   }
 
@@ -432,7 +469,7 @@ export class ClientSubscriptionManager {
       // Remove processed items
       this.deliveryQueue = this.deliveryQueue.filter(item => !processedItems.includes(item.id));
       
-      console.log(`📦 Processed ${processedItems.length} queued events in ${Date.now() - startTime}ms`);
+      log.debug({ processedCount: processedItems.length, durationMs: Date.now() - startTime }, 'queued events processed');
     } finally {
       this.processingQueue = false;
     }
@@ -459,7 +496,7 @@ export class ClientSubscriptionManager {
       }
 
       // Simulate event delivery (in real implementation, this would send via WebSocket, SSE, etc.)
-      console.log(`📤 Delivering event ${queuedEvent.event.eventType} to client ${queuedEvent.clientId}`);
+      log.debug({ eventType: queuedEvent.event.eventType, clientId: queuedEvent.clientId }, 'delivering event to client');
       
       // Update statistics
       subscription.statistics.deliverySuccess++;
@@ -474,7 +511,7 @@ export class ClientSubscriptionManager {
       
       return true;
     } catch (error) {
-      console.error(`❌ Failed to deliver event to client ${queuedEvent.clientId}:`, error);
+      log.error({ clientId: queuedEvent.clientId, eventType: queuedEvent.event.eventType, err: error }, 'failed to deliver event to client');
       
       // Update statistics
       subscription.statistics.deliveryFailures++;
@@ -651,7 +688,7 @@ export class ClientSubscriptionManager {
     });
 
     if (toRemove.length > 0) {
-      console.log(`🧹 Cleaned up ${toRemove.length} inactive clients`);
+      log.info({ removedCount: toRemove.length }, 'cleaned up inactive clients');
     }
   }
 
@@ -744,7 +781,7 @@ export class ClientSubscriptionManager {
     this.subscriptions.clear();
     this.deliveryQueue = [];
     
-    console.log('🧹 Client subscription manager cleaned up');
+    log.info('client subscription manager cleaned up');
   }
 }
 
