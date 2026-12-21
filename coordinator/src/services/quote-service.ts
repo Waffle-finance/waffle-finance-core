@@ -8,6 +8,58 @@ export type QuoteSource = "coingecko" | "fallback" | "cache";
 export type QuoteStaleness = "fresh" | "stale" | "fallback";
 
 /**
+ * Typed failure returned when a quote pair references an asset that is not
+ * supported by the settlement/quote configuration.  Callers must treat this
+ * as a hard error and must never substitute a native asset.
+ */
+export interface UnsupportedAssetError {
+  code: "UNSUPPORTED_ASSET";
+  pair: string;
+  asset: string;
+  message: string;
+}
+
+/**
+ * Strict resolution result for a quote pair.  Either the pair is fully
+ * validated against the supported asset table, or a typed error is returned.
+ */
+export type StrictQuotePairResult =
+  | { ok: true; pair: string; srcAsset: string; dstAsset: string; geckoIds: [string, string] }
+  | { ok: false; error: UnsupportedAssetError };
+
+/**
+ * Supported quote pairs.  This is the single source of truth for which assets
+ * may participate in quote/order flows.  Pairs not listed here are rejected by
+ * the strict resolution path rather than falling back to a native asset.
+ */
+const SUPPORTED_QUOTE_PAIRS: Record<string, { srcAsset: string; dstAsset: string; geckoIds: [string, string] }> = {
+  "ETH-XLM": { srcAsset: "ETH", dstAsset: "XLM", geckoIds: ["ethereum", "stellar"] },
+  "ETH-SOL": { srcAsset: "ETH", dstAsset: "SOL", geckoIds: ["ethereum", "solana"] },
+};
+
+/**
+ * Strictly resolve a quote pair.  Returns a typed unsupported-asset error for
+ * any pair whose assets are not explicitly supported.  Never falls back to a
+ * native asset.
+ */
+export function resolveQuotePairStrict(pair: string): StrictQuotePairResult {
+  const entry = SUPPORTED_QUOTE_PAIRS[pair];
+  if (!entry) {
+    const [srcAsset, dstAsset] = pair.split("-");
+    return {
+      ok: false,
+      error: {
+        code: "UNSUPPORTED_ASSET",
+        pair,
+        asset: srcAsset && !SUPPORTED_QUOTE_PAIRS[pair] ? srcAsset : pair,
+        message: `Unsupported quote pair: ${pair}`,
+      },
+    };
+  }
+  return { ok: true, pair, srcAsset: entry.srcAsset, dstAsset: entry.dstAsset, geckoIds: entry.geckoIds };
+}
+
+/**
  * A single price pair snapshot as returned to callers.
  *
  * `source` describes where the numbers came from:
@@ -91,6 +143,20 @@ export interface QuoteServiceOptions {
   maxStaleTtlMs?: number;
 }
 
+function assertPositiveTtl(name: string, value: number | undefined): number {
+  const resolved = value ?? {
+    freshTtlMs: DEFAULT_FRESH_TTL_MS,
+    staleTtlMs: DEFAULT_STALE_TTL_MS,
+    maxStaleTtlMs: DEFAULT_MAX_STALE_TTL_MS,
+  }[name];
+
+  if (!Number.isFinite(resolved) || resolved <= 0) {
+    throw new RangeError(`${name} must be a positive number, got ${resolved}`);
+  }
+
+  return resolved;
+}
+
 const DEFAULT_FRESH_TTL_MS = 15_000;
 const DEFAULT_STALE_TTL_MS = 60_000;
 const DEFAULT_MAX_STALE_TTL_MS = 5 * 60_000;
@@ -130,9 +196,9 @@ export class QuoteService {
 
   constructor(log: Logger, opts: QuoteServiceOptions = {}) {
     this.log = log;
-    this.freshTtlMs = opts.freshTtlMs ?? DEFAULT_FRESH_TTL_MS;
-    this.staleTtlMs = opts.staleTtlMs ?? DEFAULT_STALE_TTL_MS;
-    this.maxStaleTtlMs = opts.maxStaleTtlMs ?? DEFAULT_MAX_STALE_TTL_MS;
+    this.freshTtlMs = assertPositiveTtl("freshTtlMs", opts.freshTtlMs);
+    this.staleTtlMs = assertPositiveTtl("staleTtlMs", opts.staleTtlMs);
+    this.maxStaleTtlMs = assertPositiveTtl("maxStaleTtlMs", opts.maxStaleTtlMs);
   }
 
   // -------------------------------------------------------------------------
@@ -148,8 +214,29 @@ export class QuoteService {
    * - On upstream failure with no valid cache: returns hardcoded fallback.
    */
   async getQuote(pair: string): Promise<QuoteSnapshot> {
-    const entry = await this._resolve(pair);
+    const resolved = resolveQuotePairStrict(pair);
+    if (!resolved.ok) {
+      throw new Error(resolved.error.message);
+    }
+    const entry = await this._resolve(resolved.pair);
     return this._toSnapshot(entry);
+  }
+
+  /**
+   * Strict variant of `getQuote` that returns a typed unsupported-asset
+   * failure instead of throwing or falling back to a native asset.  Order
+   * construction and quote validation flows should use this method.
+   */
+  async getQuoteStrict(
+    pair: string
+  ): Promise<{ ok: true; snapshot: QuoteSnapshot } | { ok: false; error: UnsupportedAssetError }> {
+    const resolved = resolveQuotePairStrict(pair);
+    if (!resolved.ok) {
+      this.log.warn({ pair, error: resolved.error }, "rejecting unsupported quote pair");
+      return { ok: false, error: resolved.error };
+    }
+    const entry = await this._resolve(resolved.pair);
+    return { ok: true, snapshot: this._toSnapshot(entry) };
   }
 
   /**
@@ -392,12 +479,8 @@ export class QuoteService {
   }
 
   private _geckoIdPair(pair: string): [string, string] {
-    const MAP: Record<string, [string, string]> = {
-      "ETH-XLM": ["ethereum", "stellar"],
-      "ETH-SOL": ["ethereum", "solana"],
-    };
-    const ids = MAP[pair];
-    if (!ids) throw new Error(`Unsupported quote pair: ${pair}`);
-    return ids;
+    const resolved = resolveQuotePairStrict(pair);
+    if (!resolved.ok) throw new Error(resolved.error.message);
+    return resolved.geckoIds;
   }
 }

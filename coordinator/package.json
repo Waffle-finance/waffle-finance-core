@@ -17,17 +17,22 @@
     "db:backup": "tsx scripts/db-backup.ts",
     "db:restore": "tsx scripts/db-restore.ts",
     "db:restore-drill": "tsx scripts/db-restore-drill.ts"
+    "db:validate-migrations": "tsx scripts/validate-migrations.ts",
+    "generate-key": "node scripts/generate-key.mjs",
+    "secrets:rotate": "tsx scripts/rotate-secret-keys.ts"
   },
   "dependencies": {
-    "@wafflefinance/config": "workspace:*",
     "@solana/web3.js": "^1.98.4",
     "@stellar/stellar-sdk": "^13.0.0",
     "@types/cors": "^2.8.17",
     "@types/express": "^4.17.21",
     "@types/node": "^22.10.0",
+    "@wafflefinance/config": "workspace:*",
     "cors": "^2.8.5",
     "dotenv": "^16.4.5",
     "express": "^4.21.0",
+    "ioredis": "^5.3.2",
+    "kysely": "^0.29.9",
     "pg": "^8.11.0",
     "pino": "^9.5.0",
     "pino-http": "^10.3.0",
@@ -40,6 +45,7 @@
   "devDependencies": {
     "@types/pg": "^8.11.0",
     "@types/supertest": "^6.0.2",
+    "eventsource": "^2.0.2",
     "supertest": "^7.0.0",
     "tsx": "^4.19.0",
     "vitest": "^2.1.0"

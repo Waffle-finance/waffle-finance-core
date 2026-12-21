@@ -118,6 +118,17 @@ For each package, the columns below are what "the build succeeded" and
 | Migration steps | None (contracts are immutable once deployed; a redeploy is a new contract ID, recorded the same way as the EVM side — `SOROBAN_HTLC_TESTNET` etc. in `env.example`) |
 | Local verification today | **None** — not part of `verify-release-locally.sh`, and versioned independently (`workspace.package.version = "0.1.0"` in `soroban/Cargo.toml`) from the npm packages' `1.0.0` |
 
+### `solana` (Rust — Anchor / Solana HTLC Program)
+
+| | |
+|---|---|
+| Build command | `anchor build --verifiable` (from `solana/`) or `cargo build-sbf` |
+| Build target | Rust → Solana SBF ELF bytecode (`target/deploy/wafflefinance_htlc.so`) + Anchor IDL (`target/idl/wafflefinance_htlc.json`) |
+| Artifact | `solana/target/deploy/wafflefinance_htlc.so` and IDL; verified on-chain via `solana-verify` |
+| Environment assumptions | Anchor CLI + Solana CLI installed; `SOLANA_HTLC_PROGRAM_TESTNET` / `SOLANA_HTLC_PROGRAM_MAINNET`; private multi-endpoint RPCs for mainnet per [docs/SOLANA_OPERATOR_GUIDE.md](SOLANA_OPERATOR_GUIDE.md) |
+| Migration steps | Program upgrade via Anchor CLI / Squads multi-sig upgrade authority; no storage migration required for active Order PDAs |
+| Local verification today | Anchor test suite (`anchor test`) + SDK IDL schema compatibility and production readiness suite (`npx vitest run test/anchor-schema-stability.test.ts test/solana-production-readiness.test.ts`) |
+
 ### Metadata inconsistency found while auditing this table
 
 [RELEASE_POLICY.md](../RELEASE_POLICY.md#required-fields) requires every
@@ -155,3 +166,30 @@ found in the current local verification script. Extending
 `scripts/verify-release-locally.sh` (and the `.github/RELEASE_PROCESS.md`
 workflow it describes) to actually enforce items 1–3 above is out of scope for
 this documentation pass and is the natural next implementation step.
+
+## Release-artifact export verification
+
+`pnpm validate:release-artifacts` (script: `scripts/verify-release-artifacts.mjs`)
+is a dependency-free Node script that checks every path declared in the
+`exports` map of the publishable packages (`@wafflefinance/sdk`,
+`@wafflefinance/config`) resolves to a built file on disk.  It reports the
+exact declared path and resolved absolute path for each missing artifact.
+
+**Prerequisite:** build the packages first:
+
+```bash
+pnpm --filter @wafflefinance/sdk build && pnpm --filter @wafflefinance/config build
+pnpm validate:release-artifacts
+```
+
+The check runs without publishing or contacting a registry.  A missing
+declared export artifact fails with a path-specific message identifying the
+field and resolved location, so the exact file to investigate is immediately
+clear.
+
+Add this to the pre-release checklist after the build step:
+
+1. `pnpm build` — build all workspace packages.
+2. `pnpm validate:release-artifacts` — verify export targets are present.
+3. `pnpm validate:manifests` — verify manifest names, versions, and paths.
+4. `pnpm test` — run the full test suite.

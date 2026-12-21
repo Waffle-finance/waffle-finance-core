@@ -6,22 +6,49 @@ import type { OrderService } from "../../services/order-service.js";
 import { OrderValidationError } from "../../services/order-service.js";
 import { announceSchema } from "../../validation/announce.js";
 import { historyAddressSchema, orderIdSchema } from "../../validation/address.js";
-import { makeRateLimiter, loadApiKeys, loadTrustedProxies } from "../middleware/ratelimit.js";
+import {
+  makeRateLimiter,
+  loadApiKeys,
+  loadTrustedProxies,
+  resolveClientIp,
+  extractBearerToken,
+} from "../middleware/ratelimit.js";
 import { requireRole, loadOperatorKeys } from "../middleware/auth.js";
 import { originValidationMiddleware, loadAllowedOrigins, loadOriginStrictMode } from "../middleware/origin-validation.js";
 import type { AbuseDetector } from "../middleware/abuse-detection.js";
-import { validationError, orderValidationError, notFoundError, invalidCursorError } from "../errors.js";
+import { validationError, orderValidationError, conflictError, notFoundError, invalidCursorError } from "../errors.js";
+import { getRequestId, setOrderId } from "../../request-context.js";
 
-function serialiseOrder(order: OrderRow | null) {
+/// Strictly parse a query-string integer parameter. Returns `undefined` when
+/// `raw` is omitted so the caller can fall back to a default, but rejects any
+/// value that isn't a plain finite integer — `NaN`, decimals, and text with a
+/// numeric prefix/suffix ("12junk") all fail rather than silently coercing
+/// (e.g. via `Number(...)`) into `NaN` or a truncated value that could reach
+/// persistence.
+function parseStrictQueryInt(raw: unknown): number | undefined | null {
+  if (raw === undefined) return undefined;
+  const str = Array.isArray(raw) ? raw[0] : raw;
+  if (typeof str !== "string" || str.trim() === "") return undefined;
+  if (!/^-?\d+$/.test(str.trim())) return null;
+  const n = Number(str.trim());
+  if (!Number.isFinite(n) || !Number.isInteger(n)) return null;
+  return n;
+}
+
+function serialiseOrder(order: OrderRow | null, requestId?: string | null) {
   if (!order) return null;
-  // `expired` is a soft, non-terminal state: the timelock has passed but no
-  // on-chain refund has been confirmed yet.  Clients may still initiate a
-  // refund — flag this explicitly so UIs can show "Expired — Refund Available"
-  // rather than a locked/disabled state.
+  // `isRefundable` reflects whether the user can still call refund on-chain:
+  //   - expired:    timelock elapsed, on-chain refund not yet confirmed
+  //   - src_locked: src funds locked but resolver hasn't filled yet
+  //   - dst_locked: both sides locked, can be unwound if secret not revealed
+  //   - failed:     terminal, but src funds may still be locked on-chain if
+  //                 the failure was detected before the lock expired — flag
+  //                 so UIs can surface a refund option when srcLockTx is set.
   const isRefundable =
     order.status === "expired" ||
     order.status === "src_locked" ||
-    order.status === "dst_locked";
+    order.status === "dst_locked" ||
+    (order.status === "failed" && order.srcLockTx !== null);
 
   return {
     id: order.publicId,
@@ -57,12 +84,25 @@ function serialiseOrder(order: OrderRow | null) {
     },
     resolver: order.resolverAddress,
     createdAt: order.createdAt,
-    updatedAt: order.updatedAt
+    updatedAt: order.updatedAt,
+    // Operational metadata — correlates this response to server-side logs.
+    meta: {
+      requestId: requestId ?? null,
+      serverTime: Math.floor(Date.now() / 1000),
+    },
   };
 }
 
 export function ordersRoutes(orders: OrderService, log?: Logger, abuseDetector?: AbuseDetector): Router {
   const router = Router();
+
+  router.param("id", (_req, res, next, id) => {
+    if (typeof id === "string" && id) {
+      setOrderId(id);
+      res.locals["orderId"] = id;
+    }
+    next();
+  });
 
   const apiKeys = loadApiKeys();
   const trustedProxies = loadTrustedProxies();
@@ -92,11 +132,40 @@ export function ordersRoutes(orders: OrderService, log?: Logger, abuseDetector?:
   });
 
   router.post("/orders/announce", announceOriginValidation, announceRateLimit, async (req, res, next) => {
+  // 240 status reads per IP per minute.  Status polling (history + detail)
+  // is the most frequently hit surface of the coordinator, so it gets its own
+  // dedicated bucket rather than sharing the announce or secret budgets.
+  // Resolvers presenting a valid API key bypass this limit entirely.
+  const statusQueryRateLimit = makeRateLimiter({
+    windowMs: 60_000,
+    max: 240,
+    name: "orders/status",
+    log,
+    apiKeys,
+    trustedProxies,
+    abuseDetector
+  });
+
+  router.post("/orders/announce", LIMITS.announce, announceRateLimit, async (req, res, next) => {
     try {
       const parsed = announceSchema.parse(req.body);
       const order = await orders.announce(parsed);
-      res.status(201).json(serialiseOrder(order));
+      setOrderId(order.publicId);
+      res.locals["orderId"] = order.publicId;
+      res.status(201).json(serialiseOrder(order, getRequestId()));
     } catch (err) {
+      // Malformed/policy-denied announces count towards abuse detection;
+      // transient service failures fall through to the error handler and are
+      // deliberately not counted. Trusted API-key clients are exempt.
+      if (abuseDetector && (err instanceof z.ZodError || err instanceof OrderValidationError)) {
+        const token = extractBearerToken(req);
+        abuseDetector.recordInvalidAnnounce({
+          clientId: resolveClientIp(req, trustedProxies),
+          reason: err instanceof z.ZodError ? "malformed" : "policy_denied",
+          timestamp: Date.now(),
+          trusted: token !== null && apiKeys.has(token),
+        });
+      }
       if (err instanceof z.ZodError) {
         res.status(400).json(validationError(err.errors));
         return;
@@ -111,19 +180,31 @@ export function ordersRoutes(orders: OrderService, log?: Logger, abuseDetector?:
 
   // NOTE: the literal /orders/history route must be registered before the
   // /orders/:id param route, otherwise Express matches "history" as an :id.
-  router.get("/orders/history", async (req, res, next) => {
+  router.get("/orders/history", statusQueryRateLimit, async (req, res, next) => {
     const parsedAddress = historyAddressSchema.safeParse(req.query.address);
     if (!parsedAddress.success) {
       res.status(400).json(validationError(parsedAddress.error.errors));
       return;
     }
     const address = parsedAddress.data;
-    const rawLimit = Number(req.query.limit ?? 50);
-    const limit = Number.isFinite(rawLimit) ? Math.min(Math.max(Math.trunc(rawLimit), 1), 200) : 50;
+
+    const rawLimit = parseStrictQueryInt(req.query.limit);
+    if (rawLimit === null) {
+      res.status(400).json(validationError([], "limit must be a valid integer"));
+      return;
+    }
+    const limit = rawLimit !== undefined ? Math.min(Math.max(rawLimit, 1), 200) : 50;
 
     // Support both cursor-based (preferred) and offset-based (legacy) pagination
     const cursorParam = req.query.cursor as string | undefined;
     const cursor = cursorParam && cursorParam.trim() !== '' ? cursorParam : undefined;
+    if (cursor !== undefined) {
+      const cursorNum = Number(cursor);
+      if (Number.isFinite(cursorNum) && cursorNum < 0) {
+        res.status(400).json(invalidCursorError());
+        return;
+      }
+    }
     const offset = req.query.offset !== undefined ? Math.max(Number(req.query.offset), 0) : undefined;
 
     try {
@@ -132,7 +213,7 @@ export function ordersRoutes(orders: OrderService, log?: Logger, abuseDetector?:
         // Cursor-based pagination
         const result = await orders.historyWithCursor(address, limit, cursor);
         res.json({
-          transactions: result.orders.map((o) => serialiseOrder(o)).filter(Boolean),
+          orders: result.orders.map((o) => serialiseOrder(o, getRequestId())).filter(Boolean),
           pagination: {
             limit,
             count: result.orders.length,
@@ -143,8 +224,10 @@ export function ordersRoutes(orders: OrderService, log?: Logger, abuseDetector?:
         // Offset-based pagination (default for backward compatibility)
         const finalOffset = offset ?? 0;
         const list = await orders.history(address, limit, finalOffset);
+        const mapped = list.map((o) => serialiseOrder(o, getRequestId())).filter(Boolean);
         res.json({
-          transactions: list.map((o) => serialiseOrder(o)).filter(Boolean),
+          orders: mapped,
+          transactions: mapped,
           pagination: { limit, offset: finalOffset, count: list.length }
         });
       }
@@ -158,7 +241,7 @@ export function ordersRoutes(orders: OrderService, log?: Logger, abuseDetector?:
     }
   });
 
-  router.get("/orders/:id", async (req, res, next) => {
+  router.get("/orders/:id", statusQueryRateLimit, async (req, res, next) => {
     const idResult = orderIdSchema.safeParse(req.params.id);
     if (!idResult.success) {
       res.status(400).json(validationError(idResult.error.errors));
@@ -171,21 +254,30 @@ export function ordersRoutes(orders: OrderService, log?: Logger, abuseDetector?:
         res.status(404).json(notFoundError("Order not found"));
         return;
       }
-      res.json(serialiseOrder(order));
+      res.json(serialiseOrder(order, getRequestId()));
     } catch (err) {
       next(err);
     }
   });
 
+  /**
+   * Field-length limits for lock payloads.
+   *
+   * orderId follows the on-chain order-ID format; 200 chars is generous.
+   * txHash is 0x + 64 hex = 66 chars for Ethereum; allow 132 for other chains.
+   * blockNumber / timelock are coerced numbers — no string-length bound needed.
+   * resolver is an optional address: 100 chars matches the announce address cap.
+   */
   const lockSchema = z.object({
-    orderId: z.string().min(1),
-    txHash: z.string().min(1),
+    orderId: z.string().min(1).max(200, "orderId must be at most 200 characters"),
+    txHash: z.string().min(1).max(132, "txHash must be at most 132 characters"),
     blockNumber: z.coerce.number().int().nonnegative(),
-    timelock: z.coerce.number().int().nonnegative()
+    timelock: z.coerce.number().int().nonnegative(),
   });
 
   router.post(
     "/orders/:id/src-locked",
+    LIMITS.srcLocked,
     requireRole("operator", { operatorKeys, log, trustedProxies }),
     async (req, res, next) => {
       const idResult = orderIdSchema.safeParse(req.params.id);
@@ -195,7 +287,7 @@ export function ordersRoutes(orders: OrderService, log?: Logger, abuseDetector?:
       }
       try {
         const body = lockSchema.parse(req.body);
-        await orders.recordSrcLock({ publicId: idResult.data, ...body });
+        await orders.recordSrcLock({ publicId: idResult.data, actor: "operator_http", ...body });
         res.json({ ok: true });
       } catch (err) {
         if (err instanceof z.ZodError) {
@@ -203,6 +295,13 @@ export function ordersRoutes(orders: OrderService, log?: Logger, abuseDetector?:
           return;
         }
         if (err instanceof OrderValidationError) {
+          // Concurrent write conflicts (two listeners racing on the same lock)
+          // are semantically different from bad input — return 409 so clients
+          // can distinguish and retry with a fresh order fetch (#745).
+          if (err.message.startsWith("conflicting")) {
+            res.status(409).json(conflictError(err.message));
+            return;
+          }
           res.status(400).json(orderValidationError(err.message));
           return;
         }
@@ -213,6 +312,7 @@ export function ordersRoutes(orders: OrderService, log?: Logger, abuseDetector?:
 
   router.post(
     "/orders/:id/dst-locked",
+    LIMITS.dstLocked,
     requireRole("operator", { operatorKeys, log, trustedProxies }),
     async (req, res, next) => {
       const idResult = orderIdSchema.safeParse(req.params.id);
@@ -224,6 +324,7 @@ export function ordersRoutes(orders: OrderService, log?: Logger, abuseDetector?:
         const body = lockSchema.extend({ resolver: z.string().nullable().optional() }).parse(req.body);
         await orders.recordDstLock({
           publicId: idResult.data,
+          actor: "operator_http",
           orderId: body.orderId,
           txHash: body.txHash,
           blockNumber: body.blockNumber,
@@ -237,6 +338,10 @@ export function ordersRoutes(orders: OrderService, log?: Logger, abuseDetector?:
           return;
         }
         if (err instanceof OrderValidationError) {
+          if (err.message.startsWith("conflicting")) {
+            res.status(409).json(conflictError(err.message));
+            return;
+          }
           res.status(400).json(orderValidationError(err.message));
           return;
         }

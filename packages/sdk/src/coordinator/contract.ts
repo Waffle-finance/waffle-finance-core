@@ -56,6 +56,16 @@ export interface CoordinatorChainLeg {
   lockBlock: number | null;
   /** Absolute timelock as unix seconds. Null until locked. */
   timelock: number | null;
+  /**
+   * Canonical chain identifier produced by strict asset resolution for this
+   * leg. Optional for forward compatibility with older coordinators.
+   */
+  resolvedChain?: string;
+  /**
+   * Canonical asset identifier produced by strict asset resolution for this
+   * leg. Optional for forward compatibility with older coordinators.
+   */
+  resolvedAsset?: string;
 }
 
 /** Secret block returned on GET /api/orders/:id. */
@@ -190,6 +200,26 @@ export interface CoordinatorAnnounceRequest {
   dstAsset: string;
   /** Atomic units, decimal string. */
   dstAmount: string;
+  /**
+   * Canonical chain identifier produced by strict asset resolution for the
+   * source leg. Optional for forward compatibility with older coordinators.
+   */
+  srcResolvedChain?: string;
+  /**
+   * Canonical asset identifier produced by strict asset resolution for the
+   * source leg. Optional for forward compatibility with older coordinators.
+   */
+  srcResolvedAsset?: string;
+  /**
+   * Canonical chain identifier produced by strict asset resolution for the
+   * destination leg. Optional for forward compatibility with older coordinators.
+   */
+  dstResolvedChain?: string;
+  /**
+   * Canonical asset identifier produced by strict asset resolution for the
+   * destination leg. Optional for forward compatibility with older coordinators.
+   */
+  dstResolvedAsset?: string;
 }
 
 /** Body for POST /api/secrets/reveal. */

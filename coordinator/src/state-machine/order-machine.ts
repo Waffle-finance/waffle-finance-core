@@ -1,5 +1,10 @@
 import type { OrderStatus } from "../persistence/orders-repo.js";
 import { orderInvalidTransitions } from "../metrics.js";
+import {
+  ORDER_STATUS_TRANSITIONS,
+  canTransition,
+  isTerminal,
+} from "@sdk/state-machine/order-transitions.js";
 
 /**
  * Allowed transitions for an order's lifecycle.
@@ -19,26 +24,22 @@ import { orderInvalidTransitions } from "../metrics.js";
  *   detected a fatal condition we cannot recover from).
  *   `expired` is a soft state used by the UI to show "this order's
  *   timelock has passed without a refund yet".
+ *   `cancelled` is set when an operator or user explicitly withdraws an
+ *   announced-but-unlocked order.
+ *   `abandoned` is set by the stale-cleanup service for announced orders
+ *   that received no source-chain lock within the retention window.
+ *
+ * SINGLE SOURCE OF TRUTH: the transition table now lives in the shared SDK
+ * module (`@sdk/state-machine/order-transitions.js`) and is re-exported here
+ * so the coordinator and SDK can never drift apart. Parity is pinned by the
+ * conformance suite (`test/status-conformance.test.ts`).
  */
-const TRANSITIONS: Record<OrderStatus, OrderStatus[]> = {
-  announced: ["src_locked", "failed", "expired"],
-  src_locked: ["dst_locked", "secret_revealed", "refunded", "failed", "expired"],
-  dst_locked: ["secret_revealed", "refunded", "failed", "expired"],
-  secret_revealed: ["completed", "refunded", "failed"],
-  completed: [],
-  refunded: [],
-  failed: [],
-  expired: ["refunded", "failed"]
-};
+export { ORDER_STATUS_TRANSITIONS, canTransition, isTerminal };
 
 export class InvalidTransitionError extends Error {
   constructor(public readonly from: OrderStatus, public readonly to: OrderStatus) {
     super(`Invalid order transition: ${from} -> ${to}`);
   }
-}
-
-export function canTransition(from: OrderStatus, to: OrderStatus): boolean {
-  return TRANSITIONS[from].includes(to);
 }
 
 export function requireTransition(from: OrderStatus, to: OrderStatus): void {
@@ -48,8 +49,4 @@ export function requireTransition(from: OrderStatus, to: OrderStatus): void {
     orderInvalidTransitions.inc({ from, to });
     throw new InvalidTransitionError(from, to);
   }
-}
-
-export function isTerminal(status: OrderStatus): boolean {
-  return TRANSITIONS[status].length === 0;
 }
