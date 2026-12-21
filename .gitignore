@@ -23,7 +23,6 @@ out/
 
 # OS generated files
 .DS_Store
-.DS_Store?
 ._*
 .Spotlight-V100
 .Trashes
@@ -31,7 +30,7 @@ ehthumbs.db
 Thumbs.db
 
 # Logs
-logs
+logs/
 *.log
 npm-debug.log*
 yarn-debug.log*
@@ -45,12 +44,11 @@ pids
 *.seed
 *.pid.lock
 
-# Coverage directory used by tools like istanbul
+# Coverage
 coverage/
+.coverage/
+.nyc_output/
 *.lcov
-
-# nyc test coverage
-.nyc_output
 
 # Solidity
 artifacts/
@@ -62,120 +60,63 @@ typechain-types/
 artifacts-zk/
 cache-zk/
 
-# Frontend specific
-# Vite
+# Frontend
 .vite/
-
-# React
 .eslintcache
+.next/
+.nuxt/
+.turbo/
+.vercel/
+.netlify/
 
 # Stellar
 .stellar/
 
 # Relayer
-logs/
 temp/
+tmp/
 
 # Database files
 *.db
-*.sqlite
-*.sqlite3
 *.db-shm
 *.db-wal
+*.sqlite
+*.sqlite3
 wafflefinance.db
 coordinator/oversync.db
 
-# Package manager lockfiles (keep only one)
+# Lockfiles (pnpm is the package manager — keep only pnpm-lock.yaml)
 package-lock.json
 yarn.lock
 
-# Keep pnpm lockfile
-# pnpm-lock.yaml
-
 # Testing
-.coverage/
 junit.xml
-# Vitest / Jest snapshot directories and files
-**/__snapshots__/
-*.snap
-# Vitest HTML report and blob report outputs
 html-report/
 blob-reports/
 .vitest-cache/
+playwright-report/
+cypress/videos/
+cypress/screenshots/
+e2e-results/
 
-# Cursor stores (runtime state — not source)
+# Test snapshots and generated test artifacts (never commit these)
+__snapshots__/
+**/__snapshots__/
+*.snap
+*.snap.new
+test_snapshots/
+**/test_snapshots/
+test-snapshots/
+**/test-snapshots/
+snapshots/
+**/snapshots/
+proptest-regressions/
+
+# Cursor / agent local state (runtime, not source)
 .cursor/
 .soroban-cursor/
-
-# Kiro agent workspace (local tooling state)
 .kilo/
-
-# Test snapshots (vitest, jest, snapbox, etc.)
-*.snap
-*.snap.new
-**/__snapshots__/
-**/snapshots/
-**/snapshots/*.snap.new
-**/test-snapshots/
-**/test_snapshots/
-
-# Vitest coverage
-coverage/
-
-# Playwright / Cypress / E2E artifacts
-e2e-results/
-playwright-report/
-cypress/videos/
-cypress/screenshots/
-
-# Misc
-*.tmp
-*.bak
-*.orig
-
-# Test snapshots (vitest, jest, snapbox, etc.)
-*.snap
-*.snap.new
-**/__snapshots__/
-**/snapshots/
-**/snapshots/*.snap.new
-**/test-snapshots/
-**/test_snapshots/
-
-# Vitest coverage
-coverage/
-
-# Playwright / Cypress / E2E artifacts
-e2e-results/
-playwright-report/
-cypress/videos/
-cypress/screenshots/
-
-# Misc
-*.tmp
-*.bak
-*.orig
-
-# Test snapshots
-**/__snapshots__/
-**/*.snap
-
-# Miscellaneous
-.cache/
-.parcel-cache/
-.next/
-.nuxt/
-.vercel/
-.netlify/
-
-# Temporary folders
-tmp/
-temp/
-
-# Test snapshots and artifacts
-**/__snapshots__/
-**/*.snap
-proptest-regressions/
+.kilocode/
 
 # Rust
 target/
@@ -185,10 +126,10 @@ soroban/target/
 # Docker
 docker-compose.override.yml
 
-# Turbo
-.turbo/
-
 # Misc
+.cache/
+.parcel-cache/
+*.tmp
+*.bak
+*.orig
 AGENTS.md
-.kilocode/
- 
