@@ -8,6 +8,7 @@ import { announceSchema } from "../../validation/announce.js";
 import { historyAddressSchema, orderIdSchema } from "../../validation/address.js";
 import { makeRateLimiter, loadApiKeys, loadTrustedProxies } from "../middleware/ratelimit.js";
 import { requireRole, loadOperatorKeys } from "../middleware/auth.js";
+import { originValidationMiddleware, loadAllowedOrigins, loadOriginStrictMode } from "../middleware/origin-validation.js";
 import type { AbuseDetector } from "../middleware/abuse-detection.js";
 import { validationError, orderValidationError, notFoundError, invalidCursorError } from "../errors.js";
 
@@ -66,6 +67,17 @@ export function ordersRoutes(orders: OrderService, log?: Logger, abuseDetector?:
   const apiKeys = loadApiKeys();
   const trustedProxies = loadTrustedProxies();
   const operatorKeys = loadOperatorKeys();
+  const allowedOrigins = loadAllowedOrigins();
+  const originStrict = loadOriginStrictMode();
+
+  // Origin validation for browser-facing mutation route /orders/announce.
+  // Service-token routes (src-locked, dst-locked) require bearer auth and are
+  // not subject to origin checks — origin validation is independent of auth.
+  const announceOriginValidation = originValidationMiddleware({
+    allowedOrigins,
+    strictMode: originStrict,
+    log,
+  });
 
   // 20 announces per IP per minute — rate is intentionally conservative so
   // that legitimate resolvers are not impacted during normal operations.
@@ -79,7 +91,7 @@ export function ordersRoutes(orders: OrderService, log?: Logger, abuseDetector?:
     abuseDetector
   });
 
-  router.post("/orders/announce", announceRateLimit, async (req, res, next) => {
+  router.post("/orders/announce", announceOriginValidation, announceRateLimit, async (req, res, next) => {
     try {
       const parsed = announceSchema.parse(req.body);
       const order = await orders.announce(parsed);
