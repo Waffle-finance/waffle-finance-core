@@ -4,6 +4,7 @@ import type { Logger } from "pino";
 import type { SecretService } from "../../services/secret-service.js";
 import { SecretRevealError } from "../../services/secret-errors.js";
 import { makeRateLimiter, loadApiKeys, loadTrustedProxies } from "../middleware/ratelimit.js";
+import { originValidationMiddleware, loadAllowedOrigins, loadOriginStrictMode } from "../middleware/origin-validation.js";
 import type { AbuseDetector } from "../middleware/abuse-detection.js";
 import { validationError, notRevealedError } from "../errors.js";
 import { setOrderId } from "../../request-context.js";
@@ -13,6 +14,15 @@ export function secretsRoutes(secrets: SecretService, log?: Logger, abuseDetecto
 
   const apiKeys = loadApiKeys();
   const trustedProxies = loadTrustedProxies();
+  const allowedOrigins = loadAllowedOrigins();
+  const originStrict = loadOriginStrictMode();
+
+  // Origin validation for browser-facing mutation route /secrets/reveal.
+  const revealOriginValidation = originValidationMiddleware({
+    allowedOrigins,
+    strictMode: originStrict,
+    log,
+  });
 
   // Secret reveal is high-value: stricter window (5 reveals per IP per minute).
   // Resolvers presenting a valid API key bypass this limit entirely.
@@ -52,6 +62,7 @@ export function secretsRoutes(secrets: SecretService, log?: Logger, abuseDetecto
     txHash: z.string().min(1).max(132, "txHash must be at most 132 characters"),
   });
 
+  router.post("/secrets/reveal", revealOriginValidation, revealRateLimit, async (req, res, next) => {
   router.post("/secrets/reveal", LIMITS.secretReveal, revealRateLimit, async (req, res, next) => {
     try {
       const body = revealSchema.parse(req.body);
