@@ -10,6 +10,7 @@ import {
   type SorobanRecoveryMarker
 } from "../persistence/orders-repo.js";
 import { canTransition, isTerminal } from "../state-machine/order-machine.js";
+import { utcNowSeconds } from "../persistence/utc-now.js";
 import {
   ordersTotal,
   orderLifecycleTransitions,
@@ -526,12 +527,12 @@ export class OrderService {
     return this.repo.getLastProcessedBlock(chain);
   }
 
-  async getChainCursor(chain: Chain): Promise<number> {
-    return this.repo.getChainCursor(chain);
+  async getChainCursor(chain: Chain, source = ""): Promise<number> {
+    return this.repo.getChainCursor(chain, source);
   }
 
-  async setChainCursor(chain: Chain, position: number): Promise<void> {
-    return this.repo.setChainCursor(chain, position);
+  async setChainCursor(chain: Chain, position: number, source = ""): Promise<void> {
+    return this.repo.setChainCursor(chain, position, source);
   }
 
   async advanceOrderLedgerCursor(
@@ -546,7 +547,7 @@ export class OrderService {
   }
 
   async getReconciliationCursorState(limit = 200): Promise<{
-    chainCursors: Array<{ chain: Chain; position: number; updatedAt: number }>;
+    chainCursors: Array<{ chain: Chain; source: string; position: number; updatedAt: number }>;
     orderCursors: Array<{
       publicId: string;
       status: string;
@@ -617,7 +618,7 @@ export class OrderService {
    * Returns the number of orders successfully transitioned to `expired`.
    */
   async expireStaleOrders(nowSeconds?: number): Promise<number> {
-    const now = nowSeconds ?? Math.floor(Date.now() / 1000);
+    const now = nowSeconds ?? utcNowSeconds();
     const candidates = await this.repo.findExpiredCandidates(now);
     let count = 0;
     for (const order of candidates) {

@@ -1,6 +1,6 @@
 import { loadConfig, logSolanaStatus } from './config.js';
 import { getLogger } from './logger.js';
-import { openDatabase } from './persistence/db.js';
+import { openDatabase, MigrationValidationError } from './persistence/db.js';
 import { OrdersRepository } from './persistence/orders-repo.js';
 import { OrderService } from './services/order-service.js';
 import { QuoteService } from './services/quote-service.js';
@@ -26,6 +26,7 @@ import {
   expiryScanLastRun,
   coordinatorDependencyHealth,
 } from './metrics.js';
+import { utcNowSeconds } from './persistence/utc-now.js';
 import type { CoordinatorConfig } from './config.js';
 import { AuditRepository } from './audit/audit-repo.js';
 import { buildSystemAuditEntry } from './audit/audit-log.js';
@@ -135,12 +136,8 @@ async function main(): Promise<void> {
     maxDelayMs: 30_000,
     jitterMs: 300,
     shouldRetry: err => {
-      const msg = err instanceof Error ? err.message : String(err);
-      if (msg.includes('Schema validation failed')) return false;
-      if (msg.includes('Database schema is behind')) return false;
-      if (msg.includes('Database schema is ahead')) return false;
-      if (msg.includes('Schema version mismatch')) return false;
-      if (msg.includes('Migration history is out of order')) return false;
+      // MigrationValidationError is always fatal — never retry schema mismatches.
+      if (err instanceof MigrationValidationError) return false;
       return true;
     },
     onRetry: ({ attempt, maxAttempts, delayMs, err }) => {
@@ -155,15 +152,9 @@ async function main(): Promise<void> {
       );
     },
   }).catch((err): never => {
-    const msg = err instanceof Error ? err.message : String(err);
-    if (
-      msg.includes('Schema validation failed') ||
-      msg.includes('Database schema is') ||
-      msg.includes('Schema version mismatch') ||
-      msg.includes('Migration history is out of order')
-    ) {
+    if (err instanceof MigrationValidationError) {
       log.error(
-        { err },
+        { err, engine: err.detail?.engine, code: err.code },
         'FATAL: database schema mismatch — run migrations before starting the coordinator'
       );
     } else {
@@ -276,7 +267,7 @@ async function main(): Promise<void> {
       // depend on coordinator_expiry_scan_runs_total continue to work.
       expiryScanRuns.inc({ result: 'success' });
       ordersExpiredTotal.inc(expiredCount);
-      expiryScanLastRun.set(Math.floor(Date.now() / 1000));
+      expiryScanLastRun.set(utcNowSeconds());
       if (expiredCount > 0) {
         log.info({ expiredCount }, 'expiry_scan: marked orders expired by timelock');
       }

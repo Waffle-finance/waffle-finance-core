@@ -125,7 +125,7 @@ export class Reconciler {
    * large to fully cover, which we log as a warning).
    */
   private async computeEthFromBlock(latest: bigint): Promise<bigint> {
-    const chainCursor = await this.orders.getChainCursor("ethereum");
+    const chainCursor = await this.orders.getChainCursor("ethereum", this.cfg.ethereum.htlcEscrow);
     const minOrderCursor = await this.orders.getMinActiveOrderCursor("ethereum");
 
     let cursor = chainCursor;
@@ -158,7 +158,7 @@ export class Reconciler {
   }
 
   private async computeSorobanFromLedger(latestSeq: number): Promise<number> {
-    const chainCursor = await this.orders.getChainCursor("stellar");
+    const chainCursor = await this.orders.getChainCursor("stellar", this.cfg.soroban.htlcContract);
     const minOrderCursor = await this.orders.getMinActiveOrderCursor("stellar");
 
     let cursor = chainCursor;
@@ -189,7 +189,7 @@ export class Reconciler {
   }
 
   private async computeSolanaFromSlot(tipSlot: number): Promise<number> {
-    const chainCursor = await this.orders.getChainCursor("solana");
+    const chainCursor = await this.orders.getChainCursor("solana", this.cfg.solana.programId);
     const minOrderCursor = await this.orders.getMinActiveOrderCursor("solana");
 
     let cursor = chainCursor;
@@ -261,7 +261,7 @@ export class Reconciler {
     replayed += await this.replayEthRefunded(refundedLogs);
 
     // Persist cursor so the next run knows where we got to.
-    await this.orders.setChainCursor("ethereum", Number(latest));
+    await this.orders.setChainCursor("ethereum", Number(latest), this.cfg.ethereum.htlcEscrow);
     return replayed;
   }
 
@@ -501,7 +501,7 @@ export class Reconciler {
         if (events.events.length < 200) break;
       } while (cursor);
 
-      await this.orders.setChainCursor("stellar", latest.sequence);
+      await this.orders.setChainCursor("stellar", latest.sequence, this.cfg.soroban.htlcContract);
     } catch (err) {
       this.log.warn({ err }, "reconciler: Soroban fetch failed");
     }
@@ -712,7 +712,7 @@ export class Reconciler {
         }
       }
 
-      await this.orders.setChainCursor("solana", slot);
+      await this.orders.setChainCursor("solana", slot, this.cfg.solana.programId);
     } catch (err) {
       this.log.warn({ err }, "reconciler: Solana fetch failed");
     }

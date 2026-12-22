@@ -144,17 +144,28 @@ CREATE INDEX IF NOT EXISTS idx_audit_log_created_at
     ON audit_log (created_at DESC);
 
 -- ── Chain cursors ─────────────────────────────────────────────────────────────
--- Tracks the last fully-processed block/ledger/slot per chain so the reconciler
--- can compute the exact gap between "last seen" and "current tip" after a restart.
+-- Tracks the last fully-processed block/ledger/slot per (chain, source) pair
+-- so the reconciler can compute the exact gap between "last seen" and "current
+-- tip" after a restart.  Each event source (contract address / program ID /
+-- contract ID) on a chain owns its own checkpoint; ingestion is idempotent per
+-- (chain, source) because advancing a cursor to a position <= the stored value
+-- is a no-op.
+--
 -- `position` uses the native unit for each chain:
 --   ethereum → block number
 --   stellar  → ledger sequence number
 --   solana   → slot number
--- A missing row means the reconciler has never run for that chain.
+-- `source` identifies the event source on that chain:
+--   ethereum  -> HTLC escrow contract address (0x-prefixed)
+--   stellar   -> Soroban HTLC contract ID
+--   solana    -> HTLC program ID (base-58 public key)
+-- A missing row means the reconciler has never run for that (chain, source).
 CREATE TABLE IF NOT EXISTS chain_cursors (
-    chain       TEXT    PRIMARY KEY CHECK (chain IN ('ethereum', 'stellar', 'solana')),
+    chain       TEXT    NOT NULL CHECK (chain IN ('ethereum', 'stellar', 'solana')),
+    source      TEXT    NOT NULL DEFAULT '',
     position    INTEGER NOT NULL DEFAULT 0,
-    updated_at  INTEGER NOT NULL DEFAULT (CAST(strftime('%s','now') AS INTEGER))
+    updated_at  INTEGER NOT NULL DEFAULT (CAST(strftime('%s','now') AS INTEGER)),
+    PRIMARY KEY (chain, source)
 );
 
 -- ── Soroban listener checkpoints ──────────────────────────────────────────────
