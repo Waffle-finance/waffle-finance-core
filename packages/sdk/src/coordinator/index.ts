@@ -14,6 +14,8 @@ export type {
   CoordinatorChainLeg,
   CoordinatorSecretBlock,
   CoordinatorOrder,
+  CoordinatorRecoveryLeg,
+  CoordinatorOrderRecoveryContext,
   CoordinatorHistoryResponse,
   CoordinatorOffsetPagination,
   CoordinatorCursorPagination,
@@ -33,6 +35,7 @@ export {
   CoordinatorApiError,
   CoordinatorParseError,
   CoordinatorNetworkError,
+  CoordinatorTimeoutError,
   CoordinatorValidationError,
 } from "./errors.js";
 

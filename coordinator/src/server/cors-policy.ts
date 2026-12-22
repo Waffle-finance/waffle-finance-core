@@ -148,7 +148,11 @@ export function buildCorsOptions(
     const delegate: CorsOptionsDelegate = (req: Request, callback) => {
       const origin = req.headers["origin"];
       if (!origin || isLocalhostOrigin(origin)) {
-        callback(null, { origin: origin ?? false, credentials: true });
+        callback(null, {
+          origin: origin ?? false,
+          credentials: true,
+          exposedHeaders: ["ETag"],
+        });
       } else {
         callback(null, { origin: false, credentials: false });
       }
@@ -166,6 +170,7 @@ export function buildCorsOptions(
     origin: origins,
     credentials: true,
     methods: ["GET", "HEAD", "POST", "PUT", "DELETE", "OPTIONS"],
+    exposedHeaders: ["ETag"],
   };
 }
 

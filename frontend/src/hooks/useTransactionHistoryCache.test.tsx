@@ -43,8 +43,19 @@ function writeWalletCache(
 function responseWith(transactions: Transaction[]): Response {
   return {
     ok: true,
+    status: 200,
+    headers: new Headers(),
     json: async () => ({ transactions }),
   } as Response;
+}
+
+function notModifiedResponse(): Response {
+  return {
+    ok: false,
+    status: 304,
+    headers: new Headers(),
+    json: vi.fn(),
+  } as unknown as Response;
 }
 
 describe('useTransactionHistoryCache', () => {
@@ -96,6 +107,37 @@ describe('useTransactionHistoryCache', () => {
       expect(result.current.transactions.map((tx) => tx.id)).toEqual(['remote']);
     });
     expect(result.current.isRefreshing).toBe(false);
+  });
+
+  test('revalidates stale history and retains cached rows on 304', async () => {
+    const cached = makeTransaction('cached');
+    const response = notModifiedResponse();
+    const fetcher = vi.fn(async () => response);
+    writeWalletCache('0xabc', undefined, now - 10_000, [cached]);
+    const walletKey = getTransactionHistoryCacheKey('0xabc', undefined);
+    const stored = JSON.parse(localStorage.getItem(walletKey) ?? '{}') as {
+      fetchedAt: number;
+      transactions: Transaction[];
+    };
+    localStorage.setItem(walletKey, JSON.stringify({ ...stored, etag: '"history-v1"' }));
+
+    const { result } = renderHook(() =>
+      useTransactionHistoryCache({
+        ethAddress: '0xabc',
+        apiBase: 'https://coordinator.example',
+        staleMs: 1_000,
+        fetcher: fetcher as unknown as typeof fetch,
+      }),
+    );
+
+    await waitFor(() => {
+      expect(result.current.isRefreshing).toBe(false);
+      expect(result.current.isStale).toBe(false);
+    });
+    expect(result.current.transactions.map((tx) => tx.id)).toEqual(['cached']);
+    const [, init] = fetcher.mock.calls[0]!;
+    expect((init.headers as Record<string, string>)['If-None-Match']).toBe('"history-v1"');
+    expect(response.json).not.toHaveBeenCalled();
   });
 
   test('skips coordinator fetches while wallet cache is still fresh', async () => {

@@ -139,6 +139,24 @@ Returns the serialized order including:
 
 ---
 
+# Retrieve Order Recovery Context
+
+**GET**
+
+```
+/api/orders/{id}/recovery-context
+```
+
+Returns a stable, allowlisted snapshot for recovery screens. The response
+contains the public order ID, direction, lifecycle status, refundability,
+hashlock, source and destination chain references, secret-revealed status and
+reveal transaction, resolver, and creation/update timestamps. It excludes the
+secret preimage, request metadata, and persistence-only fields. Missing orders
+return the same `404 not_found` response as `GET /api/orders/{id}`. The endpoint
+supports ETag revalidation.
+
+---
+
 # Retrieve Order History
 
 **GET**
@@ -424,6 +442,8 @@ All error responses follow a consistent structure.
 | 400 | order_validation_error | Business validation failed |
 | 404 | not_found | Resource not found |
 | 404 | not_revealed | Secret not yet available |
+| 504 | request_timeout | A read exceeded its handler deadline; retry if appropriate |
+| 504 | mutation_outcome_unknown | A mutation may have committed; reconcile state before retrying |
 | 500 | internal_error | Unexpected server error |
 
 Secret reveal failures may also include:
@@ -437,6 +457,41 @@ Secret reveal failures may also include:
 ```
 
 Applications should use the `retryable` field to determine whether an operation should be retried.
+
+---
+
+# Request deadlines and timed-out mutations
+
+JSON reads have an 8-second handler deadline and mutations have a 15-second
+handler deadline by default. Deployments may set `COORDINATOR_READ_TIMEOUT_MS`
+(1–15,000 ms) and `COORDINATOR_MUTATION_TIMEOUT_MS` (1–20,000 ms). Node also
+limits request headers to 10 seconds, request-body receipt to 30 seconds,
+keep-alive idle time to 5 seconds, and socket inactivity to 60 seconds.
+SSE and the streaming audit export are exempt from the handler deadline.
+On shutdown, the coordinator drains connections for up to 25 seconds, then
+closes remaining sockets; a mutation interrupted during that forced close also
+has an unknown outcome.
+
+The SDK client defaults to a 60-second deadline, above the coordinator's
+maximum request-body and handler budgets. A shorter client timeout or a lost
+connection during a mutation does **not** prove that the mutation failed:
+database work is not cancelled after its commit outcome becomes ambiguous.
+The server aborts a request-scoped signal on deadline or client disconnect,
+but the current persistence adapters do not support safe query cancellation.
+The server responds with HTTP 504 and `error: "mutation_outcome_unknown"` when
+its mutation handler deadline expires; the SDK exposes this via
+`CoordinatorApiError.operationOutcomeUnknown`. A client-side deadline raises
+`CoordinatorTimeoutError`, whose `operationOutcomeUnknown` flag is true for
+mutations.
+
+Before retrying a timed-out mutation, reconcile against current state:
+
+- For an announce, derive its public ID from the submitted hashlock
+  (`wf_` plus the lowercase hashlock) and fetch that order.
+- For lock or secret mutations, fetch the order (and the secret endpoint when
+  applicable) and compare its state/transaction hash with the intended change.
+- Retry only after confirming the mutation did not take effect; a duplicate
+  announce or concurrent lock may otherwise return a conflict.
 
 ---
 
@@ -462,6 +517,7 @@ Applications should use the `retryable` field to determine whether an operation 
 | `invalid_cursor` | Invalid or expired pagination cursor | Restart pagination without the cursor. |
 | HTTP 429 | Rate limit exceeded | Retry later or configure a trusted resolver API key where appropriate. |
 | HTTP 503 | Coordinator not ready | Wait until the readiness endpoint reports a healthy status. |
+| HTTP 504 / `mutation_outcome_unknown` | Mutation response deadline elapsed | Read current order state before deciding whether to retry. |
 
 ---
 

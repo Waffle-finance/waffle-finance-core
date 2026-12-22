@@ -33,10 +33,15 @@ import { AuditExporter } from "../audit/audit-exporter.js";
 import { assertRouteAuthorizationCoverage } from "./authorization-policy.js";
 import { requireJsonContentType, rejectMalformedJson } from "./middleware/content-type.js";
 import { makeCorsMiddlewares } from "./cors-policy.js";
+import {
+  requestTimeoutMiddleware,
+  type RequestTimeoutBudgets,
+} from "./middleware/request-timeout.js";
 
 export interface AppDeps {
   log: Logger;
   corsOrigin: string;
+  requestTimeouts?: RequestTimeoutBudgets;
   orders: OrderService;
   secrets: SecretService;
   quotes: QuoteService;
@@ -90,6 +95,7 @@ export function createApp(deps: AppDeps): Express {
   // API versioning middleware — extracts version from Accept header and attaches
   // to req.apiVersion for downstream handlers to use in response shaping.
   app.use(apiVersionMiddleware());
+  app.use(requestTimeoutMiddleware(deps.requestTimeouts));
 
   app.use(
     pinoHttp({
@@ -250,7 +256,11 @@ export function createApp(deps: AppDeps): Express {
 
       const isSafe = err instanceof SecretRevealError;
       const safeErr = isSafe ? err : sanitizeForLog(err);
-      
+      if (res.headersSent) {
+        deps.log.warn({ err: safeErr }, "request failed after its response was sent");
+        return;
+      }
+
       deps.log.error({ err: safeErr }, "unhandled error");
       res.status(500).json({ error: "internal_error", message: safeErr.message });
     }

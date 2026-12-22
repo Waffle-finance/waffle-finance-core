@@ -363,6 +363,7 @@ export {
   CoordinatorApiError,
   CoordinatorParseError,
   CoordinatorNetworkError,
+  CoordinatorTimeoutError,
   CoordinatorValidationError,
 } from "./coordinator/index.js";
 export type {
@@ -371,6 +372,8 @@ export type {
   CoordinatorChainLeg,
   CoordinatorSecretBlock,
   CoordinatorOrder,
+  CoordinatorRecoveryLeg,
+  CoordinatorOrderRecoveryContext,
   CoordinatorHistoryResponse,
   CoordinatorOffsetPagination,
   CoordinatorCursorPagination,
