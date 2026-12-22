@@ -5,6 +5,14 @@ import {
   InMemoryRepositoryTransaction,
   type RepositoryTransaction,
 } from "./transaction-contract.js";
+import {
+  decodeOrderHistoryCursor,
+  encodeOrderHistoryCursor,
+  InvalidCursorError,
+  type OrderHistoryCursorFilterContext,
+} from "./pagination-cursor.js";
+
+export { InvalidCursorError, type OrderHistoryCursorFilterContext };
 
 type DatabaseT = Database;
 type Statement = ReturnType<DatabaseT["prepare"]>;
@@ -582,11 +590,22 @@ export class OrdersRepository {
    * Find orders by address using cursor-based pagination.
    * More efficient and consistent than offset pagination for large datasets.
    */
-  async findByAddressWithCursor(addr: string, limit = 50, cursor?: string): Promise<OrderHistoryResult> {
+  async findByAddressWithCursor(
+    addr: string,
+    limit = 50,
+    cursor?: string,
+    context?: OrderHistoryCursorFilterContext,
+  ): Promise<OrderHistoryResult> {
     // Treat empty-string cursor as invalid — callers must pass undefined for "no cursor"
     if (cursor !== undefined && cursor === '') {
-      throw new Error('Invalid cursor: empty string is not a valid cursor');
+      throw new InvalidCursorError('empty', 'Invalid cursor: empty string is not a valid cursor');
     }
+
+    const cursorContext = {
+      scope: 'orders_history' as const,
+      address: addr,
+      ...context,
+    };
 
     // Fetch one extra row to cheaply detect whether a next page exists
     const fetchLimit = limit + 1;
@@ -602,8 +621,8 @@ export class OrdersRepository {
       `);
       rows = await this.all<OrderDbRow>(firstPageStmt, { addr, limit: fetchLimit });
     } else {
-      // Subsequent pages - use cursor
-      const cursorInfo = this.decodeCursor(cursor);
+      // Subsequent pages - verify cursor version and query context before querying
+      const cursorInfo = decodeOrderHistoryCursor(cursor, cursorContext);
       rows = await this.all<OrderDbRow>(this.byAddressCursor, {
         addr,
         limit: fetchLimit,
@@ -622,49 +641,17 @@ export class OrdersRepository {
     if (hasMore) {
       const lastOrder = orders[orders.length - 1];
       if (lastOrder) {
-        nextCursor = this.encodeCursor({
-          createdAt: lastOrder.createdAt,
-          id: lastOrder.id
-        });
+        nextCursor = encodeOrderHistoryCursor(
+          {
+            createdAt: lastOrder.createdAt,
+            id: lastOrder.id
+          },
+          cursorContext,
+        );
       }
     }
 
     return { orders, nextCursor };
-  }
-
-  /**
-   * Encode cursor information as a base64url string.
-   * Format: base64url(JSON.stringify({createdAt, id}))
-   */
-  private encodeCursor(cursor: CursorInfo): string {
-    const json = JSON.stringify(cursor);
-    return Buffer.from(json, 'utf8')
-      .toString('base64')
-      .replace(/\+/g, '-')
-      .replace(/\//g, '_')
-      .replace(/=/g, '');
-  }
-
-  /**
-   * Decode cursor string back to cursor information.
-   * Validates the cursor format and throws if invalid.
-   */
-  private decodeCursor(cursor: string): CursorInfo {
-    try {
-      // Add padding back and convert base64url to base64
-      const padded = cursor + '==='.slice((cursor.length + 3) % 4);
-      const base64 = padded.replace(/-/g, '+').replace(/_/g, '/');
-      const json = Buffer.from(base64, 'base64').toString('utf8');
-      const parsed = JSON.parse(json);
-      
-      if (typeof parsed.createdAt !== 'number' || typeof parsed.id !== 'number') {
-        throw new Error('Invalid cursor format: missing or invalid createdAt/id');
-      }
-      
-      return parsed;
-    } catch (error) {
-      throw new Error(`Invalid cursor: ${error instanceof Error ? error.message : 'Unknown error'}`);
-    }
   }
 
   /**

@@ -13,6 +13,7 @@ import { sanitizeAuditPayload } from '../utils/sanitize-for-log.js';
 
 import type { Database } from '../persistence/db.js';
 import { AUDIT_SCHEMA_VERSION, type AuditEntry, type AuditEntryInput } from './audit-log.js';
+import { PAGINATION_POLICY } from '../validation/pagination.js';
 
 // ─── Internal DB row shape ────────────────────────────────────────────────────
 
@@ -195,7 +196,10 @@ export class AuditRepository {
     if (opts.limit !== undefined && opts.limit <= 0) {
       throw new RangeError(`AuditRepository.query: limit must be a positive integer, got ${opts.limit}`);
     }
-    const limit = Math.min(opts.limit ?? 100, 1000);
+    const limit = Math.min(
+      opts.limit ?? PAGINATION_POLICY.auditQuery.defaultSize,
+      PAGINATION_POLICY.auditQuery.maxSize,
+    );
     const fetchLimit = limit + 1; // fetch one extra to detect hasMore
 
     // Build WHERE clauses
@@ -285,7 +289,11 @@ export class AuditRepository {
    * Return the most recent N entries (tail of the log).
    * Useful for live monitoring and health-check endpoints.
    */
-  async tail(n = 50): Promise<AuditEntry[]> {
+  async tail(n: number = PAGINATION_POLICY.auditTail.defaultSize): Promise<AuditEntry[]> {
+    if (!Number.isSafeInteger(n) || n <= 0) {
+      throw new RangeError(`AuditRepository.tail: n must be a positive integer, got ${n}`);
+    }
+    const bounded = Math.min(n, PAGINATION_POLICY.auditTail.maxSize);
     const rows = await stmtAll<AuditDbRow>(
       this.db.prepare(`
         SELECT id, schema_version, event_type, order_id, request_id, payload_json, created_at
@@ -293,7 +301,7 @@ export class AuditRepository {
         ORDER BY id DESC
         LIMIT ?
       `),
-      n,
+      bounded,
     );
     // Return in ascending order so callers always see oldest-first
     return rows.map(rowToEntry).reverse();

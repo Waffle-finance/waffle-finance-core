@@ -9,6 +9,7 @@ import { openDatabase } from "../src/persistence/db.js";
 import { OrderService } from "../src/services/order-service.js";
 import { OrdersRepository } from "../src/persistence/orders-repo.js";
 import { ordersRoutes } from "../src/server/routes/orders.js";
+import { encodeOrderHistoryCursor } from "../src/persistence/pagination-cursor.js";
 import type { AnnounceInput } from "../src/validation/announce.js";
 
 async function freshDb() {
@@ -65,8 +66,11 @@ describe("Cursor Pagination API", () => {
   });
 
   describe("GET /orders/history", () => {
-    it.each(["12junk", "1.5", "NaN"])("rejects malformed cursor page size %s deterministically", async limit => {
-      const cursor = Buffer.from(JSON.stringify({ createdAt: Date.now() + 86400000, id: 999999 })).toString("base64url");
+    it.each(["12junk", "1.5", "NaN", "0", "-5", "201", ""])("rejects invalid cursor page size %j deterministically", async limit => {
+      const cursor = encodeOrderHistoryCursor(
+        { createdAt: Date.now() + 86400000, id: 999999 },
+        { scope: "orders_history", address: VALID_ETH_ADDR },
+      );
       const query = { address: VALID_ETH_ADDR, cursor, limit };
       const first = await request(app).get("/api/orders/history").query(query).expect(400);
       const repeated = await request(app).get("/api/orders/history").query(query).expect(400);
@@ -76,14 +80,15 @@ describe("Cursor Pagination API", () => {
     });
 
     it.each([
-      ["zero", "0", 1],
-      ["negative", "-5", 1],
       ["default", undefined, 50],
+      ["minimum", "1", 1],
       ["maximum", "200", 200],
-      ["over maximum", "201", 200],
     ])("keeps cursor continuation stable for %s page size", async (_name, requested, effective) => {
       await createTestOrders(service, 205, VALID_ETH_ADDR);
-      const cursor = Buffer.from(JSON.stringify({ createdAt: Date.now() + 86400000, id: 999999 })).toString("base64url");
+      const cursor = encodeOrderHistoryCursor(
+        { createdAt: Date.now() + 86400000, id: 999999 },
+        { scope: "orders_history", address: VALID_ETH_ADDR },
+      );
       const query = { address: VALID_ETH_ADDR, cursor };
       const baseline = await request(app).get("/api/orders/history").query({ ...query, limit: effective }).expect(200);
       const response = await request(app).get("/api/orders/history")
@@ -145,7 +150,10 @@ describe("Cursor Pagination API", () => {
         .query({ 
           address: VALID_ETH_ADDR,
           limit: 3,
-          cursor: cursorResult.nextCursor || 'eyJjcmVhdGVkQXQiOjE3MDAwMDAwMDAsImlkIjoxfQ' // Use valid cursor
+          cursor: cursorResult.nextCursor || encodeOrderHistoryCursor(
+            { createdAt: 1700000000, id: 1 },
+            { scope: "orders_history", address: VALID_ETH_ADDR },
+          )
         })
         .expect(200);
 
@@ -190,11 +198,10 @@ describe("Cursor Pagination API", () => {
       // mode (pass any valid cursor OR use the first-page approach via service) should
       // also return nextCursor: null. Hit the route with cursor mode by passing an empty
       // first-page cursor workaround: encode a future cursor so all 3 orders are returned.
-      const futureCursor = Buffer.from(JSON.stringify({ createdAt: Date.now() + 86400000, id: 999999 }), 'utf8')
-        .toString('base64')
-        .replace(/\+/g, '-')
-        .replace(/\//g, '_')
-        .replace(/=/g, '');
+      const futureCursor = encodeOrderHistoryCursor(
+        { createdAt: Date.now() + 86400000, id: 999999 },
+        { scope: "orders_history", address: VALID_ETH_ADDR },
+      );
 
       const response = await request(app)
         .get("/api/orders/history")
@@ -249,6 +256,26 @@ describe("Cursor Pagination API", () => {
       });
     });
 
+    it("returns clear invalid_cursor error when cursor is reused for a different address", async () => {
+      await createTestOrders(service, 3, VALID_ETH_ADDR);
+      const firstPage = await service.historyWithCursor(VALID_ETH_ADDR, 2);
+      expect(firstPage.nextCursor).toBeTruthy();
+
+      const otherAddress = "0xDeaDbeefdEAdbeefdEadbEEFdeadbeEFdEaDbeeF";
+      const response = await request(app)
+        .get("/api/orders/history")
+        .query({
+          address: otherAddress,
+          cursor: firstPage.nextCursor!,
+        })
+        .expect(400);
+
+      expect(response.body).toEqual({
+        error: "invalid_cursor",
+        message: "Cursor does not match the current query filters or ordering",
+      });
+    });
+
     it("rejects a malformed limit value instead of silently coercing it", async () => {
       const response = await request(app)
         .get("/api/orders/history")
@@ -298,18 +325,17 @@ describe("Cursor Pagination API", () => {
       expect(response.body.details).toBeDefined();
     });
 
-    it("enforces maximum limit", async () => {
-      await createTestOrders(service, 250, VALID_ETH_ADDR);
-
+    it("enforces maximum limit by rejecting over-limit requests", async () => {
       const response = await request(app)
         .get("/api/orders/history")
         .query({ 
           address: VALID_ETH_ADDR,
           limit: 500 // Above maximum
         })
-        .expect(200);
+        .expect(400);
 
-      expect(response.body.pagination.limit).toBe(200); // Capped at maximum
+      expect(response.body.error).toBe("validation_error");
+      expect(response.body.message).toContain("200");
     });
 
     it("handles concurrent requests correctly", async () => {

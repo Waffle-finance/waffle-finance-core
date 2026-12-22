@@ -23,9 +23,14 @@ import type {
   SorobanCheckpoint,
   OrderRow,
   OrderHistoryResult,
-  CursorInfo,
   AnnounceOrderInput,
 } from './orders-repo.js';
+import {
+  decodeOrderHistoryCursor,
+  encodeOrderHistoryCursor,
+  InvalidCursorError,
+  type OrderHistoryCursorFilterContext,
+} from './pagination-cursor.js';
 
 // ── Row helper ────────────────────────────────────────────────────────────────
 
@@ -71,32 +76,6 @@ function orderIdFromHashlock(hashlock: string): string {
     throw new Error('hashlock must be 0x + 64 hex chars');
   }
   return `wf_${hashlock.toLowerCase()}`;
-}
-
-// ── Cursor helpers ────────────────────────────────────────────────────────────
-
-function encodeCursor(cursor: CursorInfo): string {
-  const json = JSON.stringify(cursor);
-  return Buffer.from(json, 'utf8')
-    .toString('base64')
-    .replace(/\+/g, '-')
-    .replace(/\//g, '_')
-    .replace(/=/g, '');
-}
-
-function decodeCursor(cursor: string): CursorInfo {
-  try {
-    const padded = cursor + '==='.slice((cursor.length + 3) % 4);
-    const base64 = padded.replace(/-/g, '+').replace(/_/g, '/');
-    const json = Buffer.from(base64, 'base64').toString('utf8');
-    const parsed = JSON.parse(json);
-    if (typeof parsed.createdAt !== 'number' || typeof parsed.id !== 'number') {
-      throw new Error('Invalid cursor format: missing or invalid createdAt/id');
-    }
-    return parsed;
-  } catch (error) {
-    throw new Error(`Invalid cursor: ${error instanceof Error ? error.message : 'Unknown error'}`);
-  }
 }
 
 // ── Unix-now helper ───────────────────────────────────────────────────────────
@@ -448,10 +427,17 @@ export class KyselyOrdersRepository {
     addr: string,
     limit = 50,
     cursor?: string,
+    context?: OrderHistoryCursorFilterContext,
   ): Promise<OrderHistoryResult> {
     if (cursor !== undefined && cursor === '') {
-      throw new Error('Invalid cursor: empty string is not a valid cursor');
+      throw new InvalidCursorError('empty', 'Invalid cursor: empty string is not a valid cursor');
     }
+
+    const cursorContext = {
+      scope: 'orders_history' as const,
+      address: addr,
+      ...context,
+    };
 
     const fetchLimit = limit + 1;
     let rows: any[];
@@ -468,7 +454,7 @@ export class KyselyOrdersRepository {
         .limit(fetchLimit)
         .execute();
     } else {
-      const cursorInfo = decodeCursor(cursor);
+      const cursorInfo = decodeOrderHistoryCursor(cursor, cursorContext);
       rows = await this.db
         .selectFrom('orders')
         .selectAll()
@@ -497,7 +483,12 @@ export class KyselyOrdersRepository {
     let nextCursor: string | null = null;
     if (hasMore) {
       const last = orders[orders.length - 1];
-      if (last) nextCursor = encodeCursor({ createdAt: last.createdAt, id: last.id });
+      if (last) {
+        nextCursor = encodeOrderHistoryCursor(
+          { createdAt: last.createdAt, id: last.id },
+          cursorContext,
+        );
+      }
     }
 
     return { orders, nextCursor };

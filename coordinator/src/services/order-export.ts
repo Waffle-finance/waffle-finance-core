@@ -17,6 +17,7 @@
 import type { Logger } from "pino";
 import type { OrdersRepository, OrderRow, Chain, OrderStatus } from "../persistence/orders-repo.js";
 import type { AuditRepository, AuditEntry } from "../audit/audit-repo.js";
+import { PAGINATION_POLICY } from "../validation/pagination.js";
 
 /**
  * Order lifecycle export: a complete, time-ordered view of an order's
@@ -207,7 +208,10 @@ export class OrderExportService {
    * @returns Bulk export result with order lifecycles and metadata
    */
   async exportOrders(filters: OrderExportFilters): Promise<OrderExportResult> {
-    const limit = Math.min(filters.limit ?? 100, 1000);
+    const limit = Math.min(
+      Math.max(filters.limit ?? PAGINATION_POLICY.orderExport.defaultSize, 1),
+      PAGINATION_POLICY.orderExport.maxSize,
+    );
     const orders = await this.findOrdersByFilters(filters, limit);
 
     const lifecycles = await Promise.all(
@@ -325,8 +329,9 @@ export class OrderExportService {
 
     // Multiple order IDs filter
     if (filters.orderIds && filters.orderIds.length > 0) {
+      const boundedIds = filters.orderIds.slice(0, limit);
       const orders = await Promise.all(
-        filters.orderIds.map((id) => this.ordersRepo.findByPublicId(id))
+        boundedIds.map((id) => this.ordersRepo.findByPublicId(id))
       );
       return orders.filter((o): o is OrderRow => o !== null);
     }

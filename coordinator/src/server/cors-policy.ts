@@ -103,6 +103,16 @@ function isLocalhostOrigin(origin: string): boolean {
 
 // ── Core policy builder ───────────────────────────────────────────────────────
 
+/** Response headers exposed to cross-origin browser consumers for API lifecycle visibility. */
+export const API_LIFECYCLE_EXPOSED_HEADERS = [
+  "Deprecation",
+  "Sunset",
+  "Link",
+  "X-API-Version",
+  "X-Api-Deprecated",
+  "X-Api-Warning",
+] as const;
+
 /**
  * Build CORS options for a given route group and configuration.
  *
@@ -121,6 +131,7 @@ export function buildCorsOptions(
   const isWildcard = corsOrigin.trim() === "*";
   const isProduction = nodeEnv === "production";
   const origins = isWildcard ? [] : parseOriginList(corsOrigin);
+  const exposedHeaders = [...API_LIFECYCLE_EXPOSED_HEADERS];
 
   if (group === "public") {
     // Public endpoints (health probes, quotes): credentials are never needed.
@@ -129,6 +140,7 @@ export function buildCorsOptions(
       origin: isWildcard ? true : origins,
       credentials: false,
       methods: ["GET", "HEAD", "OPTIONS"],
+      exposedHeaders,
     };
   }
 
@@ -141,6 +153,7 @@ export function buildCorsOptions(
       return {
         origin: false,
         credentials: false,
+        exposedHeaders,
       };
     }
     // Development: allow localhost origins with credentials so local frontends
@@ -148,9 +161,9 @@ export function buildCorsOptions(
     const delegate: CorsOptionsDelegate = (req: Request, callback) => {
       const origin = req.headers["origin"];
       if (!origin || isLocalhostOrigin(origin)) {
-        callback(null, { origin: origin ?? false, credentials: true });
+        callback(null, { origin: origin ?? false, credentials: true, exposedHeaders });
       } else {
-        callback(null, { origin: false, credentials: false });
+        callback(null, { origin: false, credentials: false, exposedHeaders });
       }
     };
     return delegate;
@@ -158,7 +171,7 @@ export function buildCorsOptions(
 
   if (origins.length === 0) {
     // Empty allowlist: same-origin only.
-    return { origin: false, credentials: false };
+    return { origin: false, credentials: false, exposedHeaders };
   }
 
   // Explicit allowlist: reflect allowed origins with credentials.
@@ -166,6 +179,7 @@ export function buildCorsOptions(
     origin: origins,
     credentials: true,
     methods: ["GET", "HEAD", "POST", "PUT", "DELETE", "OPTIONS"],
+    exposedHeaders,
   };
 }
 

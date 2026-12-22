@@ -222,7 +222,7 @@ export class HistoryClient {
    * Use with caution on addresses with large history. Prefer `getPage` for
    * incremental UI loading.
    *
-   * @param options.limit  Per-page limit (default 50).
+   * @param options.limit  Per-page limit (default 50, max 200).
    */
   async getAll(options: Omit<GetHistoryOptions, "cursor" | "offset">): Promise<HistoryRecord[]> {
     const records: HistoryRecord[] = [];

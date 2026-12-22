@@ -7,6 +7,7 @@ import { performance } from "node:perf_hooks";
 import { openDatabase } from "../src/persistence/db.js";
 import { OrderService } from "../src/services/order-service.js";
 import { OrdersRepository } from "../src/persistence/orders-repo.js";
+import { InvalidCursorError } from "../src/persistence/pagination-cursor.js";
 import type { AnnounceInput } from "../src/validation/announce.js";
 
 async function freshDb() {
@@ -231,6 +232,18 @@ describe("Cursor Pagination Integration", () => {
       await expect(
         service.historyWithCursor(VALID_ETH_ADDR, 10, "invalid-cursor")
       ).rejects.toThrow("Invalid cursor");
+    });
+
+    it("rejects cursor reuse across different addresses", async () => {
+      await createTestOrders(service, 3, VALID_ETH_ADDR);
+      await createTestOrders(service, 3, OTHER_ETH_ADDR, 100);
+
+      const page1 = await service.historyWithCursor(VALID_ETH_ADDR, 2);
+      expect(page1.nextCursor).not.toBeNull();
+
+      await expect(
+        service.historyWithCursor(OTHER_ETH_ADDR, 2, page1.nextCursor!),
+      ).rejects.toThrow(InvalidCursorError);
     });
 
     it("returns empty result for non-existent address", async () => {

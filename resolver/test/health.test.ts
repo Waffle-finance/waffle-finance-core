@@ -60,6 +60,7 @@ describe("resolver health endpoints", () => {
     const body = await res.json();
 
     expect(res.status).toBe(200);
+    expect(body.schemaVersion).toBe(1);
     expect(body.status).toBe("ok");
     expect(body.service).toBe("wafflefinance-resolver");
   });
@@ -71,6 +72,7 @@ describe("resolver health endpoints", () => {
     const body = await res.json();
 
     expect(res.status).toBe(200);
+    expect(body.schemaVersion).toBe(1);
     expect(body.status).toBe("ok");
     expect(body.checks).toEqual(
       expect.arrayContaining([

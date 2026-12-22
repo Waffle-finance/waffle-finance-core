@@ -42,4 +42,52 @@ describe("POST /api/export/orders schema validation", () => {
       .set("Authorization", "Bearer schema-test-key").send({ status: "completed" }).expect(200);
     expect(exportOrders).toHaveBeenCalledWith({ status: "completed" });
   });
+
+  it.each([1, 1000])("accepts boundary limit=%s on POST /api/export/orders", async (limit) => {
+    const { app, exportOrders } = makeApp();
+    await request(app).post("/api/export/orders")
+      .set("Authorization", "Bearer schema-test-key").send({ status: "completed", limit }).expect(200);
+    expect(exportOrders).toHaveBeenCalledWith({ status: "completed", limit });
+  });
+
+  it.each([0, -5, 1001, 1.5, "abc", true, [10]])("rejects invalid limit=%j on POST /api/export/orders before service access", async (limit) => {
+    const { app, exportOrders } = makeApp();
+    const response = await request(app).post("/api/export/orders")
+      .set("Authorization", "Bearer schema-test-key").send({ status: "completed", limit }).expect(400);
+    expect(response.body.error).toBe("validation_error");
+    expect(exportOrders).not.toHaveBeenCalled();
+  });
+
+  it("rejects orderIds exceeding 1000 entries on POST /api/export/orders", async () => {
+    const { app, exportOrders } = makeApp();
+    const orderIds = Array.from({ length: 1001 }, (_, i) => `order-${i}`);
+    const response = await request(app).post("/api/export/orders")
+      .set("Authorization", "Bearer schema-test-key").send({ orderIds }).expect(400);
+    expect(response.body.error).toBe("validation_error");
+    expect(exportOrders).not.toHaveBeenCalled();
+  });
 });
+
+describe("GET /api/orders/export limit validation", () => {
+  it("uses default limit 100 when omitted and accepts boundaries 1 and 1000", async () => {
+    const { app, exportOrders } = makeApp();
+    await request(app).get("/api/orders/export")
+      .set("Authorization", "Bearer schema-test-key").expect(200);
+    await request(app).get("/api/orders/export")
+      .set("Authorization", "Bearer schema-test-key").query({ limit: "1" }).expect(200);
+    await request(app).get("/api/orders/export")
+      .set("Authorization", "Bearer schema-test-key").query({ limit: "1000" }).expect(200);
+    expect(exportOrders).toHaveBeenNthCalledWith(1, expect.objectContaining({ limit: 100 }));
+    expect(exportOrders).toHaveBeenNthCalledWith(2, expect.objectContaining({ limit: 1 }));
+    expect(exportOrders).toHaveBeenNthCalledWith(3, expect.objectContaining({ limit: 1000 }));
+  });
+
+  it.each(["0", "-1", "1001", "2.5", "notanumber", ""])("rejects invalid limit=%j on GET /api/orders/export before service access", async (limit) => {
+    const { app, exportOrders } = makeApp();
+    const response = await request(app).get("/api/orders/export")
+      .set("Authorization", "Bearer schema-test-key").query({ limit }).expect(400);
+    expect(response.body.error).toBe("validation_error");
+    expect(exportOrders).not.toHaveBeenCalled();
+  });
+});
+

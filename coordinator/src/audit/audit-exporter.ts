@@ -20,9 +20,10 @@ import { createHash } from 'node:crypto';
 import type { AuditRepository, AuditCursor, AuditQueryOptions } from './audit-repo.js';
 import type { AuditEntry, AuditEventType } from './audit-log.js';
 import { parseAuditPayload } from './audit-log.js';
+import { PAGINATION_POLICY } from '../validation/pagination.js';
 
-/** Maximum page size the repository accepts (mirrors AuditRepository limit). */
-const MAX_PAGE_SIZE = 1000;
+/** Maximum page size the repository accepts (shared pagination policy). */
+const MAX_PAGE_SIZE = PAGINATION_POLICY.auditExport.maxSize;
 
 // ─── Export options ───────────────────────────────────────────────────────────
 
@@ -104,7 +105,10 @@ export class AuditExporter {
    * console.log(`Replayed ${result.entriesProcessed} entries`);
    */
   async replay(handler: ReplayHandler, opts: ExportOptions = {}): Promise<ExportResult> {
-    const pageSize = Math.min(opts.pageSize ?? 500, MAX_PAGE_SIZE);
+    const pageSize = Math.min(
+      opts.pageSize ?? PAGINATION_POLICY.auditExport.defaultSize,
+      MAX_PAGE_SIZE,
+    );
     let cursor: AuditCursor | undefined = opts.resumeCursor;
     let entriesProcessed = 0;
     let finalCursor: AuditCursor | null = null;

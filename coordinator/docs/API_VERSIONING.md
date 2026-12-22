@@ -33,9 +33,17 @@ Supported versions:
    - New routes
    - **No version bump required** — added to current version
 
-2. **Deprecations** (backward compatible with warning):
-   - Fields marked as deprecated remain in responses for 2 major versions
-   - Response includes `X-Api-Warning` header with deprecation notice
+2. **Deprecations** (backward compatible with machine-readable headers):
+   - Fields or endpoints marked as deprecated remain available during the notice window
+   - Active endpoints emit **no** `Deprecation`, `Sunset`, `Link` (deprecation/successor), `X-Api-Deprecated`, or `X-Api-Warning` headers
+   - Deprecated and sunset endpoints emit standard headers without modifying successful response bodies:
+     - `Deprecation`: RFC 9745 `@<unix-seconds>` (when `deprecatedAt` is set) or `"true"`
+     - `Sunset`: RFC 8594 IMF-fixdate HTTP date (when `sunsetAt` is set)
+     - `Link`: RFC 8288 `<url>; rel="deprecation"` and/or `<url>; rel="successor-version"`
+     - `X-API-Version`: Negotiated API version (e.g. `v1`)
+     - Legacy compatibility headers: `X-Api-Deprecated` (sunset date or `"true"`) and `X-Api-Warning` (message, if provided)
+   - All lifecycle headers are listed in `Access-Control-Expose-Headers` so browser SDK consumers can inspect them cross-origin
+   - The SDK exposes an optional `onDeprecation` callback on `CoordinatorClient` that receives parsed metadata without failing valid requests
    - **No version bump required** — handled within current version
 
 3. **Breaking changes** (require new version):
@@ -47,13 +55,14 @@ Supported versions:
 
 ### Version Lifecycle
 
-- **Current stable**: v1 (released, supported indefinitely)
-- **Beta**: v2 (in development, may change without notice)
-- **Deprecated**: (none yet)
+- **Active**: `v1` (current stable), `v2` (reserved/future — no routes deprecated yet)
+- **Deprecated**: (none currently)
+- **Sunset**: (none currently)
 
-When a version is deprecated:
+When a version or route is deprecated:
 - It continues to work for at least 6 months
-- All responses include `X-Api-Deprecated` header with sunset date
+- All responses include standard `Deprecation` / `Sunset` / `Link` headers plus legacy `X-Api-Deprecated` / `X-Api-Warning`
+- Once marked `sunset`, optional enforcement (`enforceSunset: true`) returns HTTP `410 Gone` with `{ error: "endpoint_sunset", message, sunsetAt, successor }`
 - Documentation clearly states the deprecation and migration path
 
 ## Current API (v1)
@@ -155,21 +164,27 @@ Accept: application/vnd.waffle.v1+json
 }
 ```
 
-#### `GET /health/ready`
+#### `GET /readyz`
 
 Readiness check for load balancers and orchestrators.
 
 **Request:**
 ```http
-GET /health/ready
+GET /readyz
 ```
 
 **Response (v1):**
 ```json
 {
-  "status": "ready",
-  "version": "1.0.0",
-  "uptime": 86400
+  "schemaVersion": 1,
+  "status": "ok",
+  "mode": "healthy",
+  "degradedServices": [],
+  "service": "wafflefinance-coordinator",
+  "version": "0.1.0",
+  "uptimeSeconds": 86400,
+  "timestamp": "2026-01-01T00:00:00.000Z",
+  "checks": []
 }
 ```
 

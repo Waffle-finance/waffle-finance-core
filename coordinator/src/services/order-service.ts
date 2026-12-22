@@ -9,6 +9,7 @@ import {
   type SorobanCheckpoint,
   type SorobanRecoveryMarker
 } from "../persistence/orders-repo.js";
+import { PAGINATION_POLICY } from "../validation/pagination.js";
 import {
   canTransition,
   isTerminal,
@@ -247,7 +248,10 @@ export class OrderService {
   }
 
   history(address: string, limit?: number, offset?: number): Promise<OrderRow[]> {
-    const finalLimit = Math.min(Math.max(limit ?? 50, 1), 200);
+    const finalLimit = Math.min(
+      Math.max(limit ?? PAGINATION_POLICY.ordersHistory.defaultSize, 1),
+      PAGINATION_POLICY.ordersHistory.maxSize,
+    );
     const finalOffset = Math.max(offset ?? 0, 0);
 
     // Use cache for offset-based pages as well by encoding offset into the cursor string
@@ -271,9 +275,13 @@ export class OrderService {
    * Get order history for an address using cursor-based pagination.
    * More efficient and consistent than offset pagination for large datasets.
    */
-  async historyWithCursor(address: string, limit = 50, cursor?: string): Promise<OrderHistoryResult> {
+  async historyWithCursor(
+    address: string,
+    limit: number = PAGINATION_POLICY.ordersHistory.defaultSize,
+    cursor?: string,
+  ): Promise<OrderHistoryResult> {
     // Enforce sane limits at service boundary
-    const finalLimit = Math.min(Math.max(limit, 1), 200);
+    const finalLimit = Math.min(Math.max(limit, 1), PAGINATION_POLICY.ordersHistory.maxSize);
 
     // Check cache first (cache key uses finalLimit)
     const cached = this.historyCache.get(address, finalLimit, cursor);
