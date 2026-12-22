@@ -41,6 +41,7 @@ export interface Transaction {
 interface HistoryCachePayload {
   fetchedAt: number;
   transactions: Transaction[];
+  etag?: string;
 }
 
 interface UseTransactionHistoryCacheOptions {
@@ -125,6 +126,7 @@ function parseHistoryCache(raw: string | null): HistoryCachePayload | null {
     return {
       fetchedAt: parsed.fetchedAt,
       transactions: parsed.transactions.filter(isRealTransaction),
+      ...(typeof parsed.etag === 'string' ? { etag: parsed.etag } : {}),
     };
   } catch (err) {
     console.warn('Could not parse history cache:', err);
@@ -187,10 +189,11 @@ export function useTransactionHistoryCache({
   );
 
   const writeWalletCache = useCallback(
-    (nextTransactions: Transaction[]) => {
+    (nextTransactions: Transaction[], etag?: string | null) => {
       const payload: HistoryCachePayload = {
         fetchedAt: Date.now(),
         transactions: nextTransactions.slice(0, MAX_CACHED_TRANSACTIONS),
+        ...(etag ? { etag } : {}),
       };
 
       localStorage.setItem(walletCacheKey, JSON.stringify(payload));
@@ -231,8 +234,15 @@ export function useTransactionHistoryCache({
         const res = await fetchWithRetry(`${apiBase}/api/orders/history?${params.toString()}`, {
           maxRetries: 2,
           retryDelayMs: 1000,
+          headers: cache?.etag ? { 'If-None-Match': cache.etag } : undefined,
           fetcher,
         });
+        if (res.status === 304) {
+          const unchanged = cache?.transactions ?? loadFromStorage();
+          writeWalletCache(unchanged, cache?.etag ?? null);
+          setTransactions(unchanged);
+          return;
+        }
         if (!res.ok) throw new Error(`Coordinator returned ${res.status}`);
 
         const body = await res.json();
@@ -242,7 +252,7 @@ export function useTransactionHistoryCache({
         const merged = mergeTransactions(loadFromStorage(), remote);
 
         localStorage.setItem(STORAGE_KEY, JSON.stringify(merged));
-        writeWalletCache(merged);
+        writeWalletCache(merged, res.headers.get('etag'));
         setTransactions(merged);
 
         // Announce the poll result on the contract. The subscription core

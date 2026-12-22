@@ -15,9 +15,11 @@ import {
 } from "../middleware/ratelimit.js";
 import { requireRole, loadOperatorKeys } from "../middleware/auth.js";
 import { originValidationMiddleware, loadAllowedOrigins, loadOriginStrictMode } from "../middleware/origin-validation.js";
+import { LIMITS } from "../middleware/payload-limits.js";
 import type { AbuseDetector } from "../middleware/abuse-detection.js";
 import { validationError, orderValidationError, conflictError, notFoundError, invalidCursorError } from "../errors.js";
 import { getRequestId, setOrderId } from "../../request-context.js";
+import { createHash } from "node:crypto";
 
 /// Strictly parse a query-string integer parameter. Returns `undefined` when
 /// `raw` is omitted so the caller can fall back to a default, but rejects any
@@ -93,6 +95,23 @@ function serialiseOrder(order: OrderRow | null, requestId?: string | null) {
   };
 }
 
+function stableOrderSnapshot(order: OrderRow): unknown {
+  const serialized = serialiseOrder(order, null)!;
+  const { meta: _meta, secret, ...publicOrder } = serialized;
+  return {
+    ...publicOrder,
+    secret: {
+      revealed: secret.revealed,
+      revealedTx: secret.revealedTx,
+    },
+  };
+}
+
+function orderEtag(snapshot: unknown): string {
+  const digest = createHash("sha256").update(JSON.stringify(snapshot)).digest("hex");
+  return `W/"${digest}"`;
+}
+
 export function ordersRoutes(orders: OrderService, log?: Logger, abuseDetector?: AbuseDetector): Router {
   const router = Router();
 
@@ -131,7 +150,6 @@ export function ordersRoutes(orders: OrderService, log?: Logger, abuseDetector?:
     abuseDetector
   });
 
-  router.post("/orders/announce", announceOriginValidation, announceRateLimit, async (req, res, next) => {
   // 240 status reads per IP per minute.  Status polling (history + detail)
   // is the most frequently hit surface of the coordinator, so it gets its own
   // dedicated bucket rather than sharing the announce or secret budgets.
@@ -146,37 +164,43 @@ export function ordersRoutes(orders: OrderService, log?: Logger, abuseDetector?:
     abuseDetector
   });
 
-  router.post("/orders/announce", LIMITS.announce, announceRateLimit, async (req, res, next) => {
-    try {
-      const parsed = announceSchema.parse(req.body);
-      const order = await orders.announce(parsed);
-      setOrderId(order.publicId);
-      res.locals["orderId"] = order.publicId;
-      res.status(201).json(serialiseOrder(order, getRequestId()));
-    } catch (err) {
-      // Malformed/policy-denied announces count towards abuse detection;
-      // transient service failures fall through to the error handler and are
-      // deliberately not counted. Trusted API-key clients are exempt.
-      if (abuseDetector && (err instanceof z.ZodError || err instanceof OrderValidationError)) {
-        const token = extractBearerToken(req);
-        abuseDetector.recordInvalidAnnounce({
-          clientId: resolveClientIp(req, trustedProxies),
-          reason: err instanceof z.ZodError ? "malformed" : "policy_denied",
-          timestamp: Date.now(),
-          trusted: token !== null && apiKeys.has(token),
-        });
+  router.post(
+    "/orders/announce",
+    announceOriginValidation,
+    LIMITS.announce,
+    announceRateLimit,
+    async (req, res, next) => {
+      try {
+        const parsed = announceSchema.parse(req.body);
+        const order = await orders.announce(parsed);
+        setOrderId(order.publicId);
+        res.locals["orderId"] = order.publicId;
+        res.status(201).json(serialiseOrder(order, getRequestId()));
+      } catch (err) {
+        // Malformed/policy-denied announces count towards abuse detection;
+        // transient service failures fall through to the error handler and are
+        // deliberately not counted. Trusted API-key clients are exempt.
+        if (abuseDetector && (err instanceof z.ZodError || err instanceof OrderValidationError)) {
+          const token = extractBearerToken(req);
+          abuseDetector.recordInvalidAnnounce({
+            clientId: resolveClientIp(req, trustedProxies),
+            reason: err instanceof z.ZodError ? "malformed" : "policy_denied",
+            timestamp: Date.now(),
+            trusted: token !== null && apiKeys.has(token),
+          });
+        }
+        if (err instanceof z.ZodError) {
+          res.status(400).json(validationError(err.errors));
+          return;
+        }
+        if (err instanceof OrderValidationError) {
+          res.status(400).json(orderValidationError(err.message));
+          return;
+        }
+        next(err);
       }
-      if (err instanceof z.ZodError) {
-        res.status(400).json(validationError(err.errors));
-        return;
-      }
-      if (err instanceof OrderValidationError) {
-        res.status(400).json(orderValidationError(err.message));
-        return;
-      }
-      next(err);
     }
-  });
+  );
 
   // NOTE: the literal /orders/history route must be registered before the
   // /orders/:id param route, otherwise Express matches "history" as an :id.
@@ -212,24 +236,44 @@ export function ordersRoutes(orders: OrderService, log?: Logger, abuseDetector?:
       if (cursor !== undefined) {
         // Cursor-based pagination
         const result = await orders.historyWithCursor(address, limit, cursor);
-        res.json({
+        const payload = {
           orders: result.orders.map((o) => serialiseOrder(o, getRequestId())).filter(Boolean),
           pagination: {
             limit,
             count: result.orders.length,
             nextCursor: result.nextCursor
           }
-        });
+        };
+        res.set("Cache-Control", "private, no-cache");
+        res.set("ETag", orderEtag({
+          orders: result.orders.map(stableOrderSnapshot),
+          pagination: payload.pagination,
+        }));
+        if (req.fresh) {
+          res.status(304).end();
+          return;
+        }
+        res.json(payload);
       } else {
         // Offset-based pagination (default for backward compatibility)
         const finalOffset = offset ?? 0;
         const list = await orders.history(address, limit, finalOffset);
         const mapped = list.map((o) => serialiseOrder(o, getRequestId())).filter(Boolean);
-        res.json({
+        const payload = {
           orders: mapped,
           transactions: mapped,
           pagination: { limit, offset: finalOffset, count: list.length }
-        });
+        };
+        res.set("Cache-Control", "private, no-cache");
+        res.set("ETag", orderEtag({
+          orders: list.map(stableOrderSnapshot),
+          pagination: payload.pagination,
+        }));
+        if (req.fresh) {
+          res.status(304).end();
+          return;
+        }
+        res.json(payload);
       }
     } catch (err) {
       // Handle invalid cursor gracefully
@@ -252,6 +296,13 @@ export function ordersRoutes(orders: OrderService, log?: Logger, abuseDetector?:
       const order = await orders.get(id);
       if (!order) {
         res.status(404).json(notFoundError("Order not found"));
+        return;
+      }
+      const etag = orderEtag(stableOrderSnapshot(order));
+      res.set("Cache-Control", "private, no-cache");
+      res.set("ETag", etag);
+      if (req.fresh) {
+        res.status(304).end();
         return;
       }
       res.json(serialiseOrder(order, getRequestId()));

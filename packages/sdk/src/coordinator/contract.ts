@@ -148,6 +148,8 @@ export interface CoordinatorErrorResponse {
   message: string;
   /** Only present on SecretRevealError subtypes. */
   retryable?: boolean;
+  /** Present when a timed-out mutation may have committed. */
+  outcome?: "unknown";
 }
 
 /** Response for GET /health. */

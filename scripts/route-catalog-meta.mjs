@@ -139,7 +139,7 @@ export const ROUTES = [
     path: '/api/orders/history',
     auth: 'rate-limited',
     health: 'none',
-    summary: 'Paginated order history for a wallet address (cursor- or offset-based).',
+    summary: 'Paginated order history for a wallet address; unchanged snapshots support ETag revalidation.',
     sourceRef: 'coordinator/src/server/routes/orders.ts',
   },
   {
@@ -148,7 +148,7 @@ export const ROUTES = [
     path: '/api/orders/:id',
     auth: 'rate-limited',
     health: 'none',
-    summary: 'Fetch a single order by its public ID.',
+    summary: 'Fetch a single order by its public ID with ETag revalidation for unchanged snapshots.',
     sourceRef: 'coordinator/src/server/routes/orders.ts',
   },
   {
