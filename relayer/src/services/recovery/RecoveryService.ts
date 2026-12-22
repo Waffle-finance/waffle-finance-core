@@ -19,18 +19,49 @@ import { getLogger } from '../../logger.js';
 import { calculateBackoff } from '../../utils/retry-engine.js';
 import type { RecoveryJobStore } from './RecoveryJobStore.js';
 import type { PersistedRecoveryJob } from './RecoveryJobStore.js';
+import { RecoveryLeaseStore } from './RecoveryLeaseStore.js';
+import { RecoveryAttemptStore } from './RecoveryAttemptStore.js';
+import type { RecoveryAttemptRecord } from './RecoveryAttemptStore.js';
+import { hostname } from 'os';
+import { randomBytes } from 'crypto';
 
 const log = getLogger().child({ service: 'recovery' });
 
 const MAX_RECOVERY_ATTEMPTS = 5;
 const RETRY_BASE_DELAY_MS = 1_000;
 const RETRY_MAX_DELAY_MS = 30_000;
+/** Default lease TTL: bounds how long a crashed worker can block a job. */
+const DEFAULT_LEASE_TTL_MS = 30_000;
 
 // In-memory store for recovery requests
 interface RecoveryRequestRecord extends RecoveryRequest {
   attempts: number;
   lastAttemptAt: number | null;
   order: OrderRow;
+}
+
+/**
+ * Options for cross-worker recovery claiming. The lease is keyed by order
+ * identity so horizontally scaled workers contend on the same key even
+ * though each generates its own request id.
+ */
+export interface RecoveryServiceOptions {
+  /**
+   * Lease store shared by all workers. Defaults to a store colocated with
+   * the durable job store (`<storageDir>/leases`), or in-memory when no
+   * durable store is configured. Pass `null` to disable leasing entirely.
+   */
+  leaseStore?: RecoveryLeaseStore | null;
+  /** Stable identity of this worker instance (logged + recorded on leases). */
+  workerId?: string;
+  /** Lease TTL in ms; a heartbeat renews at TTL/3 while an attempt runs. */
+  leaseTtlMs?: number;
+  /**
+   * Append-only attempt history store. Defaults to a store colocated with
+   * the durable job store (`<storageDir>/attempts`), or in-memory when no
+   * durable store is configured. Pass `null` to disable recording.
+   */
+  attemptStore?: RecoveryAttemptStore | null;
 }
 
 export class RecoveryService implements IRecoveryService, RecoverySafetyCheck {
@@ -41,6 +72,15 @@ export class RecoveryService implements IRecoveryService, RecoverySafetyCheck {
    * restart resumes recovery work without duplicate settlement (#1083).
    */
   private readonly jobStore: RecoveryJobStore | null;
+  /**
+   * Cross-worker lease guarding each recovery submission. `null` disables
+   * leasing (single-worker deployments only).
+   */
+  private readonly leaseStore: RecoveryLeaseStore | null;
+  private readonly workerId: string;
+  private readonly leaseTtlMs: number;
+  /** Append-only per-job attempt history (bounded + secret-free). */
+  private readonly attemptStore: RecoveryAttemptStore | null;
   private recoveryRequests: Map<string, RecoveryRequestRecord> = new Map();
   private monitoringInterval: NodeJS.Timeout | null = null;
   private stats: RecoveryStats = {
@@ -53,9 +93,24 @@ export class RecoveryService implements IRecoveryService, RecoverySafetyCheck {
     lastRecoveryAt: 0,
   };
   
-  constructor(orchestrator?: IRecoveryOrchestrator, jobStore?: RecoveryJobStore | null) {
+  constructor(
+    orchestrator?: IRecoveryOrchestrator,
+    jobStore?: RecoveryJobStore | null,
+    opts: RecoveryServiceOptions = {},
+  ) {
     this.orchestrator = orchestrator || new RecoveryOrchestrator();
     this.jobStore = jobStore ?? null;
+    this.leaseStore =
+      opts.leaseStore !== undefined
+        ? opts.leaseStore
+        : new RecoveryLeaseStore({ storageDir: jobStore?.getStorageDir() ?? null });
+    this.workerId =
+      opts.workerId ?? `${hostname()}:${process.pid}:${randomBytes(4).toString('hex')}`;
+    this.leaseTtlMs = opts.leaseTtlMs ?? DEFAULT_LEASE_TTL_MS;
+    this.attemptStore =
+      opts.attemptStore !== undefined
+        ? opts.attemptStore
+        : new RecoveryAttemptStore({ storageDir: jobStore?.getStorageDir() ?? null });
     if (this.jobStore) {
       this.restorePendingJobs();
     }
@@ -96,6 +151,15 @@ export class RecoveryService implements IRecoveryService, RecoverySafetyCheck {
     return { ...this.stats };
   }
   
+  /**
+   * Sanitized diagnostic query: the bounded attempt history for one
+   * recovery job, oldest first. Records contain identifiers, outcome
+   * categories, tx references, and timing — never secrets.
+   */
+  getAttemptHistory(requestId: string): RecoveryAttemptRecord[] {
+    return this.attemptStore?.list(requestId) ?? [];
+  }
+
   /**
    * Get recovery requests for an order
    */
@@ -199,8 +263,128 @@ export class RecoveryService implements IRecoveryService, RecoverySafetyCheck {
     return { ...request, metadata: { ...request.metadata } };
   }
 
-  /** One submission per tick. Retry timestamps use epoch milliseconds. */
+  /** Lease key shared by all workers contending for the same order. */
+  private leaseKeyFor(order: OrderRow): string {
+    return `order:${order.orderHash || order.publicId}`;
+  }
+
+  /**
+   * One submission per tick. Retry timestamps use epoch milliseconds.
+   *
+   * Cross-worker safety: the submission is wrapped in a lease keyed by order
+   * identity. If another worker holds the lease this attempt is skipped
+   * without mutating the request (it stays `pending` and is retried on a
+   * later sweep). While the orchestrator call is in flight a heartbeat
+   * renews the lease; if renewal fails (lease expired and was taken over)
+   * the submission continues — on-chain transaction idempotency is the
+   * second line of defense against a duplicate settlement.
+   */
   private async attemptRecovery(request: RecoveryRequestRecord): Promise<RecoveryResult> {
+    const leaseKey = this.leaseKeyFor(request.order);
+    const lease = this.leaseStore?.acquire(leaseKey, this.workerId, this.leaseTtlMs) ?? null;
+    if (this.leaseStore && !lease) {
+      log.info(
+        { orderId: request.orderId, requestId: request.id, workerId: this.workerId },
+        '[recovery] lease held by another worker - skipping attempt',
+      );
+      const now = Date.now();
+      this._recordAttempt(request, 'skipped_lease', now, now, null);
+      return {
+        success: false,
+        error: 'Recovery lease held by another worker',
+        errorType: 'transient',
+        chain: request.chain,
+        timestamp: now,
+      };
+    }
+
+    const heartbeat = lease
+      ? setInterval(() => {
+          const renewed = this.leaseStore!.renew(leaseKey, this.workerId, this.leaseTtlMs);
+          if (!renewed) {
+            log.warn(
+              { orderId: request.orderId, requestId: request.id, workerId: this.workerId },
+              '[recovery] lease renewal failed - lease may have been taken over',
+            );
+          }
+        }, Math.max(50, Math.floor(this.leaseTtlMs / 3)))
+      : null;
+    heartbeat?.unref?.();
+
+    const startedAt = Date.now();
+    try {
+      const result = await this.runAttempt(request);
+      const finishedAt = Date.now();
+      this._recordAttempt(request, this._outcomeFor(result), startedAt, finishedAt, result);
+      return result;
+    } catch (err) {
+      // The submission may have reached the chain before the throw. Record
+      // it as ambiguous so the job history shows the attempt happened.
+      const finishedAt = Date.now();
+      this._recordAttempt(request, 'ambiguous', startedAt, finishedAt, {
+        success: false,
+        errorType: 'ambiguous',
+        error: err instanceof Error ? err.message : String(err),
+        chain: request.chain,
+        timestamp: finishedAt,
+      });
+      throw err;
+    } finally {
+      if (heartbeat) clearInterval(heartbeat);
+      if (lease) this.leaseStore?.release(leaseKey, this.workerId);
+    }
+  }
+
+  /** Map a recovery result to the persisted attempt outcome category. */
+  private _outcomeFor(result: RecoveryResult): RecoveryAttemptRecord['outcome'] {
+    if (result.success) return 'success';
+    return result.errorType ?? 'ambiguous';
+  }
+
+  /**
+   * Append one attempt record for the job. Records carry identifiers,
+   * outcome category, tx reference, and timing only — never order
+   * snapshots, preimages, or signer material. Error detail is sanitized
+   * and truncated inside {@link RecoveryAttemptStore.record}.
+   */
+  private _recordAttempt(
+    request: RecoveryRequestRecord,
+    outcome: RecoveryAttemptRecord['outcome'],
+    startedAt: number,
+    finishedAt: number,
+    result: RecoveryResult | null,
+  ): void {
+    if (!this.attemptStore) return;
+    this.attemptStore.record({
+      jobId: request.id,
+      orderId: request.orderId,
+      orderHash: request.orderHash,
+      attempt: request.attempts,
+      outcome,
+      chain: result?.chain ?? request.chain,
+      txRef: result?.txHash,
+      errorType: result?.errorType,
+      error: result?.error,
+      startedAt,
+      finishedAt,
+      durationMs: Math.max(0, finishedAt - startedAt),
+    });
+    log.info(
+      {
+        orderId: request.orderId,
+        requestId: request.id,
+        attempt: request.attempts,
+        outcome,
+        txRef: result?.txHash,
+        errorType: result?.errorType,
+        durationMs: Math.max(0, finishedAt - startedAt),
+      },
+      '[recovery] attempt recorded',
+    );
+  }
+
+  /** The actual submission + bookkeeping, run while holding the lease. */
+  private async runAttempt(request: RecoveryRequestRecord): Promise<RecoveryResult> {
     request.status = 'in_progress';
     request.attempts++;
     request.lastAttemptAt = Date.now();

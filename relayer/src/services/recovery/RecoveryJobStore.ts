@@ -201,6 +201,15 @@ export class RecoveryJobStore {
     );
   }
 
+  /**
+   * Root directory backing this store, or `null` for memory-only. Other
+   * durable recovery primitives (e.g. {@link RecoveryLeaseStore}) colocate
+   * their files under this directory.
+   */
+  getStorageDir(): string | null {
+    return this.storageDir;
+  }
+
   /** Number of persisted jobs. */
   size(): number {
     return this.records.size;
