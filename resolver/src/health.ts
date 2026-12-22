@@ -119,8 +119,12 @@ function json(res: ServerResponse, status: number, body: unknown): void {
   res.end(JSON.stringify(body));
 }
 
+/** Stable schema version emitted by resolver health, liveness, and readiness endpoints. */
+export const HEALTH_SCHEMA_VERSION = 1;
+
 function servicePayload(startedAt: number) {
   return {
+    schemaVersion: HEALTH_SCHEMA_VERSION,
     service: "wafflefinance-resolver",
     version: process.env.npm_package_version ?? "1.0.0",
     uptimeSeconds: Math.floor((Date.now() - startedAt) / 1000),
@@ -255,12 +259,12 @@ async function runProbe(
       latencyMs: result.latencyMs ?? latencyMs,
       timedOut,
     };
-  } catch (err) {
+  } catch {
     return {
       operation,
       required,
       ok: false,
-      detail: `error: ${err instanceof Error ? err.message : String(err)}`,
+      detail: "probe_failed",
       latencyMs: Date.now() - started,
       timedOut: false,
     };
@@ -473,8 +477,8 @@ export function createResolverHealthServer(deps: ResolverHealthDeps): Server {
             ...servicePayload(startedAt),
           });
         })
-        .catch((err) => {
-          json(res, 500, { error: "telemetry_collection_failed", detail: String(err) });
+        .catch(() => {
+          json(res, 500, { error: "telemetry_collection_failed", detail: "telemetry_unavailable" });
         });
       return;
     }

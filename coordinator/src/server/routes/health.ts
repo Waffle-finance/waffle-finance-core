@@ -29,12 +29,35 @@ export interface HealthRouteOptions {
   getSorobanStalenessInfo?: () => SorobanStalenessInfo;
 }
 
+/** Stable schema version emitted by coordinator health, liveness, and readiness endpoints. */
+export const HEALTH_SCHEMA_VERSION = 1;
+
 function servicePayload(startedAt: number) {
   return {
+    schemaVersion: HEALTH_SCHEMA_VERSION,
     service: 'wafflefinance-coordinator',
     version: process.env.npm_package_version ?? '0.1.0',
     uptimeSeconds: Math.floor((Date.now() - startedAt) / 1000),
     timestamp: new Date().toISOString(),
+  };
+}
+
+function safeReconciliationPayload(status: ReconciliationStatus | null | undefined) {
+  if (!status) return null;
+  return {
+    lastRunAt: status.lastRunAt,
+    lastRunOk: status.lastRunOk,
+    eventsReplayed: status.eventsReplayed,
+  };
+}
+
+function safeSorobanPayload(info: SorobanStalenessInfo | null | undefined) {
+  if (!info) return null;
+  return {
+    state: info.state,
+    lastPollAgeSeconds: info.lastPollAgeSeconds,
+    lastEventAgeSeconds: info.lastEventAgeSeconds,
+    lastProcessedLedger: info.lastProcessedLedger,
   };
 }
 
@@ -43,23 +66,27 @@ export function healthRoutes(options: HealthRouteOptions = {}): Router {
   const startedAt = Date.now();
 
   router.get('/health', (_req, res) => {
-    const reconciliation = options.getReconciliationStatus?.() ?? null;
-    const sorobanStaleness = options.getSorobanStalenessInfo?.() ?? null;
+    const reconciliation = safeReconciliationPayload(options.getReconciliationStatus?.() ?? null);
+    const soroban = safeSorobanPayload(options.getSorobanStalenessInfo?.() ?? null);
+    const degradedServices: string[] = [];
+    if (reconciliation && reconciliation.lastRunOk === false) {
+      degradedServices.push('reconciliation');
+    }
+    if (soroban && (soroban.state === 'degraded' || soroban.state === 'stale')) {
+      degradedServices.push('soroban');
+    }
+    const isDegraded = degradedServices.length > 0;
     res.json({
-      status: 'ok',
+      status: isDegraded ? 'degraded' : 'ok',
+      mode: isDegraded ? 'partially_healthy' : 'healthy',
+      degradedServices,
       ...servicePayload(startedAt),
       reconciliation,
-      soroban: sorobanStaleness
-        ? {
-            state: sorobanStaleness.state,
-            lastPollAgeSeconds: sorobanStaleness.lastPollAgeSeconds,
-            lastEventAgeSeconds: sorobanStaleness.lastEventAgeSeconds,
-            lastProcessedLedger: sorobanStaleness.lastProcessedLedger,
-          }
-        : null,
+      soroban,
     });
   });
 
+  // Liveness: never fails solely because a recoverable external dependency is unavailable.
   router.get('/healthz', (_req, res) => {
     res.json({
       status: 'ok',
@@ -71,11 +98,18 @@ export function healthRoutes(options: HealthRouteOptions = {}): Router {
     try {
       const checks = await (options.getReadinessChecks?.() ?? []);
       const report = evaluateDependencyHealth(checks);
-      const ok = report.overall === 'healthy';
+      const startupStarting = checks.some(
+        check => check.name === 'startup_phase' && !check.ok,
+      );
+      const ok = !startupStarting && report.overall === 'healthy';
+      const mode = startupStarting ? 'degraded' : report.overall;
+      const degradedServices = startupStarting
+        ? ['startup_phase', ...report.degradedServices]
+        : report.degradedServices;
       res.status(ok ? 200 : 503).json({
         status: ok ? 'ok' : 'degraded',
-        mode: report.overall,
-        degradedServices: report.degradedServices,
+        mode,
+        degradedServices,
         ...servicePayload(startedAt),
         checks,
       });

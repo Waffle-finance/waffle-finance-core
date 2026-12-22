@@ -87,7 +87,7 @@ Every readiness probe issues a read-only call:
 - Ethereum / Soroban / Solana → `eth_blockNumber` / `getHealth` / `getHealth`
   (JSON-RPC reads).
 - Stellar → `GET /` on the Horizon root.
-- Coordinator → `GET /healthz`.
+- Coordinator → `GET /readyz`.
 
 No probe issues `eth_sendTransaction` or any state-changing call, so hitting
 `/readyz` repeatedly cannot move funds or change on-chain state.

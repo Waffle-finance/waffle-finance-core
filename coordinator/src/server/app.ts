@@ -2,7 +2,7 @@ import express, { type Express } from "express";
 import pinoHttp from "pino-http";
 import type { Logger } from "pino";
 import { healthRoutes } from "./routes/health.js";
-import type { ReadinessCheckProvider } from "./routes/health.js";
+import type { ReadinessCheckProvider, SorobanStalenessInfo } from "./routes/health.js";
 import { metricsRoutes } from "./routes/metrics.js";
 import { httpRequestDuration } from "../metrics.js";
 import { ordersRoutes } from "./routes/orders.js";
@@ -13,7 +13,7 @@ import { auditRoutes } from "./routes/audit.js";
 import { exportRoutes } from "./routes/export.js";
 import { sseRoutes } from "./routes/sse.js";
 import type { SseBroker } from "../sse/sse-broker.js";
-import { apiVersionMiddleware } from "./versioning.js";
+import { apiVersionMiddleware, type ApiVersionMiddlewareOptions } from "./versioning.js";
 import type { OrderService } from "../services/order-service.js";
 import type { OrderExportService } from "../services/order-export.js";
 import type { SecretService } from "../services/secret-service.js";
@@ -48,6 +48,10 @@ export interface AppDeps {
   orderExport?: OrderExportService;
   getReconciliationStatus?: () => ReconciliationStatus;
   getReadinessChecks?: ReadinessCheckProvider;
+  /** Optional Soroban listener staleness callback surfaced on /health. */
+  getSorobanStalenessInfo?: () => SorobanStalenessInfo;
+  /** Optional lifecycle overrides for version/route deprecation and sunset headers. */
+  versioning?: ApiVersionMiddlewareOptions;
   /**
    * When provided, `POST /admin/reconcile` will trigger an immediate
    * reconciliation run and return the resulting `ReconciliationStatus`.
@@ -87,9 +91,10 @@ export function createApp(deps: AppDeps): Express {
   // mixin bound to the AsyncLocalStorage store.
   app.use(requestIdMiddleware);
 
-  // API versioning middleware — extracts version from Accept header and attaches
-  // to req.apiVersion for downstream handlers to use in response shaping.
-  app.use(apiVersionMiddleware());
+  // API versioning middleware — extracts version from Accept header, emits
+  // X-API-Version and any configured deprecation/sunset headers, and attaches
+  // req.apiVersion / req.apiLifecycle for downstream handlers.
+  app.use(apiVersionMiddleware(deps.versioning));
 
   app.use(
     pinoHttp({
@@ -174,7 +179,8 @@ export function createApp(deps: AppDeps): Express {
   app.use(
     healthRoutes({
       getReconciliationStatus: deps.getReconciliationStatus,
-      getReadinessChecks: deps.getReadinessChecks
+      getReadinessChecks: deps.getReadinessChecks,
+      getSorobanStalenessInfo: deps.getSorobanStalenessInfo,
     })
   );
   app.use(metricsRoutes(deps.log));

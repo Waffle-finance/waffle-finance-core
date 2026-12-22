@@ -191,6 +191,9 @@ describe("wildcard + credentials safety invariant", () => {
     const opts = buildCorsOptions("public", "*", "production") as any;
     expect(opts.origin).toBe(true);       // wildcard allowed
     expect(opts.credentials).toBeFalsy(); // but never with credentials
+    expect(opts.exposedHeaders).toEqual(
+      expect.arrayContaining(["Deprecation", "Sunset", "Link", "X-API-Version"]),
+    );
   });
 });
 

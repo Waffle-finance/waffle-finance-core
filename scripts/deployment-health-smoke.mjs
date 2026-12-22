@@ -96,14 +96,22 @@ function chainDependencies(checks) {
 function validate(service, health, ready) {
   const problems = [];
   const expectedHealthStatus = {
-    coordinator: ['ok', 'healthy'],
+    coordinator: ['ok', 'healthy', 'degraded'],
     relayer: ['ok', 'healthy', 'degraded'],
     resolver: ['ok', 'healthy', 'degraded'],
   }[service];
   if (!expectedHealthStatus.includes(health.body.status)) {
     problems.push(`/health status "${redact(String(health.body.status))}" is not one of ${expectedHealthStatus.join(', ')}`);
   }
-  if (!('uptime' in health.body)) problems.push('/health is missing required field "uptime"');
+  if (!('uptime' in health.body) && !('uptimeSeconds' in health.body)) {
+    problems.push('/health is missing required field "uptime" or "uptimeSeconds"');
+  }
+  if ('schemaVersion' in health.body && (!Number.isInteger(health.body.schemaVersion) || health.body.schemaVersion < 1)) {
+    problems.push('/health has invalid "schemaVersion" (expected positive integer)');
+  }
+  if ('schemaVersion' in ready.body && (!Number.isInteger(ready.body.schemaVersion) || ready.body.schemaVersion < 1)) {
+    problems.push('/readyz has invalid "schemaVersion" (expected positive integer)');
+  }
   if (!Array.isArray(ready.body.checks)) {
     problems.push('/readyz is missing required array field "checks"');
   }

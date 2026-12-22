@@ -7,9 +7,15 @@ and CSV exports. Rate-limit API keys alone do not grant export access.
 Preimages are excluded from order fields and audit payloads. Export service
 failures return a generic 500 body.
 
-`GET /api/orders/history` uses a default limit of 50 and clamps integer requests
-to 1–200, including zero and negative requests. Malformed integer values return
-400. Clamping does not change cursor ordering or continuation semantics.
+All paginated coordinator routes enforce a shared validated page-size policy
+(`coordinator/src/validation/pagination.ts`). Omitted sizes use the documented
+default; empty, zero, negative, fractional, nonnumeric, and over-limit values
+return 400 before querying persistence (never silently clamped):
+- `GET /api/orders/history` (`limit`): default 50, max 200
+- `GET /api/audit` (`limit`): default 100, max 1000
+- `GET /api/audit/tail` (`n`): default 50, max 500
+- `GET /api/audit/export` (`pageSize`): default 500, max 1000
+- `POST /api/export/orders` and `GET /api/orders/export` (`limit`): default 100, max 1000 (and `orderIds` capped at 1000 entries)
 
 Listeners are started once per instance, including while startup is pending.
 Repeated coordinator wake/start calls are harmless. Ethereum catch-up failure

@@ -217,8 +217,49 @@ describe('/health — extended health endpoint redaction', () => {
     const res = await request(app).get('/health');
 
     expect(res.status).toBe(200);
+    expect(res.body.schemaVersion).toBe(1);
     expect(res.body.soroban).toBeNull();
     assertNoSecretLeakage(res.body, 'GET /health no soroban provider');
+  });
+
+  it('allow-lists reconciliation fields so unexpected secret properties are stripped', async () => {
+    const app = await freshApp({
+      getReconciliationStatus: () => ({
+        lastRunAt: 1_700_000_000,
+        lastRunOk: false,
+        eventsReplayed: 3,
+        // Simulate an unexpected field leaking onto the status object
+        secretUrl: FAKE_DB_URL,
+      } as unknown as { lastRunAt: number; lastRunOk: boolean; eventsReplayed: number }),
+    });
+
+    const res = await request(app).get('/health');
+
+    expect(res.status).toBe(200);
+    expect(res.body.schemaVersion).toBe(1);
+    expect(res.body.status).toBe('degraded');
+    expect(res.body.degradedServices).toEqual(['reconciliation']);
+    expect(Object.keys(res.body.reconciliation as object).sort()).toEqual([
+      'eventsReplayed',
+      'lastRunAt',
+      'lastRunOk',
+    ]);
+    assertNoSecretLeakage(res.body, 'GET /health reconciliation allow-list');
+  });
+
+  it('keeps /healthz at 200 even when database readiness fails', async () => {
+    const app = await freshApp({
+      getReadinessChecks: () => [{ name: 'database', ok: false, detail: 'unavailable' }],
+    });
+
+    const liveness = await request(app).get('/healthz');
+    const readiness = await request(app).get('/readyz');
+
+    expect(liveness.status).toBe(200);
+    expect(liveness.body.status).toBe('ok');
+    expect(liveness.body.schemaVersion).toBe(1);
+    expect(readiness.status).toBe(503);
+    expect(readiness.body.schemaVersion).toBe(1);
   });
 });
 

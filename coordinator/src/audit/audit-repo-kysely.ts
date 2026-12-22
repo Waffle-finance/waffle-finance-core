@@ -23,6 +23,7 @@ import { sanitizeAuditPayload } from '../utils/sanitize-for-log.js';
  */
 
 import type { KyselyCoordinatorDb } from '../persistence/schema-types.js';
+import { PAGINATION_POLICY } from '../validation/pagination.js';
 import { AUDIT_SCHEMA_VERSION, type AuditEntry, type AuditEntryInput } from './audit-log.js';
 
 // ─── Re-export cursor / page types for API compatibility ─────────────────────
@@ -166,7 +167,10 @@ export class KyselyAuditRepository {
         `KyselyAuditRepository.query: limit must be a positive integer, got ${opts.limit}`
       );
     }
-    const limit = Math.min(opts.limit ?? 100, 1000);
+    const limit = Math.min(
+      opts.limit ?? PAGINATION_POLICY.auditQuery.defaultSize,
+      PAGINATION_POLICY.auditQuery.maxSize,
+    );
     const fetchLimit = limit + 1;
 
     // Build the base query
@@ -246,12 +250,18 @@ export class KyselyAuditRepository {
   /**
    * The most recent N entries (tail of the log).
    */
-  async tail(n = 50): Promise<AuditEntry[]> {
+  async tail(n: number = PAGINATION_POLICY.auditTail.defaultSize): Promise<AuditEntry[]> {
+    if (!Number.isSafeInteger(n) || n <= 0) {
+      throw new RangeError(
+        `KyselyAuditRepository.tail: n must be a positive integer, got ${n}`,
+      );
+    }
+    const bounded = Math.min(n, PAGINATION_POLICY.auditTail.maxSize);
     const rows = await this.db
       .selectFrom('audit_log')
       .selectAll()
       .orderBy('id', 'desc')
-      .limit(n)
+      .limit(bounded)
       .execute();
 
     return rows.map(rowToEntry).reverse();
