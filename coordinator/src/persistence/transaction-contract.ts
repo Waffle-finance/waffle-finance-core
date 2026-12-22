@@ -38,6 +38,41 @@ export function hasSyncExec(db: unknown): db is SyncExecutableDatabase {
   return typeof (db as any)?.exec === "function";
 }
 
+// ── Persistence capability contract ───────────────────────────────────────────
+
+/**
+ * Static capabilities of a database backend.  Callers inspect these before
+ * choosing a write path: a backend without native transactions must rely on
+ * `runInSyncTransaction` (SQLite) or degrade to retry-only semantics.
+ */
+export interface PersistenceCapabilities {
+  backend: "sqlite" | "postgres";
+  /** The DB engine offers a real `BEGIN` … `COMMIT` boundary (Postgres only). */
+  supportsNativeTransactions: boolean;
+  /** The DB engine offers a synchronous `exec()` (SQLite only). */
+  supportsSyncExec: boolean;
+  /** WAL journal mode is active (SQLite only; required for concurrent RW). */
+  supportsConcurrentWrites: boolean;
+}
+
+/**
+ * Inspect a live `Database` and return its static capabilities.  Callers use
+ * this to decide whether to wrap multi-statement writes in a transaction, or
+ * whether to degrade to retry-only semantics.
+ */
+export function detectCapabilities(db: unknown): PersistenceCapabilities {
+  const isPostgres = typeof (db as any)?.getPool === "function";
+  const hasTx = typeof (db as any)?.transaction === "function";
+  const hasExec = typeof (db as any)?.exec === "function";
+
+  return {
+    backend: isPostgres ? "postgres" : "sqlite",
+    supportsNativeTransactions: hasTx,
+    supportsSyncExec: hasExec,
+    supportsConcurrentWrites: !isPostgres,
+  };
+}
+
 /**
  * Run `fn` inside a real SQLite transaction on a single connection.
  *

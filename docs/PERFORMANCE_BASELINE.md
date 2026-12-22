@@ -184,6 +184,20 @@ pnpm --filter @wafflefinance/coordinator exec vitest run test/performance.test.t
 pnpm --filter @wafflefinance/coordinator exec vitest run test/replay-benchmark.test.ts
 ```
 
+## Retention-aware indexes (#1266)
+
+Added in `coordinator/migrations/016_retention_indexes.sql` (and `schema.sql`):
+
+| Index | Columns | Partial filter | Serves |
+| --- | --- | --- | --- |
+| `idx_orders_stale_cleanup` | `created_at` | `status = 'announced' AND archived_at IS NULL` | `findStaleAnnounced()` — archival candidate scan |
+| `idx_orders_archived` | `archived_at` | `archived_at IS NOT NULL` | Listing/reactivating archived orders |
+| `idx_orders_non_terminal_active` | `updated_at DESC` | `archived_at IS NULL AND status NOT IN (terminal)` | `findNonTerminalSample()` — cache verification sample |
+
+These are partial indexes, so they stay small as the active order table grows.
+A stale-cleanup run at 10k+ orders should remain index-backed (< 100ms per
+batch of 100) thanks to `idx_orders_stale_cleanup`.
+
 Once the target scenarios above are added, the same command (or a
 dedicated `benchmark` script added to `@wafflefinance/coordinator` — see
 `docs/TECHNICAL_DEBT.md` for the backlog item) should regenerate the full

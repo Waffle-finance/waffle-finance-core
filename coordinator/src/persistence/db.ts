@@ -7,6 +7,8 @@ import { FatalStartupError } from "../retry.js";
 // ── Kysely re-exports (issue #479) ────────────────────────────────────────────
 export type { CoordinatorDatabase, KyselyCoordinatorDb } from "./schema-types.js";
 export { createKyselyDb, KyselyMigrationRunner } from "./kysely-db.js";
+export type { PersistenceCapabilities };
+export { detectCapabilities } from "./transaction-contract.js";
 
 const __filename = fileURLToPath(import.meta.url);
 const __dirname = dirname(__filename);
@@ -268,7 +270,7 @@ export class PostgresStatement {
  * added.  Startup validation compares the database's highest recorded
  * migration against this constant and aborts if they differ.
  */
-export const CURRENT_SCHEMA_VERSION = "013_replay_safety.sql";
+export const CURRENT_SCHEMA_VERSION = "016_retention_indexes.sql";
 
 // NOTE: When a new migration is added to the migrations/ directory it must
 // also be appended here (and to POSTGRES_MIGRATION_FILES) before the
@@ -299,6 +301,9 @@ export const SQLITE_MIGRATIONS = [
   "012_order_cancellation.sql",
   "013_backlog_indexes.sql",
   "013_replay_safety.sql",
+  "014_event_provenance.sql",
+  "015_order_id_constraints.sql",
+  "016_retention_indexes.sql",
 ] as const;
 
 // Keep logical history names stable while selecting dialect-correct SQL.
@@ -331,6 +336,9 @@ export const POSTGRES_MIGRATION_FILES = [
   "012_order_cancellation_postgres.sql",
   "013_backlog_indexes_postgres.sql",
   "013_replay_safety_postgres.sql",
+  "014_event_provenance_postgres.sql",
+  "015_order_id_constraints_postgres.sql",
+  "016_retention_indexes_postgres.sql",
 ] as const;
 
 // ── Public helpers ────────────────────────────────────────────────────────────
