@@ -1,0 +1,180 @@
+name: Clean Build
+
+# Proves that the full workspace can be built from a fresh checkout without
+# relying on any pre-existing build artifacts.
+#
+# Problem this catches
+# --------------------
+# Local developer workspaces accumulate dist/ directories from previous builds.
+# A package can silently depend on another package's compiled output without
+# declaring the dependency correctly — `pnpm build` succeeds locally but would
+# fail on a clean machine.  This job builds everything from scratch in a fresh
+# GitHub Actions checkout, catching those hidden dependencies.
+#
+# Two complementary jobs run in parallel:
+#
+#   1. dependency-order  — calls scripts/validate-clean-build.mjs, which:
+#        a. Computes the topological build order from workspace manifests.
+#        b. Runs each package's build script in order.
+#        c. Verifies that every declared export path was produced.
+#        d. Reports the first failing package + missing artifact.
+#
+#   2. lockfile-integrity — proves the pnpm lockfile is consistent with the
+#        workspace manifests by running pnpm install --frozen-lockfile on a
+#        clean checkout.  Fails loudly when manifests and lockfile diverge.
+#
+# See scripts/validate-clean-build.mjs for the non-destructive clean-room
+# strategy (workspace files are never deleted or overwritten).
+# See docs/CONTRIBUTING.md for how to resolve drift.
+
+on:
+  push:
+    branches: [main]
+    paths:
+      - '**/package.json'
+      - 'pnpm-workspace.yaml'
+      - 'pnpm-lock.yaml'
+      - '**/tsconfig*.json'
+      - 'tsconfig.base.json'
+      - '.github/workflows/clean-build.yml'
+  pull_request:
+    paths:
+      - '**/package.json'
+      - 'pnpm-workspace.yaml'
+      - 'pnpm-lock.yaml'
+      - '**/tsconfig*.json'
+      - 'tsconfig.base.json'
+      - '.github/workflows/clean-build.yml'
+
+# Cancel superseded runs on the same ref to save CI minutes.
+concurrency:
+  group: clean-build-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  # ── 1. Topological dependency-order build ──────────────────────────────────
+  dependency-order:
+    name: Build in dependency order (clean checkout)
+    runs-on: ubuntu-latest
+
+    steps:
+      - name: Checkout (clean — no prior artifacts)
+        uses: actions/checkout@v4
+        # No `submodules: recursive` here intentionally — we want to test the
+        # pure TS workspace build, which does not need Forge submodules.
+
+      - name: Setup Node 22
+        uses: actions/setup-node@v4
+        with:
+          node-version: 22
+
+      - name: Setup pnpm
+        uses: pnpm/action-setup@v4
+        with:
+          version: 8
+
+      - name: Get pnpm store path
+        id: pnpm-cache
+        shell: bash
+        run: echo "dir=$(pnpm store path)" >> "$GITHUB_OUTPUT"
+
+      - name: Cache pnpm store
+        uses: actions/cache@v4
+        with:
+          path: ${{ steps.pnpm-cache.outputs.dir }}
+          key: pnpm-clean-build-${{ runner.os }}-${{ hashFiles('pnpm-lock.yaml') }}
+          restore-keys: |
+            pnpm-clean-build-${{ runner.os }}-
+
+      - name: Install dependencies (frozen lockfile)
+        # --frozen-lockfile ensures the installed graph exactly matches the
+        # committed lockfile.  Any drift between manifests and the lockfile
+        # causes this step to fail before the build even starts.
+        run: pnpm install --frozen-lockfile
+
+      - name: Validate clean build (dependency order)
+        # scripts/validate-clean-build.mjs:
+        #   - Discovers all workspace packages
+        #   - Topologically sorts them by declared workspace dependencies
+        #   - Builds each package in order and verifies declared exports exist
+        #   - Reports the first failing package + missing generated artifact
+        #   - Never deletes or modifies workspace files
+        run: node scripts/validate-clean-build.mjs
+
+      - name: Upload build log on failure
+        if: failure()
+        uses: actions/upload-artifact@v4
+        with:
+          name: clean-build-failure-log
+          path: |
+            **/tsconfig.tsbuildinfo
+          if-no-files-found: ignore
+
+  # ── 2. Lockfile integrity ──────────────────────────────────────────────────
+  lockfile-integrity:
+    name: Lockfile integrity check
+    runs-on: ubuntu-latest
+
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Setup Node 22
+        uses: actions/setup-node@v4
+        with:
+          node-version: 22
+
+      - name: Setup pnpm
+        uses: pnpm/action-setup@v4
+        with:
+          # Use the exact version declared in package.json#packageManager so the
+          # lockfile format and resolution algorithm are identical to what
+          # developers use locally.
+          version: 8
+
+      - name: Verify lockfile matches manifests
+        # --frozen-lockfile: abort if pnpm-lock.yaml would need to be updated.
+        # This catches manual edits to package.json that were not followed by
+        # `pnpm install` to regenerate the lockfile.
+        #
+        # On failure pnpm prints a clear error:
+        #   "ERR_PNPM_OUTDATED_LOCKFILE  Cannot install with frozen-lockfile
+        #    because pnpm-lock.yaml is not up to date with package.json"
+        #
+        # To fix: run `pnpm install` locally and commit the updated lockfile.
+        run: pnpm install --frozen-lockfile
+
+      - name: Confirm lockfile was not rewritten by install
+        # Double-check: if pnpm rewrote the lockfile despite --frozen-lockfile
+        # (which should not happen, but defends against pnpm bugs), fail here.
+        run: |
+          if ! git diff --exit-code pnpm-lock.yaml; then
+            echo "::error::pnpm-lock.yaml was modified by 'pnpm install --frozen-lockfile'."
+            echo "::error::This should not happen and indicates a pnpm version mismatch."
+            echo "::error::Ensure you are using pnpm@8 (declared in package.json#packageManager)."
+            exit 1
+          fi
+          echo "✅ pnpm-lock.yaml is unchanged — lockfile is consistent with manifests."
+
+  # ── 3. Import boundary check ───────────────────────────────────────────────
+  import-boundaries:
+    name: Cross-package import boundary check
+    runs-on: ubuntu-latest
+
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Setup Node 22
+        uses: actions/setup-node@v4
+        with:
+          node-version: 22
+
+      # This check is a dependency-free static scan — no pnpm install needed.
+      - name: Check cross-package import boundaries
+        # scripts/check-import-boundaries.mjs:
+        #   - Scans every workspace package's source files
+        #   - Flags imports from other packages that bypass the exports map
+        #   - Reports violations with file + line + how to fix
+        #   - Allowlisted intentional exceptions are documented in the script
+        run: node scripts/check-import-boundaries.mjs

@@ -27,6 +27,7 @@ on:
   pull_request:
 
 jobs:
+  # ── Dependency-free repository contract checks ─────────────────────────────
   validate:
     name: Validate repository contracts
     runs-on: ubuntu-latest
