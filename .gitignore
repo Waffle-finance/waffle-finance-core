@@ -96,6 +96,8 @@ yarn.lock
 html-report/
 blob-reports/
 junit.xml
+testsnapshot*
+testsnapshots/
 
 # Playwright / Cypress / E2E artifacts
 e2e-results/

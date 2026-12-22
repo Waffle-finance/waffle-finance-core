@@ -16,6 +16,7 @@
     "seed-demo": "tsx scripts/seed-demo.ts",
     "db:backup": "tsx scripts/db-backup.ts",
     "db:restore": "tsx scripts/db-restore.ts",
+    "db:restore-drill": "tsx scripts/db-restore-drill.ts"
     "db:validate-migrations": "tsx scripts/validate-migrations.ts",
     "generate-key": "node scripts/generate-key.mjs",
     "secrets:rotate": "tsx scripts/rotate-secret-keys.ts"

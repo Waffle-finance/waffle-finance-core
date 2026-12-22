@@ -166,6 +166,19 @@ for SQLite the `*.pre-restore-<timestamp>.bak` is additional recovery material.
 PostgreSQL has no automatic pre-restore safety copy. Do not blindly downgrade a
 migrated database or resume traffic until the selected recovery target passes.
 
+## Recovery objectives
+
+| Objective | Target | Measured by |
+|-----------|--------|-------------|
+| RTO (Recovery Time Objective) | 30 seconds | `db:restore-drill` total duration |
+| RPO (Recovery Point Objective) | 60 seconds | Backup cadence vs. last transaction |
+
+The restore drill (`pnpm --filter @wafflefinance/coordinator db:restore-drill`) seeds a
+known dataset, backs it up, restores it into an isolated scratch database, and
+verifies schema integrity, order counts, and coordinator readiness against these
+targets. It never targets production by default — `--target-production` is
+required to point at `DATABASE_URL`.
+
 ## Notes
 
 - The coordinator database is designed as a cache of on-chain state, but backups
