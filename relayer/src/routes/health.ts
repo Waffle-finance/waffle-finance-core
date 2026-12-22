@@ -29,6 +29,7 @@ import { Router } from 'express';
 import type { Request, Response } from 'express';
 import { getMonitor } from '../services/monitoring.js';
 import { getCoordinatorClient } from '../services/coordinator-client.js';
+import type { SignerReadinessService } from '../signer-readiness.js';
 
 // ---------------------------------------------------------------------------
 // Config accessor — reads RPC URLs directly from environment variables so
@@ -95,7 +96,9 @@ export type DependencyKind = 'rpc_connectivity' | 'order_processing';
  * Maps a readiness check name to its dependency kind.
  */
 function dependencyKindFor(name: string): DependencyKind {
-  return name === 'coordinator' ? 'order_processing' : 'rpc_connectivity';
+  return name === 'coordinator' || name.startsWith('signer_')
+    ? 'order_processing'
+    : 'rpc_connectivity';
 }
 
 // ---------------------------------------------------------------------------
@@ -513,7 +516,7 @@ async function buildReadinessChecks(
 // Router
 // ---------------------------------------------------------------------------
 
-export function healthRouter(): Router {
+export function healthRouter(signerReadiness?: SignerReadinessService): Router {
   const router = Router();
   const startedAt = Date.now();
   // Per-router probe registry: persists across requests so a later /readyz
@@ -534,6 +537,17 @@ export function healthRouter(): Router {
   router.get('/readyz', async (_req: Request, res: Response) => {
     try {
       const checks = await buildReadinessChecks(probeRegistry);
+      if (signerReadiness) {
+        const snapshot = await signerReadiness.refresh();
+        for (const signerCheck of snapshot.checks) {
+          checks.push({
+            name: `signer_${signerCheck.chain}_${signerCheck.name}`,
+            ok: signerCheck.status === 'ready' || signerCheck.status === 'not_required',
+            detail: signerCheck.code,
+            kind: 'order_processing',
+          });
+        }
+      }
       // A "disabled_placeholder" check is ok=true but is not required for
       // overall readiness — only genuinely configured dependencies matter.
       const ok = checks.every((c) => c.ok);

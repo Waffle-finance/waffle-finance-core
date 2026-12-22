@@ -8,6 +8,11 @@
  *   2 — cleanup: orphaned / stale order archival
  *   3 — maintenance: health checks, batch reconciliation
  *
+ * A queued job gains one effective priority level per minute, capped at 0.
+ * Within an effective priority, older `createdAt` sorts first, then job ID.
+ * Thus priority 3 reaches the live-settlement class within three minutes;
+ * the bound assumes the job remains eligible and execution slots keep freeing.
+ *
  * Concurrency model
  * -----------------
  * Three nested guards prevent RPC overload:
@@ -16,10 +21,10 @@
  *   3. Per-priority cap — high-priority work can always make progress even
  *      when lower-priority jobs are saturating the global pool
  *
- * The scheduler loop runs every `tickIntervalMs` (default 50 ms). Each tick:
- *   - Drains the priority queue from highest → lowest priority.
- *   - Skips any job whose slot cannot be reserved (type or priority cap full).
- *   - Stops when the global cap is reached or the queue is empty.
+ * The scheduler loop runs every `tickIntervalMs` (default 50 ms). Each tick
+ * dispatches the highest-ranked job whose type and priority limits allow it.
+ * It skips jobs blocked by those limits rather than leaving available capacity
+ * idle, and stops when the global cap is reached or no queued job can run.
  *
  * Job lifecycle
  * -------------
@@ -46,8 +51,11 @@
  * Retry
  * -----
  * Jobs with retryCount < maxRetries are re-enqueued at their original priority
- * after a failed execution. The retry count is incremented before re-enqueue,
- * so retries do not starve higher-priority new work.
+ * after a failed execution. The retry count is incremented before re-enqueue;
+ * their original createdAt is retained so retrying cannot reset aging.
+ * Retryable failures use bounded, jittered exponential backoff per explicit
+ * chain/provider scope; jobs without one are isolated by job ID. A cooling
+ * scope is skipped during dequeue so eligible work on other scopes can run.
  *
  * Metrics
  * -------
@@ -81,8 +89,41 @@ import {
   jobQueueCapacityUtilization,
 } from './metrics.js';
 import { getLogger } from '../../logger.js';
+import { explainJobPriority, type JobPriorityExplanation } from './priority-policy.js';
+import {
+  calculateJobRetryDelay,
+  classifyJobFailure,
+  JOB_RETRY_STATE_RESET_MS,
+  MAX_JOB_RETRY_SCOPES,
+  resolveJobRetryScope,
+  type ResolvedJobRetryScope,
+} from './retry-backoff.js';
 
 const log = getLogger().child({ service: 'job-manager' });
+
+interface RetryBackoffState {
+  failureCount: number;
+  failureClass: NonNullable<Job['failureClass']>;
+  nextRetryAt: number;
+  lastFailureAt: number;
+}
+
+function safeErrorType(error: unknown): string {
+  if (!(error instanceof Error)) return typeof error;
+  return /^[A-Za-z][A-Za-z0-9_]{0,63}$/.test(error.name) ? error.name : 'Error';
+}
+
+function safeRetryScope(scope: ResolvedJobRetryScope): {
+  kind: ResolvedJobRetryScope['kind'];
+  chain: string;
+  providerFingerprint?: string;
+} {
+  return {
+    kind: scope.kind,
+    chain: scope.chain,
+    providerFingerprint: scope.providerFingerprint,
+  };
+}
 
 // ---------------------------------------------------------------------------
 // Executor registry
@@ -135,6 +176,8 @@ export class JobManagerService implements IJobManagerService {
   private readonly limiter: ConcurrencyLimiter;
   private readonly registry = new Map<string, Job>(); // id → Job (all states)
   private readonly executors = new Map<JobType, JobExecutor>();
+  private readonly retryBackoffs = new Map<string, RetryBackoffState>();
+  private readonly retryScopes = new WeakMap<Job, ResolvedJobRetryScope>();
 
   private tickHandle: NodeJS.Timeout | null = null;
   private readonly tickIntervalMs: number;
@@ -250,15 +293,25 @@ export class JobManagerService implements IJobManagerService {
   }
 
   private admit(job: Job): string {
+    const queuedAt = Date.now();
     const enriched: Job = {
       ...job,
       status: 'pending' as JobStatus,
-      createdAt: job.createdAt ?? Date.now(),
+      createdAt: job.createdAt ?? queuedAt,
+      queuedAt,
       retryCount: job.retryCount ?? 0,
       maxRetries: job.maxRetries ?? 0,
     };
 
+    const retryScope = resolveJobRetryScope(enriched);
+    const backoff = this.retryBackoffs.get(retryScope.key);
+    if (backoff && queuedAt < backoff.nextRetryAt) {
+      enriched.nextRetryAt = backoff.nextRetryAt;
+      enriched.retryScopeFailureClass = backoff.failureClass;
+    }
+
     this.registry.set(enriched.id, enriched);
+    this.retryScopes.set(enriched, retryScope);
     this.queue.enqueue(enriched, enriched.priority);
 
     this.totalSubmitted++;
@@ -266,7 +319,15 @@ export class JobManagerService implements IJobManagerService {
     this.refreshGauges();
 
     log.debug(
-      { jobId: enriched.id, type: enriched.type, priority: enriched.priority },
+      {
+        jobId: enriched.id,
+        type: enriched.type,
+        priority: enriched.priority,
+        priorityExplanation: explainJobPriority(enriched, queuedAt),
+        retryScope: safeRetryScope(retryScope),
+        failureClass: enriched.retryScopeFailureClass,
+        nextRetryAt: enriched.nextRetryAt ?? null,
+      },
       '[job-manager] job submitted'
     );
 
@@ -413,10 +474,13 @@ export class JobManagerService implements IJobManagerService {
 
   clear(): void {
     this.queue.clear();
+    this.retryBackoffs.clear();
     // Keep completed/failed records for audit but remove pending ones from registry
     for (const [id, job] of this.registry.entries()) {
       if (job.status === 'pending') {
         job.status = 'cancelled';
+        job.nextRetryAt = undefined;
+        job.retryScopeFailureClass = undefined;
         job.completedAt = Date.now();
         this.totalCancelled++;
         this.retainTerminal(job);
@@ -432,29 +496,30 @@ export class JobManagerService implements IJobManagerService {
   // --------------------------------------------------------------------------
 
   private tick(): void {
+    this.pruneRetryBackoffs(Date.now());
     if (this.paused || this.queue.isEmpty()) return;
 
     // Drain as many jobs as concurrency allows in one tick.
     let dispatched = 0;
 
     while (!this.queue.isEmpty()) {
-      const next = this.queue.peek();
-      if (!next) break;
-
-      if (!this.limiter.canExecute(next.type, next.priority)) {
-        // Cannot start this job right now. In a strict priority model we stop —
-        // we do not skip ahead to a lower-priority job. This prevents
-        // lower-priority work from consuming slots that a high-priority job
-        // is waiting for.
-        break;
-      }
-
-      const job = this.queue.dequeue();
+      const selectedAt = Date.now();
+      const job = this.queue.dequeueEligible(
+        (candidate) =>
+          this.limiter.canExecute(candidate.type, candidate.priority) &&
+          this.isRetryReady(candidate, selectedAt),
+        selectedAt,
+      );
       if (!job) break;
 
       // Reserve slot and execute asynchronously
-      this.limiter.reserve(job.type, job.priority);
-      this.execute(job);
+      if (!this.limiter.reserve(job.type, job.priority)) {
+        this.queue.enqueue(job, job.priority);
+        break;
+      }
+      job.nextRetryAt = undefined;
+      job.retryScopeFailureClass = undefined;
+      this.execute(job, explainJobPriority(job, selectedAt));
       dispatched++;
     }
 
@@ -468,8 +533,11 @@ export class JobManagerService implements IJobManagerService {
   // Execution
   // --------------------------------------------------------------------------
 
-  private async execute(job: Job): Promise<void> {
-    const waitMs = Date.now() - job.createdAt;
+  private async execute(
+    job: Job,
+    priorityExplanation: JobPriorityExplanation,
+  ): Promise<void> {
+    const waitMs = Math.max(0, Date.now() - (job.queuedAt ?? job.createdAt));
     this.recordSample(this.waitSamples, waitMs);
     jobWaitDurationSeconds.observe(
       { type: job.type, priority: String(job.priority) },
@@ -481,7 +549,13 @@ export class JobManagerService implements IJobManagerService {
     this.refreshGauges();
 
     log.debug(
-      { jobId: job.id, type: job.type, priority: job.priority, waitMs },
+      {
+        jobId: job.id,
+        type: job.type,
+        priority: job.priority,
+        priorityExplanation,
+        waitMs,
+      },
       '[job-manager] executing job'
     );
 
@@ -492,10 +566,10 @@ export class JobManagerService implements IJobManagerService {
         throw new Error(`No executor registered for job type: ${job.type}`);
       }
       job.result = await executor(job);
+      this.clearRetryBackoff(job);
       this.completeJob(job);
     } catch (err: unknown) {
-      const message = err instanceof Error ? err.message : String(err);
-      this.failJob(job, message);
+      this.failJob(job, err);
     } finally {
       this.limiter.release(job.type, job.priority);
       this.refreshGauges();
@@ -525,20 +599,46 @@ export class JobManagerService implements IJobManagerService {
     );
   }
 
-  private failJob(job: Job, errorMessage: string): void {
+  private failJob(job: Job, error: unknown): void {
     const processMs = Date.now() - (job.startedAt ?? Date.now());
+    const now = Date.now();
+    const errorMessage = error instanceof Error ? error.message : String(error);
+    const failureClass = classifyJobFailure(error, job.retryScope?.chain);
+    const scope = this.getRetryScope(job);
+    let backoffState: RetryBackoffState | undefined;
+    let backoffMs: number | undefined;
+
     job.error = errorMessage;
+    job.failureClass = failureClass;
+
+    if (failureClass !== 'terminal') {
+      backoffMs = this.recordRetryBackoff(scope, failureClass, now);
+      backoffState = this.retryBackoffs.get(scope.key);
+    }
 
     // Retry if allowed
-    if (job.retryCount < job.maxRetries) {
+    if (failureClass !== 'terminal' && job.retryCount < job.maxRetries && backoffState) {
       job.retryCount++;
       job.status = 'pending';
       job.startedAt = undefined;
-      job.createdAt = Date.now(); // Reset for wait-time tracking on retry
+      job.queuedAt = now;
+      job.nextRetryAt = backoffState.nextRetryAt;
+      job.retryScopeFailureClass = failureClass;
       this.queue.enqueue(job, job.priority);
 
       log.warn(
-        { jobId: job.id, type: job.type, retryCount: job.retryCount, maxRetries: job.maxRetries, error: errorMessage },
+        {
+          jobId: job.id,
+          type: job.type,
+          retryCount: job.retryCount,
+          maxRetries: job.maxRetries,
+          errorType: safeErrorType(error),
+          failureClass,
+          retryScope: safeRetryScope(scope),
+          backoffMs,
+          nextRetryAt: job.nextRetryAt,
+          priorityExplanation: explainJobPriority(job),
+        },
         '[job-manager] job failed, retrying'
       );
       return;
@@ -547,15 +647,103 @@ export class JobManagerService implements IJobManagerService {
     // No retries left
     this.recordSample(this.processSamples, processMs);
     job.status = 'failed';
+    job.nextRetryAt = undefined;
+    job.retryScopeFailureClass = undefined;
     job.completedAt = Date.now();
     this.totalFailed++;
     jobFailedTotal.inc({ type: job.type });
     this.retainTerminal(job);
 
     log.error(
-      { jobId: job.id, type: job.type, error: errorMessage },
+      {
+        jobId: job.id,
+        type: job.type,
+        errorType: safeErrorType(error),
+        failureClass,
+        retryable: false,
+        retryScope: safeRetryScope(scope),
+        scopeNextRetryAt: backoffState?.nextRetryAt ?? null,
+      },
       '[job-manager] job failed permanently'
     );
+  }
+
+  private isRetryReady(job: Job, now: number): boolean {
+    const state = this.retryBackoffs.get(this.getRetryScope(job).key);
+    return !state || now >= state.nextRetryAt;
+  }
+
+  private clearRetryBackoff(job: Job): void {
+    const scopeKey = this.getRetryScope(job).key;
+    if (!this.retryBackoffs.delete(scopeKey)) return;
+    for (const queuedJob of this.registry.values()) {
+      if (queuedJob.status === 'pending' && this.getRetryScope(queuedJob).key === scopeKey) {
+        queuedJob.nextRetryAt = undefined;
+        queuedJob.retryScopeFailureClass = undefined;
+      }
+    }
+  }
+
+  private getRetryScope(job: Job): ResolvedJobRetryScope {
+    let scope = this.retryScopes.get(job);
+    if (!scope) {
+      scope = resolveJobRetryScope(job);
+      this.retryScopes.set(job, scope);
+    }
+    return scope;
+  }
+
+  private recordRetryBackoff(
+    scope: ResolvedJobRetryScope,
+    failureClass: NonNullable<Job['failureClass']>,
+    now: number,
+  ): number {
+    this.pruneRetryBackoffs(now);
+    if (!this.retryBackoffs.has(scope.key) && this.retryBackoffs.size >= MAX_JOB_RETRY_SCOPES) {
+      let oldestKey: string | undefined;
+      let oldestFailureAt = Number.POSITIVE_INFINITY;
+      for (const [key, state] of this.retryBackoffs) {
+        if (
+          state.lastFailureAt < oldestFailureAt ||
+          (state.lastFailureAt === oldestFailureAt &&
+            (oldestKey === undefined || key < oldestKey))
+        ) {
+          oldestKey = key;
+          oldestFailureAt = state.lastFailureAt;
+        }
+      }
+      if (oldestKey !== undefined) this.retryBackoffs.delete(oldestKey);
+    }
+
+    const previous = this.retryBackoffs.get(scope.key);
+    const failureCount =
+      previous && now - previous.lastFailureAt <= JOB_RETRY_STATE_RESET_MS
+        ? previous.failureCount + 1
+        : 1;
+    const delay = calculateJobRetryDelay(failureCount, failureClass);
+    const state: RetryBackoffState = {
+      failureCount,
+      failureClass,
+      nextRetryAt: now + delay,
+      lastFailureAt: now,
+    };
+    this.retryBackoffs.set(scope.key, state);
+
+    for (const job of this.registry.values()) {
+      if (job.status === 'pending' && this.getRetryScope(job).key === scope.key) {
+        job.nextRetryAt = state.nextRetryAt;
+        job.retryScopeFailureClass = state.failureClass;
+      }
+    }
+    return delay;
+  }
+
+  private pruneRetryBackoffs(now: number): void {
+    for (const [key, state] of this.retryBackoffs) {
+      if (now - state.lastFailureAt > JOB_RETRY_STATE_RESET_MS) {
+        this.retryBackoffs.delete(key);
+      }
+    }
   }
 
   // --------------------------------------------------------------------------
