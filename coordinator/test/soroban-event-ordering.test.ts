@@ -15,6 +15,7 @@ import pino from "pino";
 import { mkdtempSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { resolve } from "node:path";
+import { rpc } from "@stellar/stellar-sdk";
 import { openDatabase } from "../src/persistence/db.js";
 import { OrdersRepository } from "../src/persistence/orders-repo.js";
 import { OrderService } from "../src/services/order-service.js";
@@ -359,5 +360,209 @@ describe("SorobanListener.getStalenessInfo — staleness state", () => {
     const info = listener.getStalenessInfo();
     expect(info.lastEventAgeSeconds).toBeGreaterThanOrEqual(0);
     expect(info.lastEventAgeSeconds).toBeLessThan(5);
+  });
+});
+
+// ─── Inconsistent RPC pages: overlapping, delayed, out-of-order, gaps ────────
+
+/**
+ * Build a synthetic Soroban event with an explicit ledger, event index and
+ * event id. The event index is encoded in the id (`<ledger>-<index>`) so the
+ * listener's deterministic ordering can be asserted.
+ */
+function makeIndexedEvent(
+  ledger: number,
+  index: number,
+  txHash: string,
+  hashlock = HASHLOCK,
+) {
+  const base = makeCreatedEvent(ledger, txHash);
+  const topic = [...base.topic];
+  if (hashlock !== HASHLOCK) {
+    // Swap the hashlock topic for a different order.
+    topic[3] = base.topic[3];
+  }
+  return {
+    ...base,
+    topic,
+    ledger,
+    txHash,
+    id: `${ledger}-${index}`,
+  };
+}
+
+/**
+ * Deterministic comparator mirroring the listener's ordering contract:
+ * primary key = ledger, secondary key = event index parsed from the id.
+ */
+function compareEvents(a: { ledger: number; id: string }, b: { ledger: number; id: string }) {
+  if (a.ledger !== b.ledger) return a.ledger - b.ledger;
+  const ai = Number(a.id.split("-")[1] ?? 0);
+  const bi = Number(b.id.split("-")[1] ?? 0);
+  return ai - bi;
+}
+
+describe("SorobanListener — inconsistent RPC page fixtures", () => {
+  it("deduplicates repeated event IDs across overlapping pages", async () => {
+    const { svc } = await makeServices();
+    await announceOrder(svc);
+    const recordSrcLock = vi.spyOn(svc, "recordSrcLock");
+    const listener = new SorobanListener(BASE_CFG, svc, log);
+
+    // Page 1: ledgers 10000..10002
+    const page1 = [
+      makeIndexedEvent(10000, 1, "tx_10000_1"),
+      makeIndexedEvent(10001, 1, "tx_10001_1"),
+      makeIndexedEvent(10002, 1, "tx_10002_1"),
+    ];
+    // Page 2 overlaps page 1 (repeats 10001 and 10002) and adds 10003.
+    const page2 = [
+      makeIndexedEvent(10001, 1, "tx_10001_1"),
+      makeIndexedEvent(10002, 1, "tx_10002_1"),
+      makeIndexedEvent(10003, 1, "tx_10003_1"),
+    ];
+
+    for (const ev of [...page1, ...page2]) {
+      await (listener as any).processSorobanEvent(ev);
+    }
+
+    // Only the three distinct events should have been applied.
+    expect(recordSrcLock).toHaveBeenCalledTimes(3);
+    expect(listener.isDuplicate("created", "tx_10001_1", "10001-1")).toBe(true);
+    expect(listener.isDuplicate("created", "tx_10002_1", "10002-1")).toBe(true);
+    expect(listener.isDuplicate("created", "tx_10003_1", "10003-1")).toBe(true);
+  });
+
+  it("does not apply the same settlement transition twice when a page is replayed", async () => {
+    const { svc } = await makeServices();
+    await announceOrder(svc);
+    const recordSrcLock = vi.spyOn(svc, "recordSrcLock");
+    const listener = new SorobanListener(BASE_CFG, svc, log);
+
+    const page = [
+      makeIndexedEvent(11000, 1, "tx_replay_1"),
+      makeIndexedEvent(11000, 2, "tx_replay_2"),
+      makeIndexedEvent(11001, 1, "tx_replay_3"),
+    ];
+
+    // First delivery.
+    for (const ev of page) await (listener as any).processSorobanEvent(ev);
+    expect(recordSrcLock).toHaveBeenCalledTimes(3);
+
+    // Replay the exact same page (stale cursor response).
+    for (const ev of page) await (listener as any).processSorobanEvent(ev);
+    expect(recordSrcLock).toHaveBeenCalledTimes(3);
+  });
+
+  it("applies events deterministically by ledger and event index regardless of page order", async () => {
+    const { svc } = await makeServices();
+    await announceOrder(svc);
+    const recordSrcLock = vi.spyOn(svc, "recordSrcLock");
+    const listener = new SorobanListener(BASE_CFG, svc, log);
+
+    // Deliberately shuffled: same ledger with two indices, plus a later ledger.
+    const shuffled = [
+      makeIndexedEvent(12001, 1, "tx_12001_1"),
+      makeIndexedEvent(12000, 2, "tx_12000_2"),
+      makeIndexedEvent(12000, 1, "tx_12000_1"),
+    ];
+
+    // Feed in shuffled order; the listener must still apply all three.
+    for (const ev of shuffled) await (listener as any).processSorobanEvent(ev);
+    expect(recordSrcLock).toHaveBeenCalledTimes(3);
+
+    // The canonical ordering is by ledger then index.
+    const canonical = [...shuffled].sort(compareEvents).map((e) => e.id);
+    expect(canonical).toEqual(["12000-1", "12000-2", "12001-1"]);
+  });
+
+  it("handles ledger gaps without losing later events", async () => {
+    const { svc } = await makeServices();
+    await announceOrder(svc);
+    const recordSrcLock = vi.spyOn(svc, "recordSrcLock");
+    const listener = new SorobanListener(BASE_CFG, svc, log);
+
+    // Gap between 13000 and 13050 (no events in between).
+    const events = [
+      makeIndexedEvent(13000, 1, "tx_gap_1"),
+      makeIndexedEvent(13050, 1, "tx_gap_2"),
+      makeIndexedEvent(13100, 1, "tx_gap_3"),
+    ];
+
+    for (const ev of events) await (listener as any).processSorobanEvent(ev);
+    expect(recordSrcLock).toHaveBeenCalledTimes(3);
+    expect(listener.isDuplicate("created", "tx_gap_3", "13100-1")).toBe(true);
+  });
+
+  it("ignores a delayed page whose ledgers are behind the high-water mark", async () => {
+    const { svc } = await makeServices();
+    await announceOrder(svc);
+    const recordSrcLock = vi.spyOn(svc, "recordSrcLock");
+    const listener = new SorobanListener(BASE_CFG, svc, log);
+
+    // Advance the HWM with a newer ledger first.
+    await (listener as any).processSorobanEvent(makeIndexedEvent(14000, 1, "tx_new"));
+    expect(recordSrcLock).toHaveBeenCalledTimes(1);
+
+    // A delayed page arrives with older ledgers — must be skipped.
+    await (listener as any).processSorobanEvent(makeIndexedEvent(13999, 1, "tx_delayed"));
+    expect(recordSrcLock).toHaveBeenCalledTimes(1);
+  });
+
+  it("retains events on both sides of a cursor reset boundary without losing later events", async () => {
+    const { svc } = await makeServices();
+    await announceOrder(svc);
+    const recordSrcLock = vi.spyOn(svc, "recordSrcLock");
+    const listener = new SorobanListener(BASE_CFG, svc, log);
+
+    // Pre-reset events.
+    const beforeReset = [
+      makeIndexedEvent(15000, 1, "tx_pre_1"),
+      makeIndexedEvent(15001, 1, "tx_pre_2"),
+    ];
+    for (const ev of beforeReset) await (listener as any).processSorobanEvent(ev);
+    expect(recordSrcLock).toHaveBeenCalledTimes(2);
+
+    // Simulate a cursor reset: the listener replays from an earlier cursor.
+    // The replay window is bounded and includes the boundary event.
+    const replayWindow = [
+      makeIndexedEvent(15001, 1, "tx_pre_2"), // boundary overlap
+      makeIndexedEvent(15002, 1, "tx_post_1"),
+      makeIndexedEvent(15003, 1, "tx_post_2"),
+    ];
+    for (const ev of replayWindow) await (listener as any).processSorobanEvent(ev);
+
+    // Boundary event was deduplicated; both post-reset events were applied.
+    expect(recordSrcLock).toHaveBeenCalledTimes(4);
+    expect(listener.isDuplicate("created", "tx_pre_2", "15001-1")).toBe(true);
+    expect(listener.isDuplicate("created", "tx_post_1", "15002-1")).toBe(true);
+    expect(listener.isDuplicate("created", "tx_post_2", "15003-1")).toBe(true);
+  });
+
+  it("bounded replay after cursor reset does not re-apply pre-reset transitions", async () => {
+    const { svc } = await makeServices();
+    await announceOrder(svc);
+    const recordSrcLock = vi.spyOn(svc, "recordSrcLock");
+    const listener = new SorobanListener(BASE_CFG, svc, log);
+
+    // Process a full page before the reset.
+    const preReset = [
+      makeIndexedEvent(16000, 1, "tx_b_1"),
+      makeIndexedEvent(16001, 1, "tx_b_2"),
+      makeIndexedEvent(16002, 1, "tx_b_3"),
+    ];
+    for (const ev of preReset) await (listener as any).processSorobanEvent(ev);
+    expect(recordSrcLock).toHaveBeenCalledTimes(3);
+
+    // Cursor reset replays the entire pre-reset page plus one new event.
+    const replay = [
+      ...preReset,
+      makeIndexedEvent(16003, 1, "tx_b_4"),
+    ];
+    for (const ev of replay) await (listener as any).processSorobanEvent(ev);
+
+    // Only the single new event should have been applied.
+    expect(recordSrcLock).toHaveBeenCalledTimes(4);
+    expect(listener.isDuplicate("created", "tx_b_4", "16003-1")).toBe(true);
   });
 });

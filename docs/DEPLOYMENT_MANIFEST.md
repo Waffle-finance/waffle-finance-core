@@ -149,6 +149,76 @@ Before requesting review:
 
 ---
 
+## 8. Versioned schema (`schemaVersion`)
+
+Every deployment manifest must carry a `"schemaVersion"` field.  This field
+selects the validation ruleset in `scripts/validate-deployment-schema.mjs`
+and prevents loosely shaped JSON from being silently accepted as valid
+deployment metadata.
+
+```jsonc
+{
+  "schemaVersion": 1,
+  "network": "testnet",
+  ...
+}
+```
+
+**Current version:** `1`
+
+### Why this matters
+
+Without a schema version, adding a new required field to the validator
+silently rejects all existing manifests without telling the operator _why_.
+With a version, the validator can distinguish:
+
+- An old manifest that predates the field (migration required).
+- A manifest from an incompatible future version (upgrade tooling required).
+- A manifest with the wrong version for the declared network (see below).
+
+### Cross-network mismatch guard
+
+`validate-deployment-schema.mjs` accepts an optional `expectedNetwork`
+argument when called programmatically.  When supplied, any mismatch between
+the manifest's declared `network` and the expected network produces an
+explicit `ENVIRONMENT_MISMATCH` error:
+
+```
+deployments.testnet.json:network — ENVIRONMENT_MISMATCH: manifest declares
+network "testnet" (production=false) but caller expected "mainnet"
+(production=true). A testnet manifest cannot be accepted as mainnet metadata
+without an explicit override.
+```
+
+This is the primary safeguard against an operator accidentally loading a
+testnet deployment file into a production service.  Services that load the
+manifest at startup should pass their own environment name so the check runs
+at boot, before any RPC call is made.
+
+### Running schema validation
+
+```bash
+# Validate all deployments.*.json files
+pnpm validate:deployment-schema
+
+# Run the built-in fixture suite (valid, incomplete, duplicate, cross-network)
+node scripts/validate-deployment-schema.mjs --fixtures
+```
+
+### Migrating an existing manifest
+
+1. Add `"schemaVersion": 1` to the top-level object.
+2. Run `pnpm validate:deployment-schema` — it will report any other missing
+   fields alongside the schema version error.
+3. Fix all reported errors, then open a PR with the manifest update.
+
+The existing `pnpm validate:deployments` script
+(`scripts/validate-deployments.mjs`) continues to run the full cross-source
+check (env example files, `docs/OPERATIONS.md` synchronisation).  The new
+schema check is a prerequisite that runs before it.
+
+---
+
 ## 7. Where this fits in the release process
 
 Full contract deployment steps (environment setup, RPC verification, signer

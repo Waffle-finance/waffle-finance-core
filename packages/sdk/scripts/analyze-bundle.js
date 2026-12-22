@@ -28,6 +28,7 @@
 
 import fs from "fs";
 import path from "path";
+import { execFileSync } from "child_process";
 import { fileURLToPath } from "url";
 
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
@@ -37,6 +38,34 @@ const pkgPath = path.join(pkgDir, "package.json");
 
 /** Conditions a consumer's resolver may pick, in the order we declare them. */
 const CONDITIONS = ["types", "import"];
+
+/**
+ * Representative deep imports that must NOT resolve through the package
+ * `exports` map. These are the paths a consumer would reach for if the
+ * boundary leaked; each one is expected to be rejected by Node's resolver.
+ */
+const INTERNAL_DEEP_IMPORTS = [
+  "dist/index.js",
+  "dist/internal/index.js",
+  "dist/utils/index.js",
+  "dist/types/index.js",
+];
+
+/** Run a tiny ESM import in a clean Node process; true if it resolves. */
+function canImportFromPackage(specifier) {
+  const script =
+    `import(${JSON.stringify(specifier)})` +
+    `.then(() => process.exit(0), () => process.exit(1));`;
+  try {
+    execFileSync(process.execPath, ["--input-type=module", "-e", script], {
+      cwd: pkgDir,
+      stdio: "ignore",
+    });
+    return true;
+  } catch {
+    return false;
+  }
+}
 
 function fail(msg) {
   console.error(`❌ ${msg}`);
@@ -167,6 +196,30 @@ function analyze() {
     .map(({ subpath }) => subpath);
   if (missingTypes.length === 0) pass("every subpath ships a colocated .d.ts");
   else ok = fail(`subpaths missing a .d.ts: ${missingTypes.join(", ")}`);
+
+  // ── 5. Every declared export resolves from the built artifact ────────────
+  console.log("\nPublic export resolution (clean Node process):");
+  const pkgName = pkg.name;
+  for (const { subpath } of entries) {
+    if (subpath === "./package.json") continue;
+    const specifier = subpath === "." ? pkgName : `${pkgName}/${subpath.replace(/^\.\//, "")}`;
+    if (canImportFromPackage(specifier)) {
+      pass(`${specifier} resolves from the built package`);
+    } else {
+      ok = fail(`${specifier} does not resolve from the built package`);
+    }
+  }
+
+  // ── 6. Internal deep imports stay inaccessible ───────────────────────────
+  console.log("\nInternal deep-import rejection:");
+  for (const deep of INTERNAL_DEEP_IMPORTS) {
+    const specifier = `${pkgName}/${deep}`;
+    if (canImportFromPackage(specifier)) {
+      ok = fail(`${specifier} resolved — internal module is exposed through package exports`);
+    } else {
+      pass(`${specifier} rejected by package exports`);
+    }
+  }
 
   console.log("");
   if (ok) {

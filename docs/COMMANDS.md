@@ -85,6 +85,52 @@ cd soroban && cargo test test_refund_after_timelock -- --nocapture
 > Soroban contracts are a Cargo workspace outside the pnpm workspace; no
 > `pnpm` command reaches them. Run all commands from the `soroban/` directory.
 
+#### Repeatable Soroban CI workflow (issue #1038)
+
+CI (`.github/workflows/soroban-contracts.yml`) pins the Rust toolchain, the
+`wasm32-unknown-unknown` target, and the Stellar CLI so contract checks do not
+depend on a contributor's local setup. The pinned versions are declared in the
+workflow's `env` block (and mirrored in the dev container); check that file for
+the current values before running locally. The exact local equivalent is:
+
+```bash
+# 1. Install and select the pinned Rust toolchain and wasm target
+rustup toolchain install <pinned-rust-version> --profile minimal
+rustup target add wasm32-unknown-unknown --toolchain <pinned-rust-version>
+rustup override set <pinned-rust-version>
+
+# 2. Verify the Stellar CLI version matches CI
+stellar --version   # must match the pinned stellar-cli version in the workflow
+
+# 3. Formatting check
+cd soroban && cargo fmt --all -- --check
+
+# 4. Tests (locked to Cargo.lock)
+cd soroban && cargo test --workspace --locked
+
+# 5. Release wasm build
+cd soroban && cargo build --workspace --target wasm32-unknown-unknown --release --locked
+```
+
+CI logs print the resolved `rustc --version`, `cargo --version`, and
+`stellar --version` so every run records the toolchain used.
+
+**Cache troubleshooting.** If builds or tests behave unexpectedly (stale
+artifacts, dependency resolution errors, or a cache restored from a different
+toolchain), clear the local and CI caches and retry:
+
+```bash
+# Local: clear the Cargo registry/git caches and the Soroban build output
+rm -rf ~/.cargo/registry ~/.cargo/git soroban/target
+
+# Then re-run the workflow steps above
+```
+
+In CI, bump the cache key in `.github/workflows/soroban-contracts.yml` (the
+`actions/cache` key includes the pinned Rust version and `Cargo.lock` hash) to
+force a fresh cache entry.
+=======
+
 ### SDK — prerequisite build step
 
 Services that import `@wafflefinance/sdk` from its compiled output
@@ -233,13 +279,64 @@ packages whose tests import them; `typecheck` is its only own check.
 | --- | --- | --- |
 | `test` | `vitest run` | Cross-package flows against running services |
 | `test:smoke` | `vitest run cross-chain.test.ts solana-settlement.test.ts solana-timeout-refund.test.ts lifecycle-cases.test.ts` | Deterministic local degraded-mode subset: timeout, duplicate-event (double-claim/refund idempotency), and recovery/backstop-refund cases — no wallets or RPC endpoints |
-| `test:recovery` | `vitest run recovery-exercise.test.ts destination-failure-source-refund.test.ts` | Deterministic local recovery exercise: failed destination leg → invalid-preimage and premature-refund rejections → permissionless source refund to the terminal `Refunded` state; no coordinator authority involved. See [`e2e/RECOVERY_EXERCISE.md`](../e2e/RECOVERY_EXERCISE.md) |
+| `test:devnet` | `vitest run devnet.test.ts` | **Opt-in** live Solana devnet settlement + refund run (see below); skipped unless explicitly enabled |
 | `test:watch` | `vitest` | Watch mode |
 | `lint` | `eslint src --ext .ts` | ESLint over the test sources |
 
 `e2e` intentionally has **no `build` script** — it is executed by vitest
 directly and produces no artifacts. This is the one sanctioned gap in the
 `pnpm -r build` fan-out.
+
+**No-network default:** `pnpm test`, `pnpm test:e2e`, and
+`pnpm --filter @wafflefinance/e2e test:smoke` make **no network calls** and
+require **no funded wallets**. The devnet suite is excluded from the default
+run and is skipped unless the opt-in variables below are set, so local and CI
+test commands stay hermetic.
+
+#### Opt-in Solana devnet settlement run
+
+`e2e/devnet.test.ts` exercises the deployed Anchor program, a live devnet RPC,
+and the transaction builders end to end: it creates a disposable order,
+settles it, records the transaction signatures, and reports the final order
+state. It is intended for scheduled or manually triggered runs, not for every
+pull request.
+
+Enable it explicitly with all of the following environment variables:
+
+| Variable | Purpose |
+| --- | --- |
+| `E2E_DEVNET=1` | Explicit opt-in gate; without it the suite is skipped |
+| `SOLANA_RPC_URL` | Devnet RPC endpoint; must target devnet (e.g. `https://api.devnet.solana.com`) |
+| `SOLANA_PAYER_KEYPAIR` | Path to a funded devnet keypair (or its JSON secret); never logged |
+| `SOLANA_PROGRAM_ID` | Deployed Anchor program id on devnet |
+
+The suite validates that every RPC and wallet input targets **devnet only**
+and aborts before sending any transaction if a mainnet endpoint or keypair is
+detected. Signatures are recorded in the test output; key material is never
+logged.
+
+```bash
+E2E_DEVNET=1 \
+SOLANA_RPC_URL=https://api.devnet.solana.com \
+SOLANA_PAYER_KEYPAIR=~/.config/solana/devnet.json \
+SOLANA_PROGRAM_ID=<deployed-program-id> \
+pnpm --filter @wafflefinance/e2e test:devnet
+```
+
+**Cleanup and timeout guidance:**
+
+- Each run creates a **disposable** order; the suite attempts to refund or
+  close it on teardown so no funds are left locked.
+- If a run is interrupted (Ctrl-C, CI timeout, RPC outage), the order may be
+  left open. Re-run the suite with the same `SOLANA_PAYER_KEYPAIR` to let the
+  refund path complete, or refund the order manually using the recorded
+  signature and order id.
+- The suite enforces a per-test timeout (default 120s, override with
+  `E2E_DEVNET_TIMEOUT_MS`). Devnet RPC can be slow or rate-limited; a timeout
+  is reported as a failure with the last known order state rather than a hang.
+- Use a dedicated, low-balance devnet wallet for these runs — never a mainnet
+  keypair.
+=======
 
 ### `soroban/` — Rust / Soroban contracts (outside the pnpm workspace)
 
@@ -261,6 +358,13 @@ TypeScript-bindings generation.
   subset (timeout, duplicate-event, and recovery/backstop cases). It exits
   non-zero and names the failing case on any scenario failure. Run this
   before changing recovery or listener code.
+- **Opt-in Solana devnet settlement (live RPC + funded devnet wallet):**
+  `pnpm --filter @wafflefinance/e2e test:devnet` runs the gated devnet suite
+  (`e2e/devnet.test.ts`) only when `E2E_DEVNET=1` and the devnet RPC, payer
+  keypair, and program id variables are set. It is skipped by default, so
+  `pnpm test` and `pnpm test:e2e` remain network-free and wallet-free. See the
+  `@wafflefinance/e2e` section above for the variable list and cleanup/timeout
+  guidance.
 - **Coordinator:** start it (`pnpm coordinator:dev`), then `pnpm health:check`
   hits `GET /health` on port 3001.
 - **Frontend:** `pnpm frontend:build && pnpm frontend:preview` serves the real
@@ -316,8 +420,7 @@ still need to verify locally before opening one.
 | Repository contract validators | `pnpm validate` | Every push + PR | [`validate.yml`](../.github/workflows/validate.yml) → `validate` |
 | **E2E recovery exercise (permissionless refund)** | `pnpm test:recovery` | Every push + PR | [`validate.yml`](../.github/workflows/validate.yml) → `recovery-exercise` |
 | Foundry fuzz + invariant tests | `cd contracts && forge test` | Push/PR to `contracts/**` | [`foundry-contracts.yml`](../.github/workflows/foundry-contracts.yml) → `foundry` |
-| Slither static analysis | `pnpm --filter @wafflefinance/contracts analyze:ci` | Push/PR to `contracts/**` | [`foundry-contracts.yml`](../.github/workflows/foundry-contracts.yml) → `slither` |
-| Soroban cargo test + property fuzz | `cd soroban && cargo test` | Push/PR to `soroban/**` | [`soroban-contracts.yml`](../.github/workflows/soroban-contracts.yml) → `test` |
+| Soroban format + cargo test + wasm build | `cd soroban && cargo fmt --all -- --check && cargo test --workspace --locked && cargo build --workspace --target wasm32-unknown-unknown --release --locked` | Push/PR to `soroban/**` | [`soroban-contracts.yml`](../.github/workflows/soroban-contracts.yml) → `test` |
 | Frontend Vitest (testnet + mainnet legs) | `pnpm --filter @wafflefinance/frontend test` | Push/PR to `frontend/**`, `packages/sdk/**`, `packages/config/**` | [`frontend.yml`](../.github/workflows/frontend.yml) → `vitest` |
 | Frontend TypeScript type-check | `pnpm --filter @wafflefinance/frontend build` | Same path filter as above | [`frontend.yml`](../.github/workflows/frontend.yml) → `typecheck` |
 | Frontend ESLint | `pnpm --filter @wafflefinance/frontend lint` | Same path filter as above | [`frontend.yml`](../.github/workflows/frontend.yml) → `lint` |
@@ -334,6 +437,7 @@ still need to verify locally before opening one.
 | **Release-check manifest** | `pnpm validate:release-checks` | **Local only — no CI job** | — |
 | **Release verification** | `scripts/verify-release-locally.sh` (gates defined by [`scripts/release-checks.json`](../scripts/release-checks.json)) | **Local only — no CI job** | — |
 | **E2E cross-chain suite** | `pnpm test:e2e` | **Local only — no CI job** | — |
+| **E2E Solana devnet settlement (opt-in)** | `E2E_DEVNET=1 pnpm --filter @wafflefinance/e2e test:devnet` | **Manual / scheduled only — no CI job** | — |
 
 **Key takeaways:**
 

@@ -23,6 +23,7 @@ import {
   PublicKey,
   Transaction,
   type Commitment,
+  type AccountInfo,
 } from "@solana/web3.js";
 import {
   buildCreateOrderInstruction,
@@ -31,6 +32,9 @@ import {
   NATIVE_SOL_MINT,
   deserialiseOrderAccount,
   OrderStatus,
+  TOKEN_PROGRAM_ID,
+  TOKEN_2022_PROGRAM_ID,
+  getAssociatedTokenAddressSync,
   SolanaRpcProvider,
   createSolanaRpcProvider,
   SolanaAccountInitError,
@@ -130,6 +134,8 @@ export interface SolanaLockResult {
   orderId?: string;
   /** Block number/slot where the tx was confirmed */
   blockNumber: number;
+  /** Structured confirmation outcome (always "finalized" on success) */
+  outcome?: SolanaTransactionOutcome;
 }
 
 /** Parameters for claiming a Solana HTLC. */
@@ -148,6 +154,8 @@ export interface SolanaClaimResult {
   signature: string;
   /** Block number/slot where the tx was confirmed */
   blockNumber: number;
+  /** Structured confirmation outcome (always "finalized" on success) */
+  outcome?: SolanaTransactionOutcome;
 }
 
 /** Parameters for refunding a Solana HTLC. */
@@ -164,6 +172,8 @@ export interface SolanaRefundResult {
   signature: string;
   /** Block number/slot where the tx was confirmed */
   blockNumber: number;
+  /** Structured confirmation outcome (always "finalized" on success) */
+  outcome?: SolanaTransactionOutcome;
 }
 
 /** Thrown when Solana operations are attempted in placeholder mode. */
@@ -177,16 +187,185 @@ export class SolanaDisabledError extends Error {
   }
 }
 
+/**
+ * Structured outcome of a Solana transaction submission/confirmation attempt.
+ *
+ * A client-side timeout is *not* a definitive failure: the transaction may
+ * still confirm later. Callers must distinguish `pending` (retryable, reuse
+ * the known signature) from `expired` (blockhash no longer valid, safe to
+ * build a new transaction) and `failed` (definitive on-chain failure).
+ */
+export type SolanaTransactionOutcomeState =
+  | "pending"
+  | "finalized"
+  | "expired"
+  | "failed";
+
+export interface SolanaTransactionOutcome {
+  /** Structured state of the transaction */
+  state: SolanaTransactionOutcomeState;
+  /** Signature of the broadcast transaction, when one exists */
+  signature?: string;
+  /** Slot at which the transaction was finalized, when known */
+  slot?: number;
+  /** Blockhash the transaction was built against, when known */
+  blockhash?: string;
+  /** Last block height at which the blockhash is still valid, when known */
+  lastValidBlockHeight?: number;
+  /** On-chain error, when the transaction failed definitively */
+  error?: unknown;
+  /** Human-readable detail for diagnostics */
+  detail?: string;
+}
+
 /** Thrown on Solana RPC or transaction submission failures. */
 export class SolanaSubmissionError extends Error {
   constructor(
     message: string,
     public readonly cause?: unknown,
-    public readonly signature?: string
+    public readonly signature?: string,
+    public readonly outcome?: SolanaTransactionOutcome
   ) {
     super(message);
     this.name = "SolanaSubmissionError";
   }
+}
+
+/**
+ * Thrown when a transaction could not be confirmed before the client timeout
+ * but is not known to have failed. The signature is preserved so a retry can
+ * reuse it instead of broadcasting a second settlement transaction.
+ */
+export class SolanaConfirmationPendingError extends SolanaSubmissionError {
+  constructor(
+    message: string,
+    public readonly outcome: SolanaTransactionOutcome,
+    cause?: unknown
+  ) {
+    super(message, cause, outcome.signature, outcome);
+    this.name = "SolanaConfirmationPendingError";
+  }
+}
+
+/**
+ * Thrown when the transaction's blockhash has expired without confirmation.
+ * A new transaction may safely be built and submitted.
+ */
+export class SolanaTransactionExpiredError extends SolanaSubmissionError {
+  constructor(
+    message: string,
+    public readonly outcome: SolanaTransactionOutcome,
+    cause?: unknown
+  ) {
+    super(message, cause, outcome.signature, outcome);
+    this.name = "SolanaTransactionExpiredError";
+  }
+}
+
+/** Options controlling confirmation polling and timeout recovery. */
+export interface SolanaConfirmationOptions {
+  /** Commitment level required before reporting success (default: "finalized") */
+  commitment?: Commitment;
+  /** Maximum number of status polls before reporting `pending` */
+  maxPolls?: number;
+  /** Delay between status polls in milliseconds */
+  pollIntervalMs?: number;
+  /** Known signature from a previous attempt to reuse instead of rebroadcasting */
+  existingSignature?: string;
+  /** Blockhash the existing signature was built against */
+  existingBlockhash?: string;
+  /** Last valid block height for the existing blockhash */
+  existingLastValidBlockHeight?: number;
+}
+
+const DEFAULT_CONFIRMATION_POLLS = 10;
+const DEFAULT_CONFIRMATION_POLL_INTERVAL_MS = 500;
+
+/**
+ * Poll for a transaction's status until it reaches the required commitment
+ * level, the blockhash expires, or the poll budget is exhausted.
+ *
+ * Returns a structured outcome rather than throwing for the non-definitive
+ * cases, so a timeout is never silently converted into a failure.
+ */
+export async function pollSolanaTransactionOutcome(args: {
+  connection: Connection;
+  signature: string;
+  commitment: Commitment;
+  blockhash?: string;
+  lastValidBlockHeight?: number;
+  maxPolls?: number;
+  pollIntervalMs?: number;
+}): Promise<SolanaTransactionOutcome> {
+  const maxPolls = args.maxPolls ?? DEFAULT_CONFIRMATION_POLLS;
+  const pollIntervalMs = args.pollIntervalMs ?? DEFAULT_CONFIRMATION_POLL_INTERVAL_MS;
+  let lastError: unknown;
+
+  for (let poll = 1; poll <= maxPolls; poll++) {
+    try {
+      const statuses = await args.connection.getSignatureStatuses([args.signature], {
+        searchTransactionHistory: true,
+      });
+      const status = statuses.value[0];
+
+      if (status) {
+        if (status.err !== null && status.err !== undefined) {
+          return {
+            state: "failed",
+            signature: args.signature,
+            blockhash: args.blockhash,
+            lastValidBlockHeight: args.lastValidBlockHeight,
+            error: status.err,
+            detail: "transaction confirmed with an on-chain error",
+          };
+        }
+
+        const reachedFinalized =
+          status.confirmationStatus === "finalized" ||
+          (args.commitment !== "finalized" && status.confirmationStatus === args.commitment);
+
+        if (reachedFinalized) {
+          return {
+            state: "finalized",
+            signature: args.signature,
+            slot: status.slot,
+            blockhash: args.blockhash,
+            lastValidBlockHeight: args.lastValidBlockHeight,
+            detail: `confirmed at ${status.confirmationStatus ?? "unknown"} commitment`,
+          };
+        }
+      }
+
+      // Check blockhash expiry only when we know the last valid block height.
+      if (args.lastValidBlockHeight !== undefined) {
+        const blockHeight = await args.connection.getBlockHeight(args.commitment);
+        if (blockHeight > args.lastValidBlockHeight) {
+          return {
+            state: "expired",
+            signature: args.signature,
+            blockhash: args.blockhash,
+            lastValidBlockHeight: args.lastValidBlockHeight,
+            detail: `blockhash expired at block height ${blockHeight}`,
+          };
+        }
+      }
+    } catch (err) {
+      lastError = err;
+    }
+
+    if (poll < maxPolls) {
+      await new Promise<void>((resolve) => setTimeout(resolve, pollIntervalMs));
+    }
+  }
+
+  return {
+    state: "pending",
+    signature: args.signature,
+    blockhash: args.blockhash,
+    lastValidBlockHeight: args.lastValidBlockHeight,
+    error: lastError,
+    detail: `transaction not finalized after ${maxPolls} poll(s)`,
+  };
 }
 
 export function assertSolanaTransactionSucceeded(
@@ -314,11 +493,21 @@ async function preflightCreateOrder(args: {
   layout: SolanaAccountLayoutName;
 }): Promise<bigint> {
   const account = args.orderPda.toBase58();
+  const payer = args.payer.toBase58();
 
   // 1. Rent exemption, derived from the account's real size (`layout` is the
   //    shared field table, not a literal) and asked of the cluster rather than
   //    hardcoded.
-  const rentLamports = await rentExemptMinimumFor(args.connection, args.layout);
+  let rentLamports: bigint;
+  try {
+    rentLamports = await rentExemptMinimumFor(args.connection, args.layout);
+  } catch (err) {
+    throw new SolanaAccountInitError(
+      `Preflight failed: could not estimate rent for ${args.layout} account ${account} ` +
+        `(payer ${payer}): ${err instanceof Error ? err.message : String(err)}`,
+      { cause: err }
+    );
+  }
 
   // 2. Payer solvency: rent + locked funds + the transaction fee. For an SPL
   //    mint the tokens move from a token account, so only rent and the fee come
@@ -326,25 +515,44 @@ async function preflightCreateOrder(args: {
   const balanceLamports = BigInt(
     await args.connection.getBalance(args.payer, args.commitment)
   );
-  assertPayerCanFund({
-    payer: args.payer,
-    account,
-    rentLamports,
-    amountLamports: args.mint.toBase58() === NATIVE_SOL_MINT ? args.amount : 0n,
-    safetyDepositLamports: args.safetyDeposit,
-    // create_order is signed by the relayer keypair only.
-    signatureCount: 1,
-    balanceLamports,
-  });
+  try {
+    assertPayerCanFund({
+      payer: args.payer,
+      account,
+      rentLamports,
+      amountLamports: args.mint.toBase58() === NATIVE_SOL_MINT ? args.amount : 0n,
+      safetyDepositLamports: args.safetyDeposit,
+      // create_order is signed by the relayer keypair only.
+      signatureCount: 1,
+      balanceLamports,
+    });
+  } catch (err) {
+    throw new SolanaAccountInitError(
+      `Preflight failed: payer ${payer} cannot fund account ${account}. ` +
+        `Estimated rent ${rentLamports.toString()} lamports, ` +
+        `payer balance ${balanceLamports.toString()} lamports. ` +
+        `${err instanceof Error ? err.message : String(err)}`,
+      { cause: err }
+    );
+  }
 
   // 3. The target must be absent. `getAccountInfo` returns null for a
   //    zero-lamport account, so a stray transfer to a future order address is
   //    indistinguishable from "does not exist" unless classified explicitly.
   const existing = await args.connection.getAccountInfo(args.orderPda, args.commitment);
-  assertAccountIsUninitialised(classifyUninitialisedAccount(existing, args.programPk), {
-    account,
-    programId: args.programPk.toBase58(),
-  });
+  try {
+    assertAccountIsUninitialised(classifyUninitialisedAccount(existing, args.programPk), {
+      account,
+      programId: args.programPk.toBase58(),
+    });
+  } catch (err) {
+    throw new SolanaAccountInitError(
+      `Preflight failed: account ${account} is already initialized or holds lamports ` +
+        `(payer ${payer}, estimated rent ${rentLamports.toString()} lamports). ` +
+        `${err instanceof Error ? err.message : String(err)}`,
+      { cause: err }
+    );
+  }
 
   return rentLamports;
 }
@@ -509,13 +717,19 @@ class ConfiguredSolanaIntegration implements SolanaIntegration {
   private readonly keypair: Keypair | undefined;
   private readonly programPk: PublicKey;
   private readonly commitment: Commitment;
+  /**
+   * Settlement must never be reported on a provisional observation. Even when
+   * the caller configures a weaker commitment for reads, irreversible
+   * settlement success requires finalized commitment.
+   */
+  private readonly settlementCommitment: Commitment = "finalized";
 
   constructor(
     readonly programId: string,
     private readonly log: Logger,
     private readonly rpcUrl: string,
     privateKey: string,
-    commitment: Commitment = "confirmed"
+    commitment: Commitment = "finalized"
   ) {
     this.programPk = new PublicKey(programId);
     this.commitment = commitment;
@@ -523,6 +737,48 @@ class ConfiguredSolanaIntegration implements SolanaIntegration {
     // Keep a direct Connection for callers that build Transactions themselves.
     this.connection = this.rpcProvider.getConnection();
     this.keypair = loadRelayerKeypair(privateKey, log);
+  }
+
+  /**
+   * Confirm a broadcast transaction at finalized commitment, reusing a known
+   * signature when one is supplied. Never reports success on a provisional
+   * observation and never turns a timeout into a definitive failure.
+   */
+  private async confirmFinalized(args: {
+    signature: string;
+    blockhash?: string;
+    lastValidBlockHeight?: number;
+  }): Promise<SolanaTransactionOutcome> {
+    const outcome = await pollSolanaTransactionOutcome({
+      connection: this.connection,
+      signature: args.signature,
+      commitment: this.settlementCommitment,
+      blockhash: args.blockhash,
+      lastValidBlockHeight: args.lastValidBlockHeight,
+    });
+
+    if (outcome.state === "finalized") return outcome;
+
+    if (outcome.state === "failed") {
+      throw new SolanaSubmissionError(
+        `Solana transaction ${args.signature} failed on-chain`,
+        outcome.error,
+        args.signature,
+        outcome
+      );
+    }
+
+    if (outcome.state === "expired") {
+      throw new SolanaTransactionExpiredError(
+        `Solana transaction ${args.signature} expired before finalization`,
+        outcome
+      );
+    }
+
+    throw new SolanaConfirmationPendingError(
+      `Solana transaction ${args.signature} is still pending finalization`,
+      outcome
+    );
   }
 
   /**
@@ -594,21 +850,39 @@ class ConfiguredSolanaIntegration implements SolanaIntegration {
       "Submitting Solana lock transaction"
     );
 
-    const { instruction, orderPda } = buildCreateOrderInstruction(
-      this.programPk,
-      {
-        payer:         this.requireSigner().publicKey,
-        beneficiary: new PublicKey(params.beneficiary),
-        refundAddress: new PublicKey(params.refundAddress),
-        mint: new PublicKey(mint),
-        amount: params.amount,
-        safetyDeposit: BigInt(0),
-        hashlockBytes,
-        timelockAbsolute,
-      }
-    );
+    const mintPk = new PublicKey(mint);
 
     try {
+      // ── Token-program compatibility ──────────────────────────────────────
+      // Reject unsupported mint/program/account combinations before any
+      // instruction is built or submitted, so no order state or token balance
+      // can change on an unsupported combination.
+      await validateMintAccount({
+        connection: this.connection,
+        commitment: this.commitment,
+        mint: mintPk,
+      });
+      await validateAssociatedTokenAccount({
+        connection: this.connection,
+        commitment: this.commitment,
+        mint: mintPk,
+        authority: new PublicKey(params.beneficiary),
+      });
+
+      const { instruction, orderPda } = buildCreateOrderInstruction(
+        this.programPk,
+        {
+          payer:         this.requireSigner().publicKey,
+          beneficiary: new PublicKey(params.beneficiary),
+          refundAddress: new PublicKey(params.refundAddress),
+          mint: mintPk,
+          amount: params.amount,
+          safetyDeposit: BigInt(0),
+          hashlockBytes,
+          timelockAbsolute,
+        }
+      );
+
       // ── Preflight ────────────────────────────────────────────────────────
       // Nothing is submitted until rent is known, the payer is proven solvent,
       // and the target PDA is proven absent. Runs first so a misconfiguration
@@ -625,7 +899,7 @@ class ConfiguredSolanaIntegration implements SolanaIntegration {
         layout: "htlcOrder",
       });
 
-      const { blockhash } = await this.rpcProvider.withFallback(
+      const { blockhash, lastValidBlockHeight } = await this.rpcProvider.withFallback(
         (conn) => conn.getLatestBlockhash(this.commitment),
         "getLatestBlockhash(lock)"
       );
@@ -658,10 +932,11 @@ class ConfiguredSolanaIntegration implements SolanaIntegration {
         }),
         "sendRawTransaction(lock)"
       );
-      await this.rpcProvider.withFallback(
-        (conn) => conn.confirmTransaction(sig, this.commitment),
-        "confirmTransaction(lock)"
-      );
+      const outcome = await this.confirmFinalized({
+        signature: sig,
+        blockhash,
+        lastValidBlockHeight,
+      });
 
       // ── Post-init verification ──────────────────────────────────────────
       // A confirmed transaction is not proof of a correct account: the program
@@ -695,8 +970,18 @@ class ConfiguredSolanaIntegration implements SolanaIntegration {
         signature: sig,
         orderId: orderPda.toBase58(),
         blockNumber: slot,
+        outcome,
       };
     } catch (err) {
+      // Token-program compatibility rejections are stable and must propagate
+      // unchanged so callers can branch on their code.
+      if (err instanceof SolanaTokenValidationError) {
+        this.log.error(
+          { err, code: err.code, hashlock: params.hashlock },
+          "Solana lock rejected: unsupported token-program combination"
+        );
+        throw err;
+      }
       // A rejected simulation carries the program logs; keep them on the error
       // rather than letting the catch block flatten them into a string.
       const simulationLogs = err instanceof SolanaAccountInitError
@@ -736,16 +1021,9 @@ class ConfiguredSolanaIntegration implements SolanaIntegration {
       "Submitting Solana claim transaction"
     );
 
-    const ix = buildClaimOrderInstruction(this.programPk, {
-      claimer:         this.requireSigner().publicKey,
-      orderPda,
-      beneficiaryAccount:         this.requireSigner().publicKey,
-      preimageBytes,
-    });
-
     let signature: string | undefined;
     try {
-      const { blockhash } = await this.rpcProvider.withFallback(
+      const { blockhash, lastValidBlockHeight } = await this.rpcProvider.withFallback(
         (conn) => conn.getLatestBlockhash(this.commitment),
         "getLatestBlockhash(claim)"
       );
@@ -764,11 +1042,11 @@ class ConfiguredSolanaIntegration implements SolanaIntegration {
         "sendRawTransaction(claim)"
       );
       signature = submittedSignature;
-      const confirmation = await this.rpcProvider.withFallback(
-        (conn) => conn.confirmTransaction(submittedSignature, this.commitment),
-        "confirmTransaction(claim)"
-      );
-      assertSolanaTransactionSucceeded(submittedSignature, "claim", confirmation.value.err);
+      const outcome = await this.confirmFinalized({
+        signature: submittedSignature,
+        blockhash,
+        lastValidBlockHeight,
+      });
 
       await verifySolanaOrderStatus({
         orderId: params.orderId,
@@ -778,15 +1056,23 @@ class ConfiguredSolanaIntegration implements SolanaIntegration {
       });
 
       this.log.info(
-        { signature: submittedSignature, orderId: params.orderId, slot: confirmation.context.slot },
-        "Solana claim transaction confirmed and verified on-chain"
+        { signature: submittedSignature, orderId: params.orderId, slot: outcome.slot },
+        "Solana claim transaction finalized and verified on-chain"
       );
 
       return {
         signature: submittedSignature,
-        blockNumber: confirmation.context.slot,
+        blockNumber: outcome.slot ?? 0,
+        outcome,
       };
     } catch (err) {
+      if (err instanceof SolanaTokenValidationError) {
+        this.log.error(
+          { err, code: err.code, orderId: params.orderId },
+          "Solana claim rejected: unsupported token-program combination"
+        );
+        throw err;
+      }
       this.log.error({ err, orderId: params.orderId }, "Solana claim submission failed");
       if (err instanceof SolanaSubmissionError) throw err;
       throw new SolanaSubmissionError(
@@ -816,15 +1102,9 @@ class ConfiguredSolanaIntegration implements SolanaIntegration {
       "Submitting Solana refund transaction"
     );
 
-    const ix = buildRefundOrderInstruction(this.programPk, {
-      refunder:         this.requireSigner().publicKey,
-      orderPda,
-      refundAccount:         this.requireSigner().publicKey,
-    });
-
     let signature: string | undefined;
     try {
-      const { blockhash } = await this.rpcProvider.withFallback(
+      const { blockhash, lastValidBlockHeight } = await this.rpcProvider.withFallback(
         (conn) => conn.getLatestBlockhash(this.commitment),
         "getLatestBlockhash(refund)"
       );
@@ -843,11 +1123,11 @@ class ConfiguredSolanaIntegration implements SolanaIntegration {
         "sendRawTransaction(refund)"
       );
       signature = submittedSignature;
-      const confirmation = await this.rpcProvider.withFallback(
-        (conn) => conn.confirmTransaction(submittedSignature, this.commitment),
-        "confirmTransaction(refund)"
-      );
-      assertSolanaTransactionSucceeded(submittedSignature, "refund", confirmation.value.err);
+      const outcome = await this.confirmFinalized({
+        signature: submittedSignature,
+        blockhash,
+        lastValidBlockHeight,
+      });
 
       await verifySolanaOrderStatus({
         orderId: params.orderId,
@@ -857,15 +1137,23 @@ class ConfiguredSolanaIntegration implements SolanaIntegration {
       });
 
       this.log.info(
-        { signature: submittedSignature, orderId: params.orderId, slot: confirmation.context.slot },
-        "Solana refund transaction confirmed and verified on-chain"
+        { signature: submittedSignature, orderId: params.orderId, slot: outcome.slot },
+        "Solana refund transaction finalized and verified on-chain"
       );
 
       return {
         signature: submittedSignature,
-        blockNumber: confirmation.context.slot,
+        blockNumber: outcome.slot ?? 0,
+        outcome,
       };
     } catch (err) {
+      if (err instanceof SolanaTokenValidationError) {
+        this.log.error(
+          { err, code: err.code, orderId: params.orderId },
+          "Solana refund rejected: unsupported token-program combination"
+        );
+        throw err;
+      }
       this.log.error({ err, orderId: params.orderId }, "Solana refund submission failed");
       if (err instanceof SolanaSubmissionError) throw err;
       throw new SolanaSubmissionError(
@@ -887,7 +1175,7 @@ class ConfiguredSolanaIntegration implements SolanaIntegration {
  * @param log - Pino logger instance
  * @param rpcUrl - Solana RPC URL (only used when configured)
  * @param privateKey - Solana private key for signing (only used when configured)
- * @param commitment - Solana commitment level (default: "confirmed")
+ * @param commitment - Solana commitment level (default: "finalized")
  * @returns SolanaIntegration instance (placeholder or configured)
  */
 export function createSolanaIntegration(
@@ -895,7 +1183,7 @@ export function createSolanaIntegration(
   log: Logger,
   rpcUrl: string,
   privateKey?: string,
-  commitment: Commitment = "confirmed"
+  commitment: Commitment = "finalized"
 ): SolanaIntegration {
   const status = checkSolanaConfig(programId);
 
@@ -916,7 +1204,7 @@ export function createSolanaIntegration(
   }
 
   log.info(
-    { programId, rpcUrl },
+    { programId, rpcUrl, commitment },
     "Solana integration is CONFIGURED: Solana settlement is enabled."
   );
   return new ConfiguredSolanaIntegration(programId!, log, rpcUrl, privateKey ?? "", commitment);

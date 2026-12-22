@@ -55,7 +55,11 @@
     "validate:sdk-release-notes": "node scripts/check-sdk-release-notes.mjs",
     "validate:release-checks": "node scripts/validate-release-checks.mjs",
     "validate:versions": "node scripts/check-versions.mjs",
-    "validate": "pnpm validate:manifests && pnpm validate:deps && pnpm validate:docs && pnpm validate:health-deployment && pnpm validate:versions",
+    "validate:deployment-schema": "node scripts/validate-deployment-schema.mjs",
+    "validate:deployment-schema:fixtures": "node scripts/validate-deployment-schema.mjs --fixtures",
+    "release:graph": "node scripts/release-graph-report.mjs",
+    "release:graph:write": "node scripts/release-graph-report.mjs --write",
+    "validate": "pnpm validate:manifests && pnpm validate:deps && pnpm validate:docs && pnpm validate:health-deployment && pnpm validate:versions && pnpm validate:deployment-schema",
     "audit:deps": "node scripts/audit-deps.mjs",
     "audit:deps:report": "node scripts/audit-deps.mjs --output audit-report.json",
     "audit:deps:ci": "node scripts/audit-deps.mjs --level high --output audit-report.json"

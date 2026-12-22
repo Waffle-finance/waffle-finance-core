@@ -534,6 +534,127 @@ export function isActionable(policy: SupportPolicy): boolean {
   return policy.routes.length > 0;
 }
 
+// ── Strict asset resolution ───────────────────────────────────────────────────
+
+/**
+ * A request to resolve an asset for a settlement flow.
+ *
+ * `tokenClass` is required: transaction paths must state what kind of asset
+ * they intend to move rather than letting a helper guess.  `assetId` is an
+ * optional caller-supplied identifier (token address, Stellar asset code, …)
+ * echoed back on success so callers can correlate the resolved asset with the
+ * request that produced it.
+ */
+export interface AssetSupportQuery {
+  chain: string;
+  tokenClass: string;
+  assetId?: string | null;
+}
+
+/** A fully validated asset, safe to use when constructing an order. */
+export interface ResolvedAsset {
+  chain: SupportedChain;
+  tokenClass: TokenClass;
+  /** Echo of the caller-supplied identifier, when one was provided. */
+  assetId: string | null;
+}
+
+/**
+ * The result of a strict asset resolution.
+ *
+ * Unlike the lenient `resolve*` helpers kept for legacy read paths, this type
+ * never substitutes a native asset for an unsupported one: a caller either
+ * receives a validated asset or a typed denial it must handle.
+ */
+export type AssetResolution =
+  | { supported: true; asset: ResolvedAsset }
+  | (SupportDenial & { asset?: undefined });
+
+/**
+ * Strictly resolve an asset for a transaction flow.
+ *
+ * Returns a validated `ResolvedAsset` only when the chain is usable, the
+ * requested token class is supported on that chain, and — when the chain
+ * declares routes — at least one route accepts that asset class.  Any other
+ * outcome is a typed `SupportDenial`; there is no native fallback.
+ */
+export function resolveAssetStrict(
+  policy: SupportPolicy,
+  query: AssetSupportQuery
+): AssetResolution {
+  const chainVerdict = supportsChain(policy, query.chain);
+  if (!chainVerdict.supported) {
+    return { supported: false, code: chainVerdict.code, reason: chainVerdict.reason };
+  }
+
+  const canonical = normaliseChain(query.chain) as SupportedChain;
+  const tokenVerdict = supportsTokenClass(policy, canonical, query.tokenClass);
+  if (!tokenVerdict.supported) {
+    return { supported: false, code: tokenVerdict.code, reason: tokenVerdict.reason };
+  }
+
+  const tokenClass = query.tokenClass as TokenClass;
+
+  // When the policy declares routes, the asset class must be transportable on
+  // at least one of them; otherwise an order could be built for an asset the
+  // runtime can never settle.
+  if (policy.routes.length > 0) {
+    const transportable = policy.routes.some(
+      (r) => (r.from === canonical || r.to === canonical) && r.tokenClasses.includes(tokenClass)
+    );
+    if (!transportable) {
+      return {
+        supported: false,
+        code: "TOKEN_CLASS_UNSUPPORTED",
+        reason:
+          `${policy.runtime} cannot transport "${tokenClass}" assets on ${canonical} ` +
+          `over any declared route`,
+      };
+    }
+  }
+
+  return {
+    supported: true,
+    asset: {
+      chain: canonical,
+      tokenClass,
+      assetId: query.assetId ?? null,
+    },
+  };
+}
+
+/**
+ * Strictly resolve an asset for a specific route leg.
+ *
+ * Combines `supportsRoute` with `resolveAssetStrict` so order builders can
+ * validate the route and the asset in one call.  The asset class is checked
+ * against the route's accepted classes, never against the chain's native unit.
+ */
+export function resolveRouteAssetStrict(
+  policy: SupportPolicy,
+  query: RouteQuery & { tokenClass: string; assetId?: string | null }
+): AssetResolution {
+  const routeVerdict = supportsRoute(policy, query);
+  if (!routeVerdict.supported) {
+    return { supported: false, code: routeVerdict.code, reason: routeVerdict.reason };
+  }
+
+  const from = normaliseChain(query.from) as SupportedChain;
+  const tokenVerdict = supportsTokenClass(policy, from, query.tokenClass);
+  if (!tokenVerdict.supported) {
+    return { supported: false, code: tokenVerdict.code, reason: tokenVerdict.reason };
+  }
+
+  return {
+    supported: true,
+    asset: {
+      chain: from,
+      tokenClass: query.tokenClass as TokenClass,
+      assetId: query.assetId ?? null,
+    },
+  };
+}
+
 // ── Route generation ──────────────────────────────────────────────────────────
 
 /**

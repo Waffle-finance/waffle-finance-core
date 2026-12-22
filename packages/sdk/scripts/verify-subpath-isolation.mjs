@@ -223,9 +223,62 @@ async function main() {
     console.log(`\n❌ ${'.'.padEnd(28)} root barrel failed to link: ${err.message}`);
   }
 
+  // ── Export-map integrity (#1056) ───────────────────────────────────────────
+  // Every declared export must resolve to a real file in the built artifact,
+  // and undocumented deep imports must stay inaccessible through the exports
+  // map. Both are checked against the manifest so a stale or over-broad
+  // `exports` entry cannot slip through unnoticed.
+  console.log('\n📦 Export-map integrity\n');
+  const exportKeys = Object.keys(pkg.exports ?? {});
+  if (exportKeys.length === 0) {
+    failed += 1;
+    console.log('❌ package.json declares no exports');
+  }
+
+  for (const key of exportKeys) {
+    const target = pkg.exports[key];
+    const targets = typeof target === 'string' ? [target] : Object.values(target ?? {});
+    const missing = targets.filter(t => {
+      if (typeof t !== 'string' || !t.startsWith('./')) return true;
+      return !fs.existsSync(path.join(pkgDir, t));
+    });
+    if (missing.length > 0) {
+      failed += 1;
+      console.log(`❌ ${key.padEnd(28)} missing built target(s): ${missing.join(', ')}`);
+    } else {
+      console.log(`✅ ${key.padEnd(28)} resolves to ${targets.join(', ')}`);
+    }
+  }
+
+  // Representative internal deep imports that must NOT be reachable through
+  // the package exports map.
+  const INTERNAL_DEEP_IMPORTS = [
+    '@wafflefinance/sdk/dist/index.js',
+    '@wafflefinance/sdk/dist/ethereum/index.js',
+    '@wafflefinance/sdk/dist/soroban/index.js',
+    '@wafflefinance/sdk/dist/solana/index.js',
+    '@wafflefinance/sdk/dist/secrets.js',
+    '@wafflefinance/sdk/package.json',
+  ];
+
+  for (const specifier of INTERNAL_DEEP_IMPORTS) {
+    let blocked = false;
+    try {
+      await import(specifier);
+    } catch (err) {
+      blocked = err?.code === 'ERR_PACKAGE_PATH_NOT_EXPORTED' || err?.code === 'ERR_MODULE_NOT_FOUND';
+    }
+    if (blocked) {
+      console.log(`✅ ${specifier.padEnd(44)} blocked (not exported)`);
+    } else {
+      failed += 1;
+      console.log(`❌ ${specifier.padEnd(44)} unexpectedly resolvable`);
+    }
+  }
+
   console.log('');
   if (failed > 0) {
-    console.error(`✗ ${failed} subpath(s) violated their chain boundary`);
+    console.error(`✗ ${failed} subpath(s) violated their chain boundary or export map`);
     process.exit(1);
   }
   console.log(

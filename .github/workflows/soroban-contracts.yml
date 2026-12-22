@@ -31,6 +31,11 @@ jobs:
       run:
         working-directory: soroban
     env:
+      # Pinned toolchain versions so contract checks are reproducible and do not
+      # depend on a contributor's local setup. Keep these in sync with the
+      # dev-container setup and docs/COMMANDS.md.
+      RUST_TOOLCHAIN: "1.84.0"
+      STELLAR_CLI_VERSION: "22.0.1"
       # Deterministic, meaningful case count for the property suites. proptest
       # reads PROPTEST_CASES and overrides the per-test default, so CI explores
       # more sequences than a local `cargo test` while staying reproducible.
@@ -41,7 +46,11 @@ jobs:
       - uses: actions/checkout@v4
 
       - name: Install Rust toolchain
-        uses: dtolnay/rust-toolchain@stable
+        uses: dtolnay/rust-toolchain@master
+        with:
+          toolchain: ${{ env.RUST_TOOLCHAIN }}
+          targets: wasm32-unknown-unknown
+          components: rustfmt
 
       - name: Cache cargo registry and build
         uses: actions/cache@v4
@@ -50,15 +59,33 @@ jobs:
             ~/.cargo/registry
             ~/.cargo/git
             soroban/target
-          key: soroban-cargo-${{ runner.os }}-${{ hashFiles('soroban/Cargo.lock') }}
+          key: soroban-cargo-${{ runner.os }}-${{ env.RUST_TOOLCHAIN }}-${{ hashFiles('soroban/Cargo.lock') }}
           restore-keys: |
-            soroban-cargo-${{ runner.os }}-
+            soroban-cargo-${{ runner.os }}-${{ env.RUST_TOOLCHAIN }}-
+
+      - name: Install Stellar CLI (pinned)
+        run: |
+          if ! command -v stellar >/dev/null 2>&1 || [ "$(stellar --version | awk '{print $2}')" != "${STELLAR_CLI_VERSION}" ]; then
+            cargo install --locked stellar-cli --version "${STELLAR_CLI_VERSION}"
+          fi
+
+      - name: Log toolchain versions
+        run: |
+          echo "Rust toolchain: $(rustc --version)"
+          echo "Cargo: $(cargo --version)"
+          echo "Stellar CLI: $(stellar --version)"
+
+      - name: Check formatting
+        run: cargo fmt --all -- --check
 
       - name: Build tests
         run: cargo test --workspace --no-run --locked
 
       - name: Run contract tests (unit + harness + property fuzz)
         run: cargo test --workspace --locked -- --nocapture
+
+      - name: Build wasm artifacts
+        run: cargo build --workspace --target wasm32-unknown-unknown --release --locked
 
       # If a property test failed, proptest wrote a minimal reproduction file.
       # Print any regression seeds so the failing case is visible directly in

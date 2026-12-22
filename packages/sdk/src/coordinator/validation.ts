@@ -35,6 +35,7 @@ import {
   SUPPORTED_CHAINS,
   isLiveDirection,
 } from "../routes/index.js";
+import { resolveAssetStrict } from "../assets/resolution.js";
 import type { CoordinatorDirection, CoordinatorAnnounceRequest } from "./contract.js";
 import { CoordinatorValidationError } from "./errors.js";
 
@@ -222,16 +223,43 @@ export function validateAnnounceRequest(input: unknown): ValidationResult {
     if (err) issues.push({ field: "dstAddress", message: err });
   }
 
-  // srcAsset
+  // srcAsset — strict resolution: unsupported assets must never fall back to a
+  // native asset during order construction.
   const srcAsset = req["srcAsset"];
   if (typeof srcAsset !== "string" || srcAsset.length === 0) {
     issues.push({ field: "srcAsset", message: "srcAsset is required" });
+  } else if (typeof srcChain === "string" && validChains.includes(srcChain)) {
+    const resolved = resolveAssetStrict(srcChain as Chain, srcAsset);
+    if (!resolved.ok) {
+      issues.push({
+        field: "srcAsset",
+        message: `unsupported srcAsset "${srcAsset}" on chain ${srcChain}: ${resolved.error.message}`,
+      });
+    } else if (resolved.asset.chain !== srcChain) {
+      issues.push({
+        field: "srcAsset",
+        message: `srcAsset "${srcAsset}" resolves to chain ${resolved.asset.chain}, expected ${srcChain}`,
+      });
+    }
   }
 
-  // dstAsset
+  // dstAsset — strict resolution (see srcAsset above).
   const dstAsset = req["dstAsset"];
   if (typeof dstAsset !== "string" || dstAsset.length === 0) {
     issues.push({ field: "dstAsset", message: "dstAsset is required" });
+  } else if (typeof dstChain === "string" && validChains.includes(dstChain)) {
+    const resolved = resolveAssetStrict(dstChain as Chain, dstAsset);
+    if (!resolved.ok) {
+      issues.push({
+        field: "dstAsset",
+        message: `unsupported dstAsset "${dstAsset}" on chain ${dstChain}: ${resolved.error.message}`,
+      });
+    } else if (resolved.asset.chain !== dstChain) {
+      issues.push({
+        field: "dstAsset",
+        message: `dstAsset "${dstAsset}" resolves to chain ${resolved.asset.chain}, expected ${dstChain}`,
+      });
+    }
   }
 
   // srcAmount

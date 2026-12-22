@@ -106,6 +106,112 @@ export interface RefundedEvent {
 /** Union of all known decoded HTLC lifecycle events. */
 export type DecodedHtlcEvent = CreatedEvent | ClaimedEvent | RefundedEvent;
 
+// ─── Event identity & ordering ────────────────────────────────────────────────
+
+/**
+ * Stable identity for a single Soroban RPC event.
+ *
+ * Soroban event retrieval is cursor-based and pages may overlap, be delayed,
+ * or arrive out of order.  Consumers must deduplicate and order events using
+ * this identity rather than relying on page position.
+ */
+export interface SorobanEventIdentity {
+  /** Ledger sequence the event was emitted in. */
+  readonly ledger: number;
+  /** Zero-based index of the event within its ledger. */
+  readonly eventIndex: number;
+  /** Optional RPC-provided event id (e.g. `"0000000123-0000000001"`). */
+  readonly eventId?: string;
+}
+
+/**
+ * Minimal shape of a raw Soroban RPC event needed to derive identity and
+ * ordering.  Compatible with `rpc.Api.EventResponse` from the Stellar SDK.
+ */
+export interface RawSorobanEventLike {
+  readonly ledger?: number;
+  readonly ledgerClosedAt?: string;
+  readonly id?: string;
+  readonly pagingToken?: string;
+  readonly topic?: xdr.ScVal[];
+  readonly value?: xdr.ScVal;
+  readonly inSuccessfulContractCall?: boolean;
+}
+
+/**
+ * Extract a stable {@link SorobanEventIdentity} from a raw RPC event.
+ *
+ * The event index is derived from the RPC event id when it has the canonical
+ * `<ledger>-<index>` form, otherwise from the paging token's trailing numeric
+ * component, and finally falls back to `0`.  This keeps identity deterministic
+ * across overlapping pages even when the RPC omits explicit index fields.
+ */
+export function getSorobanEventIdentity(event: RawSorobanEventLike): SorobanEventIdentity {
+  const ledger = typeof event.ledger === "number" ? event.ledger : 0;
+  let eventIndex = 0;
+
+  const idSource = event.id ?? event.pagingToken;
+  if (typeof idSource === "string" && idSource.length > 0) {
+    const match = /-(\d+)$/.exec(idSource);
+    if (match) {
+      eventIndex = Number(match[1]);
+    } else if (/^\d+$/.test(idSource)) {
+      eventIndex = Number(idSource);
+    }
+  }
+
+  return {
+    ledger,
+    eventIndex,
+    ...(typeof event.id === "string" ? { eventId: event.id } : {}),
+  };
+}
+
+/**
+ * Deterministic key for deduplicating events across overlapping pages.
+ * Prefers the RPC event id when present; otherwise composes ledger + index.
+ */
+export function sorobanEventDedupKey(identity: SorobanEventIdentity): string {
+  if (identity.eventId) return identity.eventId;
+  return `${identity.ledger}:${identity.eventIndex}`;
+}
+
+/**
+ * Deterministic comparator ordering events by ledger, then event index.
+ * Returns a negative number when `a` precedes `b`, positive when it follows,
+ * and `0` when they share the same identity.
+ */
+export function compareSorobanEventOrder(
+  a: SorobanEventIdentity,
+  b: SorobanEventIdentity,
+): number {
+  if (a.ledger !== b.ledger) return a.ledger - b.ledger;
+  return a.eventIndex - b.eventIndex;
+}
+
+/**
+ * Deduplicate and deterministically order a batch of raw events by ledger and
+ * event index.  When duplicate identities appear (e.g. overlapping pages), the
+ * first occurrence is retained so replay is idempotent.
+ */
+export function normalizeSorobanEventOrder<T extends RawSorobanEventLike>(
+  events: readonly T[],
+): Array<{ event: T; identity: SorobanEventIdentity }> {
+  const seen = new Set<string>();
+  const unique: Array<{ event: T; identity: SorobanEventIdentity }> = [];
+
+  for (const event of events) {
+    const identity = getSorobanEventIdentity(event);
+    const key = sorobanEventDedupKey(identity);
+    if (seen.has(key)) continue;
+    seen.add(key);
+    unique.push({ event, identity });
+  }
+
+  unique.sort((a, b) => compareSorobanEventOrder(a.identity, b.identity));
+  return unique;
+}
+
 // ─── Malformed-event error ────────────────────────────────────────────────────
 
 /**
