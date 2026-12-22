@@ -13,6 +13,16 @@
  * in HTLCError.cause, and submission metadata (attempts, fee-bump history) is
  * available in HTLCError.submissionMeta for orchestrated calls.
  *
+ * Retryability contract (canonical codes shared with the Ethereum adapter):
+ *   - `rpc_timeout`       — transient RPC/connectivity failure; safe to retry.
+ *   - `wallet_rejected`   — user/signer declined; terminal, do not retry.
+ *   - `contract_rejected` — contract host/simulation rejection; terminal.
+ *   - `tx_unconfirmed`    — submitted but unconfirmed; NOT retry-safe without
+ *                           a status lookup first.
+ *   - `tx_rejected`       — explicit network rejection; terminal.
+ *   - `chain_error`       — unknown/ambiguous; never retry-safe without a
+ *                           status lookup.
+ *
  * Orchestration configuration
  * ───────────────────────────
  * Pass an optional `OrchestrationConfig` as the second constructor argument to
@@ -47,6 +57,7 @@ function classifySorobanError(err: unknown): HTLCError {
   const lc = msg.toLowerCase();
 
   // Network / RPC connectivity failures — always retryable transient errors.
+  // Canonical code: rpc_timeout (matches Ethereum adapter).
   if (
     lc.includes("timeout") ||
     lc.includes("etimedout") ||
@@ -57,15 +68,37 @@ function classifySorobanError(err: unknown): HTLCError {
     lc.includes("econnrefused")
   ) {
     return new HTLCError({
-      code: "chain_error",
+      code: "rpc_timeout",
       message: "Soroban RPC timeout or connectivity error: " + msg,
       retryable: true,
       cause: err,
     });
   }
 
+  // Submitted-but-unconfirmed: the transaction may have been accepted by the
+  // network but we have no confirmation. Never retry-safe without a status
+  // lookup first. Canonical code: tx_unconfirmed (matches Ethereum adapter).
+  if (
+    lc.includes("tx_unconfirmed") ||
+    lc.includes("not confirmed") ||
+    lc.includes("unconfirmed") ||
+    lc.includes("pending") ||
+    lc.includes("status unknown") ||
+    lc.includes("submission status")
+  ) {
+    return new HTLCError({
+      code: "tx_unconfirmed",
+      message:
+        "Soroban transaction submitted but unconfirmed — look up status before retrying: " +
+        msg,
+      retryable: false,
+      cause: err,
+    });
+  }
+
   // Soroban contract host errors (HostError, WasmVm, invoke failures).
   // These indicate the contract itself rejected the invocation — not retryable.
+  // Canonical code: contract_rejected (matches Ethereum adapter).
   if (
     lc.includes("simulation failed") ||
     lc.includes("simulation rejected") ||
@@ -77,7 +110,7 @@ function classifySorobanError(err: unknown): HTLCError {
     lc.includes("contracterror")
   ) {
     return new HTLCError({
-      code: "simulation_failed",
+      code: "contract_rejected",
       message: "Soroban simulation or contract host error: " + msg,
       retryable: false,
       cause: err,
@@ -99,6 +132,25 @@ function classifySorobanError(err: unknown): HTLCError {
     return new HTLCError({
       code: "timelock_not_expired",
       message: "Timelock has not yet expired: " + msg,
+      retryable: false,
+      cause: err,
+    });
+  }
+
+  // Wallet / signer rejection — the user or signer declined to sign.
+  // Canonical code: wallet_rejected (matches Ethereum adapter).
+  if (
+    lc.includes("user rejected") ||
+    lc.includes("user denied") ||
+    lc.includes("rejected by user") ||
+    lc.includes("request rejected") ||
+    lc.includes("signing rejected") ||
+    lc.includes("signer rejected") ||
+    lc.includes("declined")
+  ) {
+    return new HTLCError({
+      code: "wallet_rejected",
+      message: "Soroban signing was rejected by the wallet or signer: " + msg,
       retryable: false,
       cause: err,
     });
@@ -161,7 +213,8 @@ function classifySorobanError(err: unknown): HTLCError {
     });
   }
 
-  // Fallback: unknown Soroban or chain error.
+  // Fallback: unknown Soroban or chain error. Ambiguous outcomes are never
+  // marked retry-safe; callers must check status before retrying.
   return new HTLCError({
     code: "chain_error",
     message: "Soroban chain error: " + msg,

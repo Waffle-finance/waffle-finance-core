@@ -23,6 +23,7 @@
  */
 import fs from 'node:fs';
 import path from 'node:path';
+import { fileURLToPath } from 'node:url';
 import { requireEnv, checkCommand, requireFile } from './preflight.js';
 
 const ETH_ADDRESS = /^0x[0-9a-fA-F]{40}$/;
@@ -56,6 +57,13 @@ const SYNCED_IDENTIFIERS = {
 
 const ENV_EXAMPLE_CANDIDATES = ['env.example', '.env.example', '.env.testnet.example', '.env.sepolia.example', '.env.mainnet.example'];
 const OPERATIONS_DOC = path.join('docs', 'OPERATIONS.md');
+const SOLANA_OPERATOR_GUIDE = path.join('docs', 'SOLANA_OPERATOR_GUIDE.md');
+
+// Documented testnet exception: on non-production networks the upgrade
+// authority may remain with the deployer key, but the artifact must record
+// that exception explicitly so it is never mistaken for a multisig.
+const TESTNET_AUTHORITY_EXCEPTION = 'deployer-key';
+=======
 
 const NETWORKS = {
   testnet: {
@@ -418,7 +426,129 @@ function validateEscrowRegistryLinkage(errors, filePath, artifact) {
   }
 }
 
-function validateDeploymentArtifact(filePath) {
+// Redact an authority address while keeping enough characters to verify it
+// against the expected value out-of-band.
+function redactAuthority(authority) {
+  if (typeof authority !== 'string' || authority.length === 0) {
+    return '<none>';
+  }
+  if (authority.length <= 8) {
+    return `${authority.slice(0, 2)}…`;
+  }
+  return `${authority.slice(0, 4)}…${authority.slice(-4)}`;
+}
+
+// Resolve the expected upgrade authority for a Solana program from an explicit
+// input (artifact field, env var, or CLI option). Returns undefined when no
+// expectation was supplied.
+function resolveExpectedAuthority(artifact, programName, envValues, cliAuthority) {
+  if (cliAuthority) {
+    return cliAuthority;
+  }
+  const programEntry = artifact.solana?.programs?.[programName];
+  if (programEntry && typeof programEntry === 'object' && programEntry.expectedUpgradeAuthority) {
+    return programEntry.expectedUpgradeAuthority;
+  }
+  const perProgramEnv = envValues[`SOLANA_${programName.toUpperCase()}_UPGRADE_AUTHORITY`];
+  if (perProgramEnv) {
+    return perProgramEnv;
+  }
+  return envValues.SOLANA_UPGRADE_AUTHORITY;
+}
+
+// Verify deployed program metadata (program ID, executable status, upgrade
+// authority) against the artifact and the explicit expected authority.
+function validateSolanaProgramMetadata(errors, filePath, artifact, expected, envValues, cliAuthority, log) {
+  const solana = artifact.solana;
+  if (!solana) {
+    return;
+  }
+
+  const programs = solana.programs ?? {};
+  const metadata = solana.programMetadata ?? {};
+
+  for (const [name, programId] of Object.entries(programs)) {
+    const jsonPath = `solana.programs.${name}`;
+    if (typeof programId !== 'string' || !SOLANA_PROGRAM.test(programId)) {
+      fail(errors, filePath, jsonPath, `must be a Solana program ID, got ${JSON.stringify(programId)}`);
+      continue;
+    }
+
+    const meta = metadata[name];
+    const expectedAuthority = resolveExpectedAuthority(artifact, name, envValues, cliAuthority);
+
+    // Program ID must match the on-chain metadata when recorded.
+    if (meta && meta.programId !== undefined && meta.programId !== programId) {
+      fail(
+        errors,
+        filePath,
+        `solana.programMetadata.${name}.programId`,
+        `must match solana.programs.${name} ${programId}, got ${JSON.stringify(meta.programId)}`,
+      );
+    }
+
+    // Executable status must be verifiable and true.
+    if (!meta || meta.executable === undefined) {
+      fail(errors, filePath, `solana.programMetadata.${name}.executable`, 'is required to verify the deployed program is executable');
+    } else if (meta.executable !== true) {
+      fail(errors, filePath, `solana.programMetadata.${name}.executable`, `must be true, got ${JSON.stringify(meta.executable)}`);
+    }
+
+    const actualAuthority = meta?.upgradeAuthority;
+    const authorityStatus = actualAuthority === undefined || actualAuthority === null || actualAuthority === ''
+      ? 'missing'
+      : (expectedAuthority && actualAuthority === expectedAuthority ? 'matches expected' : 'unexpected');
+
+    if (log) {
+      log(`Solana program ${name}: id=${programId} executable=${meta?.executable === true} authority=${redactAuthority(actualAuthority)} (${authorityStatus})`);
+    }
+
+    if (expected.production) {
+      if (actualAuthority === undefined || actualAuthority === null || actualAuthority === '') {
+        fail(errors, filePath, `solana.programMetadata.${name}.upgradeAuthority`, 'is required on production networks (authority is missing or unverifiable)');
+        continue;
+      }
+      if (typeof actualAuthority !== 'string' || !SOLANA_PROGRAM.test(actualAuthority)) {
+        fail(errors, filePath, `solana.programMetadata.${name}.upgradeAuthority`, `must be a verifiable Solana address, got ${JSON.stringify(actualAuthority)}`);
+        continue;
+      }
+      if (!expectedAuthority) {
+        fail(errors, filePath, `solana.programMetadata.${name}.upgradeAuthority`, 'expected upgrade authority input is required on production networks');
+        continue;
+      }
+      if (actualAuthority !== expectedAuthority) {
+        fail(
+          errors,
+          filePath,
+          `solana.programMetadata.${name}.upgradeAuthority`,
+          `must match expected authority ${redactAuthority(expectedAuthority)}, got ${redactAuthority(actualAuthority)}`,
+        );
+      }
+    } else {
+      // Testnet exception: authority may remain with the deployer key, but the
+      // artifact must record the exception explicitly.
+      const exception = solana.authorityException ?? meta?.authorityException;
+      if (exception !== undefined && exception !== TESTNET_AUTHORITY_EXCEPTION) {
+        fail(
+          errors,
+          filePath,
+          `solana.authorityException`,
+          `unsupported testnet authority exception ${JSON.stringify(exception)}; expected ${JSON.stringify(TESTNET_AUTHORITY_EXCEPTION)}`,
+        );
+      }
+      if (expectedAuthority && actualAuthority && actualAuthority !== expectedAuthority && exception !== TESTNET_AUTHORITY_EXCEPTION) {
+        fail(
+          errors,
+          filePath,
+          `solana.programMetadata.${name}.upgradeAuthority`,
+          `must match expected authority ${redactAuthority(expectedAuthority)}, got ${redactAuthority(actualAuthority)} (or record the documented testnet exception)`,
+        );
+      }
+    }
+  }
+}
+
+function validateDeploymentArtifact(filePath, options = {}) {
   const artifact = readJson(filePath);
   const errors = [];
   const fileNetwork = path.basename(filePath).match(/^deployments\.([^.]+)\.json$/)?.[1];
@@ -442,42 +572,71 @@ function validateDeploymentArtifact(filePath) {
     validateHardhatManifest(errors, filePath, artifact, expected);
   }
 
-  if (artifact.solana) {
-    for (const [name, programId] of Object.entries(artifact.solana.programs ?? {})) {
-      if (typeof programId !== 'string' || !SOLANA_PROGRAM.test(programId)) {
-        fail(errors, filePath, `solana.programs.${name}`, `must be a Solana program ID, got ${JSON.stringify(programId)}`);
-      }
-    }
-  }
-
   const envValues = {};
   for (const candidate of ENV_EXAMPLE_CANDIDATES) {
     Object.assign(envValues, parseEnvFile(candidate));
   }
+
+  if (artifact.solana) {
+    validateSolanaProgramMetadata(errors, filePath, artifact, expected, envValues, options.expectedAuthority, options.log);
+  }
+
   const doc = readOperationsDoc();
   crossCheckIdentifiers(errors, filePath, artifact, envValues, doc);
 
   return errors;
 }
 
-const deploymentFiles = fs
-  .readdirSync(process.cwd())
-  .filter((fileName) => /^deployments\.[^.]+\.json$/.test(fileName))
-  .sort();
-
-if (deploymentFiles.length === 0) {
-  console.error('No deployment artifacts found. Expected at least one deployments.<network>.json file.');
-  process.exit(1);
-}
-
-const errors = deploymentFiles.flatMap(validateDeploymentArtifact);
-
-if (errors.length > 0) {
-  console.error('Deployment artifact validation failed:');
-  for (const error of errors) {
-    console.error(`- ${error}`);
+function parseCliAuthority(argv) {
+  for (let i = 0; i < argv.length; i += 1) {
+    const arg = argv[i];
+    if (arg === '--expected-authority' && i + 1 < argv.length) {
+      return argv[i + 1];
+    }
+    if (arg.startsWith('--expected-authority=')) {
+      return arg.slice('--expected-authority='.length);
+    }
   }
-  process.exit(1);
+  return process.env.SOLANA_UPGRADE_AUTHORITY || undefined;
 }
 
-console.log(`Validated ${deploymentFiles.length} deployment artifact(s): ${deploymentFiles.join(', ')}`);
+function main() {
+  const cliAuthority = parseCliAuthority(process.argv.slice(2));
+  const deploymentFiles = fs
+    .readdirSync(process.cwd())
+    .filter((fileName) => /^deployments\.[^.]+\.json$/.test(fileName))
+    .sort();
+
+  if (deploymentFiles.length === 0) {
+    console.error('No deployment artifacts found. Expected at least one deployments.<network>.json file.');
+    process.exit(1);
+  }
+
+  const errors = deploymentFiles.flatMap((filePath) =>
+    validateDeploymentArtifact(filePath, { expectedAuthority: cliAuthority, log: console.log }),
+  );
+
+  if (errors.length > 0) {
+    console.error('Deployment artifact validation failed:');
+    for (const error of errors) {
+      console.error(`- ${error}`);
+    }
+    process.exit(1);
+  }
+
+  console.log(`Validated ${deploymentFiles.length} deployment artifact(s): ${deploymentFiles.join(', ')}`);
+}
+
+export {
+  validateDeploymentArtifact,
+  validateSolanaProgramMetadata,
+  redactAuthority,
+  resolveExpectedAuthority,
+  parseCliAuthority,
+  TESTNET_AUTHORITY_EXCEPTION,
+};
+
+const isMain = process.argv[1] && path.resolve(process.argv[1]) === fileURLToPath(import.meta.url);
+if (isMain) {
+  main();
+}

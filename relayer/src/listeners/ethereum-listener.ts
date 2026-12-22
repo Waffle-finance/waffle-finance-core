@@ -14,8 +14,67 @@ import {
   createEthOrderRefundedEvent,
   type NormalizedRelayEvent,
 } from '../events/relay-event.js';
-import { getLogger } from '../logger.js';
 import { HTLC_BRIDGE_ABI, HTLC_EVENT_TOPICS } from '../events/htlc-event-schema.js';
+
+/**
+ * Narrow read-only view of the Ethereum JSON-RPC provider used by the
+ * listener. Keeping this chain-specific (rather than a generic
+ * cross-chain provider) lets tests inject a controlled fake without
+ * hiding ethers semantics that callers genuinely rely on.
+ */
+export interface EthereumReadClient {
+  getBlockNumber(): Promise<number>;
+  getNetwork(): Promise<{ name: string; chainId: bigint }>;
+  getCode(address: string): Promise<string>;
+}
+
+/**
+ * Narrow event-query view of the HTLCBridge contract. Only the
+ * `queryFilter` surface the listener actually calls is required.
+ */
+export interface EthereumEventClient {
+  queryFilter(
+    filter: { address: string; topics: (string | null)[] },
+    fromBlock: number,
+    toBlock: number,
+  ): Promise<Array<EventLog | { args?: unknown; data: string; topics: string[]; blockNumber: number; transactionHash: string }>>;
+  interface: {
+    decodeEventLog(eventName: string, data: string, topics: string[]): Record<string, unknown>;
+  };
+}
+
+/**
+ * Per-chain RPC client factory for the Ethereum listener. Production
+ * defaults construct a real `ethers.JsonRpcProvider` and `Contract`
+ * using the current `RELAYER_CONFIG` options.
+ */
+export interface EthereumListenerClientFactory {
+  createReadClient(): EthereumReadClient;
+  createEventClient(readClient: EthereumReadClient): EthereumEventClient;
+}
+
+/**
+ * Default production factory preserving current provider/contract
+ * construction options and commitment settings.
+ */
+export const defaultEthereumListenerClientFactory: EthereumListenerClientFactory = {
+  createReadClient(): EthereumReadClient {
+    return new ethers.JsonRpcProvider(RELAYER_CONFIG.ethereum.rpcUrl);
+  },
+  createEventClient(readClient: EthereumReadClient): EthereumEventClient {
+    return new Contract(
+      RELAYER_CONFIG.ethereum.contractAddress,
+      HTLC_BRIDGE_ABI,
+      readClient as unknown as ethers.Provider,
+    ) as unknown as EthereumEventClient;
+  },
+};
+
+/** Options accepted by the Ethereum listener constructor. */
+export interface EthereumEventListenerOptions {
+  /** Optional factory for injecting controlled RPC clients (tests). */
+  clientFactory?: EthereumListenerClientFactory;
+}
 
 const logger = getLogger().child({ component: 'ethereum-listener' });
 
@@ -50,8 +109,9 @@ interface OrderCreatedEvent {
 const MAX_BLOCK_WINDOW = 500;
 
 export class EthereumEventListener {
-  private provider?: ethers.JsonRpcProvider;
-  private contract?: Contract;
+  private provider?: EthereumReadClient;
+  private contract?: EthereumEventClient;
+  private readonly clientFactory: EthereumListenerClientFactory;
   private isListening: boolean = false;
   /**
    * Cursor for the block-polling loop. We never re-scan blocks at or
@@ -67,8 +127,9 @@ export class EthereumEventListener {
   /** Downstream handler for normalized relay events. */
   private relayEventHandler: RelayEventHandler | null = null;
 
-  constructor() {
+  constructor(options: EthereumEventListenerOptions = {}) {
     // Lazy initialization - will be done in startListening()
+    this.clientFactory = options.clientFactory ?? defaultEthereumListenerClientFactory;
   }
 
   /** Register a handler that receives every normalized relay event this listener emits. */
@@ -109,15 +170,11 @@ export class EthereumEventListener {
       return;
     }
 
-    // Initialize Ethereum provider
-    this.provider = new ethers.JsonRpcProvider(RELAYER_CONFIG.ethereum.rpcUrl);
+    // Initialize Ethereum provider via the injected (or default) factory
+    this.provider = this.clientFactory.createReadClient();
 
-    // Initialize contract
-    this.contract = new Contract(
-      RELAYER_CONFIG.ethereum.contractAddress,
-      HTLC_BRIDGE_ABI,
-      this.provider
-    );
+    // Initialize contract via the injected (or default) factory
+    this.contract = this.clientFactory.createEventClient(this.provider);
 
     logger.debug('Stellar client initialization placeholder');
   }
@@ -369,4 +426,4 @@ export class EthereumEventListener {
 }
 
 // Export singleton instance
-export const ethereumListener = new EthereumEventListener(); 
+export const ethereumListener = new EthereumEventListener();

@@ -102,15 +102,27 @@
 
 <!-- New/changed/removed exports, type changes, chain client methods.
      State stability tier (stable / transport-specific / internal).
+     Classify every row with the SDK change taxonomy from
+     docs/RELEASE_NOTES_PROCESS.md §6: additive / behavior-changing /
+     breaking / internal — behavior-changing and breaking rows MUST have a
+     matching migration-guidance bullet below, and every non-internal row
+     MUST have a runtime-compatibility bullet.
      If none, write "None". -->
 
-| Change | Export path | Stability tier | Breaking? |
+| Change | Export path | Stability tier | Change class |
 |---|---|---|---|
-| <!-- description --> | <!-- e.g. @wafflefinance/sdk/ethereum --> | <!-- stable / transport-specific / internal --> | <!-- yes / no --> |
+| <!-- description --> | <!-- e.g. @wafflefinance/sdk/ethereum --> | <!-- stable / transport-specific / internal --> | <!-- additive / behavior-changing / breaking / internal --> |
 
-**Migration guidance** (for breaking changes):
+**Migration guidance** (required for every `behavior-changing` and `breaking` row):
 
-<!-- If any change is breaking, provide the before/after API and migration steps. -->
+<!-- One bullet per such row: before/after API or behavior, and what
+     consumers must change or re-verify. -->
+
+**Runtime compatibility** (required whenever §6 is not `None`):
+
+<!-- Node engine floor · ESM-only · chain-SDK dependency ranges (viem,
+     @stellar/stellar-sdk, @solana/web3.js) the release assumes · any
+     subpath entry-cost change. -->
 
 ---
 

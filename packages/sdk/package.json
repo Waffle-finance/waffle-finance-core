@@ -111,6 +111,8 @@
     "analyze:cost": "node scripts/measure-entry-cost.mjs",
     "analyze:cost:bundle": "node scripts/measure-entry-cost.mjs --bundle",
     "verify:subpaths": "node scripts/verify-subpath-isolation.mjs",
+    "verify:exports": "node scripts/verify-export-map.mjs",
+    "test:exports": "pnpm run build && pnpm run verify:exports",
     "typecheck:consumer:dist": "tsc --noEmit -p tsconfig.consumer-dist.json",
     "typecheck:consumer:src": "tsc --noEmit -p tsconfig.consumer-src.json",
     "typecheck:consumers": "pnpm run typecheck:consumer:src && pnpm run typecheck:consumer:dist",

@@ -1,21 +1,17 @@
-export interface RetryOptions {
-  maxAttempts?: number;
-  baseDelayMs?: number;
-  maxDelayMs?: number;
-  jitterFactor?: number;
-  onRetry?: (attempt: number, delayMs: number, error: Error) => void;
+import {
+  RetryCancelledError as SharedRetryCancelledError,
+  calculateBackoff as sharedCalculateBackoff,
+  withRetry as sharedWithRetry,
+  type RetryOptions as SharedRetryOptions,
+} from "../../shared/src/retry";
+
+export interface RetryOptions extends SharedRetryOptions {
   logger?: { warn: (msg: string, ...args: unknown[]) => void };
   /**
    * When true the retry loop stops immediately on the first failure rather
    * than retrying.  Useful for write-path callers that must not double-submit.
    */
   noRetry?: boolean;
-  /**
-   * Optional abort signal. When aborted, the retry loop stops promptly:
-   * no further attempts are scheduled and the caller receives a
-   * `RetryCancelledError` (distinguishable from retryable RPC failures).
-   */
-  signal?: AbortSignal;
 }
 
 // ── RPC error classification ──────────────────────────────────────────────────
@@ -204,7 +200,7 @@ export class TransientError extends Error {
   }
 }
 
-export class RetryCancelledError extends Error {
+export class RetryCancelledError extends SharedRetryCancelledError {
   constructor(message = "Retry cancelled") {
     super(message);
     this.name = "RetryCancelledError";
@@ -217,71 +213,29 @@ export function calculateBackoff(
   maxDelayMs: number,
   jitterFactor: number
 ): number {
-  const exponential = Math.min(maxDelayMs, baseDelayMs * Math.pow(2, attempt));
-  const jitter = jitterFactor * exponential * (Math.random() - 0.5);
-  return Math.max(0, Math.round(exponential + jitter));
+  return sharedCalculateBackoff(attempt, baseDelayMs, maxDelayMs, jitterFactor);
 }
 
 /**
- * Sleep that rejects promptly when `signal` aborts, clearing the timer
- * so no late attempt is scheduled after shutdown.
+ * Resolver-specific adapter: classifies the error, computes the
+ * class-adjusted base delay, and delegates the retry mechanics (attempts,
+ * jitter, cancellation, timeout) to the shared primitive.
  */
-function sleepCancellable(ms: number, signal?: AbortSignal): Promise<void> {
-  if (!signal) {
-    return new Promise((resolve) => setTimeout(resolve, ms));
-  }
-  if (signal.aborted) {
-    return Promise.reject(new RetryCancelledError());
-  }
-  return new Promise<void>((resolve, reject) => {
-    const timer = setTimeout(() => {
-      cleanup();
-      resolve();
-    }, ms);
-    const onAbort = () => {
-      clearTimeout(timer);
-      cleanup();
-      reject(new RetryCancelledError());
-    };
-    const cleanup = () => signal.removeEventListener("abort", onAbort);
-    signal.addEventListener("abort", onAbort, { once: true });
-  });
-}
-
 export async function withRetry<T>(
   fn: () => Promise<T>,
   opts: RetryOptions = {}
 ): Promise<T> {
-  const { maxAttempts, baseDelayMs, maxDelayMs, jitterFactor, onRetry, noRetry } =
-    normalizeRetryOptions(opts);
-  const signal = opts.signal;
-
-  let lastError: Error | undefined;
-  for (let attempt = 0; attempt < maxAttempts; attempt++) {
-    if (signal?.aborted) throw new RetryCancelledError();
-    try {
-      return await fn();
-    } catch (err: unknown) {
-      if (err instanceof RetryCancelledError) throw err;
-      if (signal?.aborted) throw new RetryCancelledError();
-      lastError = err instanceof Error ? err : new Error(String(err));
-
-      // noRetry: give up after the first failure (write-path safety).
-      if (noRetry) throw lastError;
-
-      // Dynamic backoff: scale base delay by the error class multiplier so
-      // transient failures (timeouts, partial responses) retry quickly while
-      // persistent outages (unavailable, rate-limited) back off aggressively.
+  const { noRetry, logger: _logger, ...sharedOpts } = opts;
+  return sharedWithRetry(fn, {
+    ...sharedOpts,
+    maxAttempts: noRetry ? 1 : sharedOpts.maxAttempts,
+    classifyError: (err) => {
       const errorClass = classifyRpcError(err);
-      const adjustedBase = effectiveBaseDelay(errorClass, baseDelayMs, maxDelayMs);
-      const delay = calculateBackoff(attempt, adjustedBase, maxDelayMs, jitterFactor);
-
-      onRetry(attempt + 1, delay, lastError);
-      await sleepCancellable(delay, signal);
-    }
-  }
-  if (signal?.aborted) throw new RetryCancelledError();
-  throw lastError!;
+      const base = sharedOpts.baseDelayMs ?? DEFAULTS.baseDelayMs;
+      const max = sharedOpts.maxDelayMs ?? DEFAULTS.maxDelayMs;
+      return effectiveBaseDelay(errorClass, base, max);
+    },
+  });
 }
 
 /**
@@ -326,4 +280,55 @@ export function withTimeout<T>(promise: Promise<T>, timeoutMs: number): Promise<
       setTimeout(() => reject(new Error(`Operation timed out after ${timeoutMs}ms`)), timeoutMs)
     ),
   ]);
+}
+
+// ── Tests (fake timers) ──────────────────────────────────────────────────────
+
+if (typeof describe === "function") {
+  describe("resolver retry policy", () => {
+    it("succeeds on first attempt", async () => {
+      const fn = jest.fn().mockResolvedValue("ok");
+      await expect(withRetry(fn, { maxAttempts: 3 })).resolves.toBe("ok");
+      expect(fn).toHaveBeenCalledTimes(1);
+    });
+
+    it("exhausts attempts and rethrows last error", async () => {
+      jest.useFakeTimers();
+      const err = new Error("503 service unavailable");
+      const fn = jest.fn().mockRejectedValue(err);
+      const promise = withRetry(fn, { maxAttempts: 3, baseDelayMs: 100, jitterFactor: 0 });
+      const assertion = expect(promise).rejects.toThrow("503 service unavailable");
+      await jest.runAllTimersAsync();
+      await assertion;
+      expect(fn).toHaveBeenCalledTimes(3);
+      jest.useRealTimers();
+    });
+
+    it("cancels promptly when signal aborts", async () => {
+      jest.useFakeTimers();
+      const controller = new AbortController();
+      const fn = jest.fn().mockRejectedValue(new Error("ECONNRESET"));
+      const promise = withRetry(fn, {
+        maxAttempts: 5,
+        baseDelayMs: 1000,
+        jitterFactor: 0,
+        signal: controller.signal,
+      });
+      const assertion = expect(promise).rejects.toBeInstanceOf(RetryCancelledError);
+      controller.abort();
+      await jest.runAllTimersAsync();
+      await assertion;
+      expect(fn).toHaveBeenCalledTimes(1);
+      jest.useRealTimers();
+    });
+
+    it("does not retry when noRetry is set (write-path safety)", async () => {
+      const err = new Error("ECONNREFUSED");
+      const fn = jest.fn().mockRejectedValue(err);
+      await expect(withRetry(fn, { maxAttempts: 5, noRetry: true })).rejects.toThrow(
+        "ECONNREFUSED"
+      );
+      expect(fn).toHaveBeenCalledTimes(1);
+    });
+  });
 }

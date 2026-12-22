@@ -128,10 +128,48 @@ Changes to the shared SDK: new exports, changed types, removed exports,
 new chain client methods. The SDK stability tiers (stable / transport-specific
 / internal) determine the impact of each change.
 
+**Change taxonomy (required per row).** Classify every SDK change into exactly
+one class. The taxonomy is behavior-centric because SDK consumers cannot infer
+migration impact from the version number alone — an additive export and a
+change to retry/error/transaction-preparation behavior can both ship as the
+same bump. The class states what the change does to a consumer and maps onto
+the versioning policy in [RELEASE_POLICY.md](../RELEASE_POLICY.md):
+
+| Class | Consumer impact | Version bump (per SemVer policy) | Migration guidance |
+|---|---|---|---|
+| `additive` | New export/subpath/option/capability; existing call sites compile and behave identically | MINOR (PATCH for internal-surface additions) | not required |
+| `behavior-changing` | Compiles unchanged but runtime behavior differs: retry/backoff timing, error classes/codes, transaction preparation (gas, ordering, preflight validation), defaults, polling cadence, event payloads | PATCH for fixes restoring documented behavior; MINOR for deliberate changes | **required** |
+| `breaking` | Existing code fails to compile or must change: removed/renamed export, changed signature, narrowed input, removed subpath | MAJOR | **required**, with before/after snippet |
+| `internal` | Behind no public export (`internal` stability tier) | any | not required |
+
 Required fields per change:
+
 - Export path affected (e.g. `@wafflefinance/sdk/ethereum`)
-- Whether the change is breaking (removed export, changed type signature)
-- Migration guidance if breaking
+- Change class per the taxonomy above (`additive` / `behavior-changing` /
+  `breaking` / `internal`)
+- Behavior — one sentence stating what changes for a consumer at runtime,
+  including "nothing" for `additive`
+- Migration guidance — required for `behavior-changing` and `breaking` rows
+  (before/after API or behavior, and what consumers must re-verify)
+- Runtime compatibility — required whenever §6 is not `None`: Node engine
+  floor, ESM-only constraint, chain-SDK dependency ranges (`viem`,
+  `@stellar/stellar-sdk`, `@solana/web3.js`) the release assumes, and any
+  subpath entry-cost change
+
+Worked examples for each class — additive, behavior-changing, and breaking —
+live in
+[`packages/sdk/RELEASE_NOTE_ENTRY_TEMPLATE.md`](../packages/sdk/RELEASE_NOTE_ENTRY_TEMPLATE.md),
+which also defines the per-PR entry format that feeds this section.
+
+**Gate:** release preparation cannot omit this section when the release
+contains SDK changes. `pnpm validate:sdk-release-notes`
+(`scripts/check-sdk-release-notes.mjs`) compares the git changeset since the
+last release tag against `packages/sdk/` and fails when SDK source changed but
+no pending `releases/vX.Y.Z.md` carries a compliant §6 (non-`None`, classified
+rows with migration guidance and runtime compatibility). Markdown-only
+changes under `packages/sdk` (README, templates, examples prose) do not
+require an SDK consumer-impact section, but may still be recorded as
+`internal` entries.
 
 ### 7. Dependency changes
 
@@ -285,8 +323,9 @@ in `docs/TECHNICAL_DEBT.md`.
    ```
 
    This validates all eight required sections, the risk level, the validation
-   table, and the rollback plan without parsing prose. A violation fails the
-   check and prints the specific rule that was not met.
+   table, the rollback plan, and the SDK §6 taxonomy rules (change-class
+   cells, migration guidance, runtime compatibility) without parsing prose.
+   A violation fails the check and prints the specific rule that was not met.
 
    For a release that only touches coordinator or config internals (no changes
    to relayer, resolver, or frontend), pass `--internal-only` to skip sections
@@ -301,6 +340,21 @@ in `docs/TECHNICAL_DEBT.md`.
    ```bash
    pnpm validate:release-notes
    ```
+
+   **SDK change gate.** Independently of the format check above, run the SDK
+   release-notes gate before preparing a release that touched the SDK:
+
+   ```bash
+   pnpm validate:sdk-release-notes
+   ```
+
+   It fails when the git changeset since the last release tag modified
+   `packages/sdk` source but no pending release note carries a compliant §6
+   SDK changes section (classified rows plus migration guidance and runtime
+   compatibility). This is the check that makes "a release containing SDK
+   changes cannot omit the required change summary" mechanical rather than a
+   promise. Release preparation (`scripts/prepare-release.mjs`) runs it after
+   the version bump, before tests and builds.
 
    The check **does not require fixed wording** — it only requires that
    template placeholder comments (`<!-- ... -->`) are replaced with real
@@ -361,6 +415,10 @@ or any particular prose style.  Valid notes only need to:
 - Include the eight change-category sections.
 - Set `**Overall risk level:**` to `LOW`, `MEDIUM`, or `HIGH`.
 - Include `## Validation`, `## Rollback plan`, and `## Known limitations`.
+- When §6 SDK changes is not `None`, classify every table row with the SDK
+  change taxonomy (`additive` / `behavior-changing` / `breaking` /
+  `internal`), and include filled **Migration guidance** and **Runtime
+  compatibility** subsections (rules P3/P4 below).
 
 ### Internal-only change exception
 
@@ -375,7 +433,10 @@ Acceptable internal-only changes:
 - Database migration with no API shape change.
 - Config schema addition where the new field has a safe default.
 - Documentation-only PRs.
-- SDK patch that does not change any exported type or function signature.
+- SDK change classified `internal` in the taxonomy (no public-export
+  surface touched). An SDK change classified `additive`,
+  `behavior-changing`, or `breaking` still requires the §6 SDK section
+  regardless of the version-bump size.
 
 The release engineer must confirm the scope is genuinely internal and note it in
 the release notes' Known limitations section if the release omits any service.

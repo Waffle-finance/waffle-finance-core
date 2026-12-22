@@ -1,58 +1,125 @@
 {
   "comment": [
-    "Single source of truth for local release gates (see docs/COMMANDS.md and docs/RELEASE.md).",
-    "Each check references a root script (scope \"root\") or a package script (scope \"package\").",
-    "scripts/validate-commands.mjs fails when a referenced command is missing, so this list",
-    "cannot drift from the manifests it points at."
+    "Single source of truth for release gates.",
+    "Consumed by: scripts/validate-commands.mjs (rule 6 — command references resolve),",
+    "scripts/validate-release-checks.mjs (command existence + CI invocation wiring), and",
+    "scripts/verify-release-artifacts.mjs (artifacts section).",
+    "Command encoding: \"root:<script>\" for root package.json scripts (colons inside the",
+    "script name are allowed), or \"package:<package-name>:<script>\" for a workspace",
+    "package script, with the package name also recorded in \"package\".",
+    "Checks marked \"conditional: true\" are network- or toolchain-dependent; they report",
+    "explicitly when they are skipped instead of silently passing."
   ],
   "checks": [
     {
-      "id": "workspace-build",
-      "command": "root:build",
-      "description": "Every package builds (SDK and config build before their dependents)."
-    },
-    {
-      "id": "workspace-test",
-      "command": "root:test",
-      "description": "Every package's test suite passes."
+      "id": "workspace-manifests",
+      "command": "root:validate:manifests",
+      "conditional": false,
+      "skipReason": null,
+      "description": "Workspace package names, versions, and export paths resolve (requires a prior SDK build)."
     },
     {
       "id": "command-contract",
       "command": "root:validate:commands",
-      "description": "Package scripts still match the documented command contract."
+      "conditional": false,
+      "skipReason": null,
+      "description": "docs/COMMANDS.md script contract still matches every package manifest."
     },
     {
-      "id": "workspace-manifests",
-      "command": "root:validate:manifests",
-      "description": "Manifest names, versions, and export paths are valid."
+      "id": "dep-version-alignment",
+      "command": "root:validate:deps",
+      "conditional": false,
+      "skipReason": null,
+      "description": "Cross-package dependency version alignment per docs/DEPENDENCY_POLICY.md."
     },
     {
-      "id": "engine-versions",
+      "id": "doc-drift-and-links",
+      "command": "root:validate:docs",
+      "conditional": false,
+      "skipReason": null,
+      "description": "Relative doc links resolve and documented pnpm scripts exist."
+    },
+    {
+      "id": "toolchain-versions",
       "command": "root:validate:versions",
-      "description": "Node/pnpm version constraints agree across .nvmrc, engines, and CI."
+      "conditional": false,
+      "skipReason": null,
+      "description": "Node/pnpm version alignment across .nvmrc, engines, packageManager, CI, devcontainer."
     },
     {
-      "id": "deployment-manifests-static",
+      "id": "deployment-manifest",
       "command": "root:validate:deployments",
-      "description": "Committed deployment manifests are internally consistent (offline)."
+      "conditional": false,
+      "skipReason": null,
+      "description": "deployments.testnet.json, env.example, and README address records stay consistent."
+    },
+    {
+      "id": "release-notes-format",
+      "command": "root:validate:release-notes",
+      "conditional": false,
+      "skipReason": null,
+      "description": "Every releases/vX.Y.Z.md passes the structural release-note format check."
+    },
+    {
+      "id": "sdk-release-notes",
+      "command": "root:validate:sdk-release-notes",
+      "conditional": false,
+      "skipReason": null,
+      "description": "A release whose changeset touches packages/sdk source carries a compliant releases/vX.Y.Z.md §6 SDK changes section."
+    },
+    {
+      "id": "release-artifacts",
+      "command": "root:validate:release-artifacts",
+      "conditional": true,
+      "skipReason": "requires built dist/ output — run after pnpm build",
+      "description": "Every declared export path of publishable packages resolves on disk after a build."
     },
     {
       "id": "sdk-build",
-      "command": "package:build",
+      "command": "package:@wafflefinance/sdk:build",
       "package": "@wafflefinance/sdk",
-      "description": "Shared SDK compiles; required before service builds consume dist/."
+      "conditional": false,
+      "skipReason": null,
+      "description": "SDK compiles; every subpath export exists in dist/."
     },
     {
-      "id": "contracts-compile",
-      "command": "package:compile",
-      "package": "@wafflefinance/contracts",
-      "description": "Solidity contracts compile and artifacts are generated."
+      "id": "sdk-tests",
+      "command": "package:@wafflefinance/sdk:test",
+      "package": "@wafflefinance/sdk",
+      "conditional": false,
+      "skipReason": null,
+      "description": "SDK unit suite green."
     },
     {
-      "id": "contracts-static-deployment-validation",
-      "command": "package:validate:static",
-      "package": "@wafflefinance/contracts",
-      "description": "Offline deployment manifest/artifact validation — no RPC access."
+      "id": "e2e-recovery-exercise",
+      "command": "root:test:recovery",
+      "conditional": false,
+      "skipReason": null,
+      "description": "Deterministic failed-destination-leg → permissionless source-refund exercise passes."
+    }
+  ],
+  "artifacts": {
+    "requiredFields": ["main", "module", "types", "typings", "exports"],
+    "packages": [
+      { "name": "@wafflefinance/sdk", "path": "packages/sdk" },
+      { "name": "@wafflefinance/config", "path": "packages/config" }
+    ]
+  },
+  "ci": [
+    {
+      "workflow": ".github/workflows/command-contract.yml",
+      "requires": "node scripts/validate-commands.mjs",
+      "gate": "command contract enforcement"
+    },
+    {
+      "workflow": ".github/workflows/validate.yml",
+      "requires": "pnpm validate",
+      "gate": "repository contract validators"
+    },
+    {
+      "workflow": ".github/workflows/validate.yml",
+      "requires": "pnpm test:recovery",
+      "gate": "E2E recovery exercise (permissionless refund)"
     }
   ]
 }
