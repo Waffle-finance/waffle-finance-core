@@ -1,4 +1,5 @@
 import type { Database } from "./db.js";
+import { utcNowSeconds } from "./utc-now.js";
 import { canTransition, isTerminal } from "../state-machine/order-machine.js";
 import { dbQueryDuration, orderTransitionEventsTotal } from "../metrics.js";
 import {
@@ -748,7 +749,7 @@ export class OrdersRepository {
           fromStatus: order.status,
           toStatus: status,
           outcome: "transitioned",
-          triggeredAt: Math.floor(Date.now() / 1000),
+          triggeredAt: utcNowSeconds(),
         });
       }
     });
@@ -779,7 +780,7 @@ export class OrdersRepository {
       const order = await this.get<OrderDbRow>(this.byPublicId, input.publicId);
       if (!order) return;
       const actor = input.actor ?? "system";
-      const now = Math.floor(Date.now() / 1000);
+      const now = utcNowSeconds();
       if (isTerminal(order.status)) {
         await this.appendTransitionEvent(order.id, "src_lock.no_op", {
           actor,
@@ -827,7 +828,7 @@ export class OrdersRepository {
       const order = await this.get<OrderDbRow>(this.byPublicId, input.publicId);
       if (!order) return;
       const actor = input.actor ?? "system";
-      const now = Math.floor(Date.now() / 1000);
+      const now = utcNowSeconds();
       if (isTerminal(order.status)) {
         await this.appendTransitionEvent(order.id, "dst_lock.no_op", {
           actor,
@@ -874,7 +875,7 @@ export class OrdersRepository {
       const order = await this.get<OrderDbRow>(this.byPublicId, input.publicId);
       if (!order) return;
       const actor = input.actor ?? "system";
-      const now = Math.floor(Date.now() / 1000);
+      const now = utcNowSeconds();
       if (isTerminal(order.status)) {
         await this.appendTransitionEvent(order.id, "secret_revealed.no_op", {
           actor,
@@ -1022,7 +1023,7 @@ export class OrdersRepository {
    * soft-delete by the stale cleanup service.
    */
   async findStaleAnnounced(retentionWindowSeconds: number): Promise<OrderRow[]> {
-    const cutoff = Math.floor(Date.now() / 1000) - retentionWindowSeconds;
+    const cutoff = utcNowSeconds() - retentionWindowSeconds;
     const rows = await this.all<OrderDbRow>(
       this.active.prepare(`
         SELECT * FROM orders
@@ -1087,8 +1088,14 @@ export class OrdersRepository {
 
   /**
    * Return the last position (block/ledger/slot) that the reconciler has
-   * confirmed it fully processed for `chain`.  Returns 0 if the reconciler
-   * has never run for this chain (no row in chain_cursors).
+   * confirmed it fully processed for `chain` + `source`.  Returns 0 if the
+   * reconciler has never run for this (chain, source) pair (no row in
+   * chain_cursors).
+   *
+   * `source` identifies the event source on that chain:
+   *   ethereum  -> HTLC escrow contract address
+   *   stellar   -> Soroban HTLC contract ID
+   *   solana    -> HTLC program ID
    *
    * This is the persistent counterpart to `getLastProcessedBlock()`.
    * `getLastProcessedBlock()` derives a position from existing order data,
@@ -1097,8 +1104,10 @@ export class OrdersRepository {
    * explicitly written by `setChainCursor()` so it reflects every scanned
    * block, not just blocks that contained orders.
    */
-  async getChainCursor(chain: Chain): Promise<number> {
+  async getChainCursor(chain: Chain, source = ""): Promise<number> {
     const row = await this.get<{ position: number }>(
+      this.db.prepare("SELECT position FROM chain_cursors WHERE chain = ? AND source = ?"),
+      chain, source
       this.active.prepare("SELECT position FROM chain_cursors WHERE chain = ?"),
       chain
     );
@@ -1107,15 +1116,21 @@ export class OrdersRepository {
 
   /**
    * Record that the reconciler has fully processed all events up to and
-   * including `position` for `chain`.
+   * including `position` for `chain` + `source`.
    *
    * The update is an UPSERT so callers don't have to check whether a row
    * exists.  We only advance the cursor forward — if the incoming position
    * is less than the stored position (e.g. a parallel reconciler ran
-   * concurrently), we leave the stored value unchanged.
+   * concurrently), we leave the stored value unchanged.  This makes
+   * ingestion idempotent per (chain, source): replaying the same events
+   * never rewinds the cursor.
    */
-  async setChainCursor(chain: Chain, position: number): Promise<void> {
+  async setChainCursor(chain: Chain, position: number, source = ""): Promise<void> {
     await this.run(
+      this.db.prepare(`
+        INSERT INTO chain_cursors (chain, source, position, updated_at)
+        VALUES (?, ?, ?, CAST(strftime('%s','now') AS INTEGER))
+        ON CONFLICT(chain, source) DO UPDATE
       this.active.prepare(`
         INSERT INTO chain_cursors (chain, position, updated_at)
         VALUES (?, ?, CAST(strftime('%s','now') AS INTEGER))
@@ -1123,7 +1138,7 @@ export class OrdersRepository {
           SET position   = MAX(chain_cursors.position, excluded.position),
               updated_at = excluded.updated_at
       `),
-      chain, position
+      chain, source, position
     );
   }
 
@@ -1583,17 +1598,20 @@ export class OrdersRepository {
   }
 
   async listChainCursors(): Promise<
-    Array<{ chain: Chain; position: number; updatedAt: number }>
+    Array<{ chain: Chain; source: string; position: number; updatedAt: number }>
   > {
     const rows = await this.all<{
       chain: Chain;
+      source: string;
       position: number;
       updated_at: number;
     }>(
+      this.db.prepare("SELECT chain, source, position, updated_at FROM chain_cursors ORDER BY chain, source")
       this.active.prepare("SELECT chain, position, updated_at FROM chain_cursors ORDER BY chain")
     );
     return rows.map((r) => ({
       chain: r.chain,
+      source: r.source,
       position: Number(r.position),
       updatedAt: Number(r.updated_at),
     }));

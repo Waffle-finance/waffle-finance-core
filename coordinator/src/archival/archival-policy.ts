@@ -45,6 +45,7 @@
 
 import type { Logger } from "pino";
 import type { OrdersRepository } from "../persistence/orders-repo.js";
+import { utcNowSeconds } from "../persistence/utc-now.js";
 import {
   archivalRuns,
   archivalOrdersArchived,
@@ -149,7 +150,7 @@ export class ArchivalPolicy {
 
       archivalRuns.inc({ result: "success" });
       archivalOrdersArchived.inc(archivedCount);
-      archivalLastRun.set(Math.floor(Date.now() / 1000));
+      archivalLastRun.set(utcNowSeconds());
 
       if (archivedCount > 0) {
         this.log.info(
@@ -249,7 +250,7 @@ export class ArchivalPolicy {
     archivedAt: number | null;
     createdAt: number;
   }): boolean {
-    const cutoff = Math.floor(Date.now() / 1000) - this.retentionWindowSeconds;
+    const cutoff = utcNowSeconds() - this.retentionWindowSeconds;
     return (
       order.status === "announced" &&
       order.srcOrderId === null &&

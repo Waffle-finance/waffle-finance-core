@@ -56,6 +56,7 @@
 
 import type { Logger } from "pino";
 import { BacklogScheduler, Priority } from "../backlog/backlog-scheduler.js";
+import { utcNowSeconds } from "../persistence/utc-now.js";
 import {
   maintenanceRunsTotal,
   maintenanceJobDuration,
@@ -316,7 +317,7 @@ export class MaintenanceScheduler {
 
       maintenanceRunsTotal.inc({ job: name, result: "success" });
       maintenanceJobDuration.observe({ job: name }, durationSec);
-      maintenanceLastRun.set({ job: name }, Math.floor(Date.now() / 1000));
+      maintenanceLastRun.set({ job: name }, utcNowSeconds());
 
       this.log.info(
         { jobName: name, durationMs, ...(detail ?? {}) },

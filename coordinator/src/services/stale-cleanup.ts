@@ -1,5 +1,7 @@
 import type { Logger } from "pino";
 import type { OrdersRepository } from "../persistence/orders-repo.js";
+import { utcNowSeconds } from "../persistence/utc-now.js";
+import { staleCleanupRuns, staleOrdersArchived, staleCleanupLastRun } from "../metrics.js";
 import {
   staleCleanupRuns,
   staleOrdersArchived,
@@ -91,7 +93,7 @@ export class StaleCleanupService {
       staleCleanupRunDuration.observe((Date.now() - startedAtMs) / 1000);
       staleCleanupRuns.inc({ result: "success" });
       staleOrdersArchived.inc(archivedCount);
-      staleCleanupLastRun.set(Math.floor(Date.now() / 1000));
+      staleCleanupLastRun.set(utcNowSeconds());
 
       if (archivedCount > 0 || remainingCount > 0) {
         this.log.info(

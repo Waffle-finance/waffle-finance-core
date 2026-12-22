@@ -16,6 +16,7 @@
 
 import type { Logger } from "pino";
 import type { OrdersRepository, OrderRow, Chain, OrderStatus } from "../persistence/orders-repo.js";
+import { utcNowSeconds } from "../persistence/utc-now.js";
 import type { AuditRepository, AuditEntry } from "../audit/audit-repo.js";
 
 /**
@@ -226,7 +227,7 @@ export class OrderExportService {
       orders: lifecycles,
       totalCount: lifecycles.length,
       metadata: {
-        generatedAt: Math.floor(Date.now() / 1000),
+        generatedAt: utcNowSeconds(),
         filters,
       },
     };

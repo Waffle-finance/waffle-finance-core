@@ -4,6 +4,8 @@ import { fileURLToPath } from "node:url";
 import { createRequire } from "node:module";
 import type { Pool } from "pg";
 import { FatalStartupError } from "../retry.js";
+import { utcNowSeconds } from "./utc-now.js";
+import { validateEnumRegistry, checkEnumConsumers } from "./enum-checker.js";
 // ── Kysely re-exports (issue #479) ────────────────────────────────────────────
 export type { CoordinatorDatabase, KyselyCoordinatorDb } from "./schema-types.js";
 export { createKyselyDb, KyselyMigrationRunner } from "./kysely-db.js";
@@ -48,12 +50,15 @@ export class MigrationValidationError extends Error {
       | "EXTRA_MIGRATIONS"
       | "OUT_OF_ORDER"
       | "VERSION_MISMATCH"
+      | "ENUM_MISMATCH",
       | "REGISTRY_DRIFT",
     public readonly detail?: {
       expected?: readonly string[];
       applied?: string[];
       missing?: string[];
       extra?: string[];
+      /** Database engine: "sqlite" or "postgres". */
+      engine?: "sqlite" | "postgres";
     }
   ) {
     super(message);
@@ -270,6 +275,7 @@ export class PostgresStatement {
  * added.  Startup validation compares the database's highest recorded
  * migration against this constant and aborts if they differ.
  */
+export const CURRENT_SCHEMA_VERSION = "012_chain_cursor_source.sql";
 export const CURRENT_SCHEMA_VERSION = "016_retention_indexes.sql";
 
 // NOTE: When a new migration is added to the migrations/ directory it must
@@ -298,6 +304,7 @@ export const SQLITE_MIGRATIONS = [
   "009_chain_cursors.sql",
   "010_soroban_checkpoints.sql",
   "011_order_ledger_cursors.sql",
+  "012_chain_cursor_source.sql",
   "012_order_cancellation.sql",
   "013_backlog_indexes.sql",
   "013_replay_safety.sql",
@@ -333,6 +340,7 @@ export const POSTGRES_MIGRATION_FILES = [
   "009_chain_cursors_postgres.sql",
   "010_soroban_checkpoints_postgres.sql",
   "011_order_ledger_cursors_postgres.sql",
+  "012_chain_cursor_source_postgres.sql",
   "012_order_cancellation_postgres.sql",
   "013_backlog_indexes_postgres.sql",
   "013_replay_safety_postgres.sql",
@@ -406,6 +414,11 @@ function getExpectedMigrations(backend: "sqlite" | "postgres"): readonly string[
  *   5. The latest applied migration matches `CURRENT_SCHEMA_VERSION`.
  */
 export async function validateSchemaVersion(db: Database): Promise<void> {
+  // ── 0. Validate the enum registry is internally consistent ──
+  // Pure runtime check — no DB access needed. Catches malformed registry
+  // entries before we touch the database.
+  validateEnumRegistry();
+
   const backend = isPostgresDatabase(db) ? "postgres" : "sqlite";
   const expected = getExpectedMigrations(backend);
 
@@ -415,10 +428,11 @@ export async function validateSchemaVersion(db: Database): Promise<void> {
     applied = await queryMigrations(db);
   } catch (err) {
     const inner = new MigrationValidationError(
-      `Schema validation failed: cannot read schema_migrations table. ` +
+      `Schema validation failed [engine=${backend}]: cannot read schema_migrations table. ` +
         `The database may be corrupted or from a newer coordinator version. ` +
         `Details: ${err instanceof Error ? err.message : String(err)}`,
-      "UNREADABLE_HISTORY"
+      "UNREADABLE_HISTORY",
+      { engine: backend }
     );
     throw new FatalStartupError(inner.message, inner);
   }
@@ -429,13 +443,13 @@ export async function validateSchemaVersion(db: Database): Promise<void> {
   const missing = expected.filter((m) => !appliedNames.includes(m));
   if (missing.length > 0) {
     const inner = new MigrationValidationError(
-      `Database schema is BEHIND the coordinator code. ` +
+      `Database schema is BEHIND the coordinator code [engine=${backend}]. ` +
         `Missing migrations: [${missing.join(", ")}]. ` +
         `Expected latest version: ${CURRENT_SCHEMA_VERSION}. ` +
         `Run the pending migrations then restart the coordinator. ` +
         `See coordinator/docs/migration-strategy.md for rollback guidance.`,
       "MISSING_MIGRATIONS",
-      { expected, applied: appliedNames, missing }
+      { expected, applied: appliedNames, missing, engine: backend }
     );
     throw new FatalStartupError(inner.message, inner);
   }
@@ -444,14 +458,14 @@ export async function validateSchemaVersion(db: Database): Promise<void> {
   const extra = appliedNames.filter((m) => !(expected as readonly string[]).includes(m));
   if (extra.length > 0) {
     const inner = new MigrationValidationError(
-      `Database schema is AHEAD of the coordinator code. ` +
+      `Database schema is AHEAD of the coordinator code [engine=${backend}]. ` +
         `Unexpected migrations: [${extra.join(", ")}]. ` +
         `Expected latest version: ${CURRENT_SCHEMA_VERSION}. ` +
         `Upgrade the coordinator binary to match the database, or roll back ` +
         `the database to the last known-good migration. ` +
         `See coordinator/docs/migration-strategy.md for rollback guidance.`,
       "EXTRA_MIGRATIONS",
-      { expected, applied: appliedNames, extra }
+      { expected, applied: appliedNames, extra, engine: backend }
     );
     throw new FatalStartupError(inner.message, inner);
   }
@@ -470,13 +484,13 @@ export async function validateSchemaVersion(db: Database): Promise<void> {
 
   if (orderMismatch) {
     const inner = new MigrationValidationError(
-      `Migration history is OUT OF ORDER or has duplicates. ` +
+      `Migration history is OUT OF ORDER or has duplicates [engine=${backend}]. ` +
         `Expected: [${expected.join(" → ")}]. ` +
         `Found: [${appliedNames.join(" → ")}]. ` +
         `Rollback is not supported; manual schema repair is required. ` +
         `See coordinator/docs/migration-strategy.md.`,
       "OUT_OF_ORDER",
-      { expected, applied: appliedNames }
+      { expected, applied: appliedNames, engine: backend }
     );
     throw new FatalStartupError(inner.message, inner);
   }
@@ -485,15 +499,27 @@ export async function validateSchemaVersion(db: Database): Promise<void> {
   const latest = applied.at(-1)?.migration ?? null;
   if (latest !== CURRENT_SCHEMA_VERSION) {
     const inner = new MigrationValidationError(
-      `Schema version mismatch. ` +
+      `Schema version mismatch [engine=${backend}]. ` +
         `Database latest: ${latest ?? "(none)"}. ` +
         `Coordinator expects: ${CURRENT_SCHEMA_VERSION}. ` +
         `Ensure all migrations have been applied and CURRENT_SCHEMA_VERSION is ` +
         `up-to-date in coordinator/src/persistence/db.ts.`,
       "VERSION_MISMATCH",
-      { expected, applied: appliedNames }
+      { expected, applied: appliedNames, engine: backend }
     );
     throw new FatalStartupError(inner.message, inner);
+  }
+
+  // ── 6. Enum consumer check ──
+  // Validate that application-level enum consumers match the database CHECK
+  // constraints.  Catches schema/code drift before runtime constraint violations.
+  try {
+    await checkEnumConsumers(db);
+  } catch (err) {
+    if (err instanceof MigrationValidationError) {
+      throw new FatalStartupError(err.message, err);
+    }
+    throw err;
   }
 }
 
@@ -580,7 +606,7 @@ function openSqliteDatabase(url: string): Database {
   // INSERT OR IGNORE is idempotent: re-opening an existing database never
   // creates duplicate rows.  applied_at reflects the first-open timestamp;
   // duration_ms is 0 because SQLite applies all migrations atomically above.
-  const now = Math.floor(Date.now() / 1000);
+  const now = utcNowSeconds();
   const seed = db.prepare(
     "INSERT OR IGNORE INTO schema_migrations (migration, applied_at, duration_ms) VALUES (?, ?, ?)"
   );
@@ -619,6 +645,40 @@ async function openPostgresDatabase(url: string): Promise<PostgresDatabase> {
 
     const sql = loadMigrationFile(migrationsDir, file);
 
+    const t0 = Date.now();
+    const client = await pool.connect();
+    try {
+      // Each migration runs in its own transaction so a failure leaves the
+      // schema_migrations table in a consistent state and the migration can
+      // be re-attempted after the underlying problem is fixed.
+      await client.query("BEGIN");
+      try {
+        await client.query(sql);
+        await client.query("COMMIT");
+      } catch (err: any) {
+        await client.query("ROLLBACK");
+        // "already exists" errors from idempotent DDL (CREATE TABLE IF NOT
+        // EXISTS, ADD CONSTRAINT IF NOT EXISTS) are safe to ignore — the
+        // migration has logically been applied even if Postgres complains.
+        if (!err.message?.includes("already exists")) {
+          throw new Error(
+            `Migration ${file} failed [engine=postgres]: ${err.message ?? String(err)}. ` +
+              `Fix the underlying issue and restart the coordinator. ` +
+              `See coordinator/docs/migration-strategy.md for rollback guidance.`
+          );
+        }
+      }
+    } finally {
+      client.release();
+    }
+    const durationMs = Date.now() - t0;
+
+    // Record the completed migration.  ON CONFLICT DO NOTHING guards against
+    // concurrent coordinator starts racing to insert the same row.
+    await pool.query(
+      "INSERT INTO schema_migrations (migration, applied_at, duration_ms) VALUES ($1, $2, $3) ON CONFLICT DO NOTHING",
+      [file, utcNowSeconds(), durationMs]
+    );
     await applyPostgresMigration(pool, file, sql);
   }
 
