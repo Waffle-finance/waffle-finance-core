@@ -139,6 +139,24 @@ Returns the serialized order including:
 
 ---
 
+# Retrieve Order Recovery Context
+
+**GET**
+
+```
+/api/orders/{id}/recovery-context
+```
+
+Returns a stable, allowlisted snapshot for recovery screens. The response
+contains the public order ID, direction, lifecycle status, refundability,
+hashlock, source and destination chain references, secret-revealed status and
+reveal transaction, resolver, and creation/update timestamps. It excludes the
+secret preimage, request metadata, and persistence-only fields. Missing orders
+return the same `404 not_found` response as `GET /api/orders/{id}`. The endpoint
+supports ETag revalidation.
+
+---
+
 # Retrieve Order History
 
 **GET**

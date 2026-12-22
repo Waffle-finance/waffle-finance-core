@@ -37,6 +37,15 @@ function parseStrictQueryInt(raw: unknown): number | undefined | null {
   return n;
 }
 
+function isOrderRefundable(order: OrderRow): boolean {
+  return (
+    order.status === "expired" ||
+    order.status === "src_locked" ||
+    order.status === "dst_locked" ||
+    (order.status === "failed" && order.srcLockTx !== null)
+  );
+}
+
 function serialiseOrder(order: OrderRow | null, requestId?: string | null) {
   if (!order) return null;
   // `isRefundable` reflects whether the user can still call refund on-chain:
@@ -46,17 +55,11 @@ function serialiseOrder(order: OrderRow | null, requestId?: string | null) {
   //   - failed:     terminal, but src funds may still be locked on-chain if
   //                 the failure was detected before the lock expired — flag
   //                 so UIs can surface a refund option when srcLockTx is set.
-  const isRefundable =
-    order.status === "expired" ||
-    order.status === "src_locked" ||
-    order.status === "dst_locked" ||
-    (order.status === "failed" && order.srcLockTx !== null);
-
   return {
     id: order.publicId,
     direction: order.direction,
     status: order.status,
-    isRefundable,
+    isRefundable: isOrderRefundable(order),
     hashlock: order.hashlock,
     src: {
       chain: order.srcChain,
@@ -92,6 +95,44 @@ function serialiseOrder(order: OrderRow | null, requestId?: string | null) {
       requestId: requestId ?? null,
       serverTime: Math.floor(Date.now() / 1000),
     },
+  };
+}
+
+function serialiseRecoveryContext(order: OrderRow) {
+  return {
+    id: order.publicId,
+    direction: order.direction,
+    status: order.status,
+    isRefundable: isOrderRefundable(order),
+    hashlock: order.hashlock,
+    src: {
+      chain: order.srcChain,
+      address: order.srcAddress,
+      asset: order.srcAsset,
+      amount: order.srcAmount,
+      safetyDeposit: order.srcSafetyDeposit,
+      orderId: order.srcOrderId,
+      lockTx: order.srcLockTx,
+      lockBlock: order.srcLockBlock,
+      timelock: order.srcTimelock,
+    },
+    dst: {
+      chain: order.dstChain,
+      address: order.dstAddress,
+      asset: order.dstAsset,
+      amount: order.dstAmount,
+      orderId: order.dstOrderId,
+      lockTx: order.dstLockTx,
+      lockBlock: order.dstLockBlock,
+      timelock: order.dstTimelock,
+    },
+    secret: {
+      revealed: order.preimage !== null,
+      revealedTx: order.secretRevealedTx,
+    },
+    resolver: order.resolverAddress,
+    createdAt: order.createdAt,
+    updatedAt: order.updatedAt,
   };
 }
 
@@ -306,6 +347,33 @@ export function ordersRoutes(orders: OrderService, log?: Logger, abuseDetector?:
         return;
       }
       res.json(serialiseOrder(order, getRequestId()));
+    } catch (err) {
+      next(err);
+    }
+  });
+
+  router.get("/orders/:id/recovery-context", statusQueryRateLimit, async (req, res, next) => {
+    const idResult = orderIdSchema.safeParse(req.params.id);
+    if (!idResult.success) {
+      res.status(400).json(validationError(idResult.error.errors));
+      return;
+    }
+
+    try {
+      const order = await orders.get(idResult.data);
+      if (!order) {
+        res.status(404).json(notFoundError("Order not found"));
+        return;
+      }
+
+      const context = serialiseRecoveryContext(order);
+      res.set("Cache-Control", "private, no-cache");
+      res.set("ETag", orderEtag(context));
+      if (req.fresh) {
+        res.status(304).end();
+        return;
+      }
+      res.json(context);
     } catch (err) {
       next(err);
     }

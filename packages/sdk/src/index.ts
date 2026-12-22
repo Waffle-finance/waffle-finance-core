@@ -372,6 +372,8 @@ export type {
   CoordinatorChainLeg,
   CoordinatorSecretBlock,
   CoordinatorOrder,
+  CoordinatorRecoveryLeg,
+  CoordinatorOrderRecoveryContext,
   CoordinatorHistoryResponse,
   CoordinatorOffsetPagination,
   CoordinatorCursorPagination,

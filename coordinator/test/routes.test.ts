@@ -21,6 +21,7 @@ import { tmpdir } from 'node:os';
 import { resolve } from 'node:path';
 import { openDatabase } from '../src/persistence/db.js';
 import { OrdersRepository } from '../src/persistence/orders-repo.js';
+import type { OrderRow } from '../src/persistence/orders-repo.js';
 import { OrderService } from '../src/services/order-service.js';
 import { SecretService } from '../src/services/secret-service.js';
 import { QuoteService } from '../src/services/quote-service.js';
@@ -317,6 +318,122 @@ describe('GET /api/orders/:id', () => {
     } finally {
       getOrder.mockRestore();
     }
+  });
+});
+
+describe('GET /api/orders/:id/recovery-context', () => {
+  it('returns the allowlisted recovery snapshot without secrets or persistence metadata', async () => {
+    const app = await freshApp();
+    const row: OrderRow = {
+      id: 42,
+      publicId: `wf_${VALID_HASHLOCK}`,
+      direction: 'eth_to_xlm',
+      status: 'completed',
+      hashlock: VALID_HASHLOCK,
+      srcChain: 'ethereum',
+      srcAddress: VALID_ETH_ADDR,
+      srcAsset: 'native',
+      srcAmount: '1000000000000000000',
+      srcSafetyDeposit: '1000000000000000',
+      srcOrderId: 'src-order',
+      srcLockTx: '0xsrc-lock',
+      srcLockBlock: 123,
+      srcTimelock: 456,
+      dstChain: 'stellar',
+      dstAddress: VALID_STELLAR_ADDR,
+      dstAsset: 'native',
+      dstAmount: '100000000',
+      dstOrderId: 'dst-order',
+      dstLockTx: 'dst-lock',
+      dstLockBlock: 789,
+      dstTimelock: 1011,
+      preimage: `0x${'cd'.repeat(32)}`,
+      preimageEncVersion: 1,
+      secretRevealedTx: '0xreveal',
+      resolverAddress: VALID_ETH_ADDR,
+      lastEthBlock: 234,
+      lastSorobanLedger: 567,
+      lastSolanaSlot: 890,
+      createdAt: 1000,
+      updatedAt: 2000,
+      archivedAt: 3000,
+      cancellationReason: 'internal-cancellation-reason',
+    };
+    const getOrder = vi.spyOn(OrderService.prototype, 'get').mockResolvedValue(row);
+
+    try {
+      const path = `/api/orders/${row.publicId}/recovery-context`;
+      const response = await request(app).get(path).expect(200);
+
+      expect(response.body).toEqual({
+        id: row.publicId,
+        direction: 'eth_to_xlm',
+        status: 'completed',
+        isRefundable: false,
+        hashlock: VALID_HASHLOCK,
+        src: {
+          chain: 'ethereum',
+          address: VALID_ETH_ADDR,
+          asset: 'native',
+          amount: '1000000000000000000',
+          safetyDeposit: '1000000000000000',
+          orderId: 'src-order',
+          lockTx: '0xsrc-lock',
+          lockBlock: 123,
+          timelock: 456,
+        },
+        dst: {
+          chain: 'stellar',
+          address: VALID_STELLAR_ADDR,
+          asset: 'native',
+          amount: '100000000',
+          orderId: 'dst-order',
+          lockTx: 'dst-lock',
+          lockBlock: 789,
+          timelock: 1011,
+        },
+        secret: { revealed: true, revealedTx: '0xreveal' },
+        resolver: VALID_ETH_ADDR,
+        createdAt: 1000,
+        updatedAt: 2000,
+      });
+      expect(response.headers['cache-control']).toBe('private, no-cache');
+      expect(response.headers.etag).toMatch(/^W\/"[a-f0-9]{64}"$/);
+      expect(JSON.stringify(response.body)).not.toContain(row.preimage);
+      expect(JSON.stringify(response.body)).not.toContain('internal-cancellation-reason');
+      expect(response.body.id).toBe(row.publicId);
+      expect(response.body).not.toHaveProperty('secret.preimage');
+      expect(response.body).not.toHaveProperty('meta');
+      for (const field of [
+        'preimageEncVersion',
+        'lastEthBlock',
+        'lastSorobanLedger',
+        'lastSolanaSlot',
+        'archivedAt',
+        'cancellationReason',
+      ]) {
+        expect(response.body).not.toHaveProperty(field);
+      }
+
+      await request(app)
+        .get(path)
+        .set('If-None-Match', response.headers.etag)
+        .expect(304)
+        .expect((res) => expect(res.text).toBe(''));
+    } finally {
+      getOrder.mockRestore();
+    }
+  });
+
+  it('returns the same not-found error as the existing order detail route', async () => {
+    const app = await freshApp();
+    const id = `wf_${'00'.repeat(32)}`;
+    const detail = await request(app).get(`/api/orders/${id}`).expect(404);
+    const recovery = await request(app)
+      .get(`/api/orders/${id}/recovery-context`)
+      .expect(404);
+
+    expect(recovery.body).toEqual(detail.body);
   });
 });
 

@@ -232,6 +232,54 @@ describe("CoordinatorClient — getOrder", () => {
   });
 });
 
+describe("CoordinatorClient — getOrderRecoveryContext", () => {
+  it("fetches the typed allowlisted endpoint and returns null for a missing order", async () => {
+    const context = {
+      id: `wf_${HASHLOCK_A}`,
+      direction: "eth_to_xlm",
+      status: "src_locked",
+      isRefundable: true,
+      hashlock: HASHLOCK_A,
+      src: {
+        chain: "ethereum",
+        address: ETH_ADDR,
+        asset: "native",
+        amount: "1000000000000000000",
+        safetyDeposit: "1000000000000000",
+        orderId: "src-order",
+        lockTx: "0xsrc",
+        lockBlock: 123,
+        timelock: 456,
+      },
+      dst: {
+        chain: "stellar",
+        address: XLM_ADDR,
+        asset: "native",
+        amount: "100000000",
+        orderId: null,
+        lockTx: null,
+        lockBlock: null,
+        timelock: null,
+      },
+      secret: { revealed: false, revealedTx: null },
+      resolver: null,
+      createdAt: 1000,
+      updatedAt: 2000,
+    };
+    const fetcher = vi
+      .fn()
+      .mockResolvedValueOnce(jsonResponse(200, context))
+      .mockResolvedValueOnce(jsonResponse(404, errorEnvelope()));
+    const c = client(fetcher as unknown as typeof fetch);
+
+    await expect(c.getOrderRecoveryContext(context.id)).resolves.toEqual(context);
+    await expect(c.getOrderRecoveryContext("wf_missing")).resolves.toBeNull();
+    expect(String(fetcher.mock.calls[0]![0])).toBe(
+      `https://coordinator.example/api/orders/${encodeURIComponent(context.id)}/recovery-context`
+    );
+  });
+});
+
 describe("CoordinatorClient — getHistory", () => {
   it("reuses cached history on 304 without parsing an empty body", async () => {
     const page = mixedChainHistoryPage();

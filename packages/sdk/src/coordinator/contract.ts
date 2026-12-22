@@ -106,6 +106,39 @@ export interface CoordinatorOrder {
   updatedAt: number;
 }
 
+/** Minimal public chain-leg data included in recovery context responses. */
+export interface CoordinatorRecoveryLeg {
+  chain: Chain;
+  address: string;
+  asset: string;
+  /** Atomic units, decimal string. */
+  amount: string;
+  /** Present only on the source leg. */
+  safetyDeposit?: string;
+  orderId: string | null;
+  lockTx: string | null;
+  lockBlock: number | null;
+  timelock: number | null;
+}
+
+/** Order snapshot for recovery screens; intentionally excludes preimage and persistence metadata. */
+export interface CoordinatorOrderRecoveryContext {
+  id: string;
+  direction: CoordinatorDirection;
+  status: OrderStatus;
+  isRefundable: boolean;
+  hashlock: string;
+  src: CoordinatorRecoveryLeg;
+  dst: CoordinatorRecoveryLeg;
+  secret: {
+    revealed: boolean;
+    revealedTx: string | null;
+  };
+  resolver: string | null;
+  createdAt: number;
+  updatedAt: number;
+}
+
 /** Pagination metadata for offset-based history (legacy). */
 export interface CoordinatorOffsetPagination {
   limit: number;

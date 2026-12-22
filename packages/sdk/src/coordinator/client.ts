@@ -34,6 +34,7 @@
 import type {
   CoordinatorAnnounceRequest,
   CoordinatorOrder,
+  CoordinatorOrderRecoveryContext,
   CoordinatorHistoryResponse,
   CoordinatorSecretResponse,
   CoordinatorRevealRequest,
@@ -170,6 +171,24 @@ export class CoordinatorClient {
       },
       onNotFound: () => this.orderSnapshots.delete(publicId),
     });
+  }
+
+  /**
+   * Get the allowlisted order snapshot used by recovery screens.
+   *
+   * Unlike `getOrder`, this response never includes the secret preimage or
+   * request/persistence metadata. Returns null when the order does not exist.
+   */
+  async getOrderRecoveryContext(
+    publicId: string
+  ): Promise<CoordinatorOrderRecoveryContext | null> {
+    if (!publicId) {
+      throw new CoordinatorValidationError("publicId is required", "publicId");
+    }
+    return this.get<CoordinatorOrderRecoveryContext | null>(
+      `/api/orders/${encodeURIComponent(publicId)}/recovery-context`,
+      { notFoundValue: null }
+    );
   }
 
   /**
