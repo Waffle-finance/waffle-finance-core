@@ -46,7 +46,7 @@ Every active workspace package is listed once; commands that exist only in
 | `@wafflefinance/relayer` | `relayer/` | Bridge relay — creates/processes swap orders, refund watchdog, gas tracking, mainnet Stellar signing | `pnpm --filter @wafflefinance/relayer test` | [relayer/README.md](../relayer/README.md) |
 | `@wafflefinance/resolver` | `resolver/` | Open-source resolver runner — pure listener + relay, no order store, supervises its own listener lifecycle | `pnpm --filter @wafflefinance/resolver test` | [resolver/README.md](../resolver/README.md) |
 | `@wafflefinance/frontend` | `frontend/` | React + Vite dApp — wallet connection, bridge form, client-side order polling | `pnpm --filter @wafflefinance/frontend test` | [frontend/README.md](../frontend/README.md) |
-| `@wafflefinance/e2e` | `e2e/` | In-memory cross-chain differential test harness (no real RPCs or running services) | `pnpm test:e2e` (or `pnpm --filter @wafflefinance/e2e test`) | — |
+| `@wafflefinance/e2e` | `e2e/` | In-memory cross-chain differential test harness (no real RPCs or running services) | `pnpm test:e2e` (or `pnpm --filter @wafflefinance/e2e test`) | [e2e/RECOVERY_EXERCISE.md](../e2e/RECOVERY_EXERCISE.md) |
 | `@wafflefinance/dashboard` | `packages/dashboard/` | Aggregates `/health`, `/healthz`, `/readyz` across services | `pnpm --filter @wafflefinance/dashboard build` | — |
 
 **Notes:**
@@ -137,6 +137,7 @@ of those three.
 | Change settlement/claim/refund rules on Stellar | [`soroban/contracts/htlc/src/lib.rs`](../soroban/contracts/htlc/src/lib.rs) | `packages/sdk/src/soroban/htlc-bindings` (regenerate via `stellar contract bindings typescript`, see `soroban/README.md`), `docs/HTLC_IDL.md` |
 | Add a field to an order / change order state transitions | `packages/sdk/src/state-machine/` **and** `coordinator/src/state-machine/order-machine.ts` — these are two independent implementations of the same lifecycle, not one shared module | `coordinator/src/persistence/schema.sql` + a new migration, `coordinator/src/persistence/orders-repo.ts`, `docs/ORDER_IDS.md` if the ID format changes |
 | Add or change a chain listener (new event, new chain) | `coordinator/src/listeners/` (owns order state) and/or `resolver/src/listeners/` (owns event relay) — these are separate listener implementations per service, not shared | `coordinator/src/reconciliation/reconciler.ts` (replay logic must also cover the new event), retry/timeout conventions in `coordinator/src/retry.ts` |
+| **Add support for a new chain (contracts → SDK adapters → listeners → relayer/resolver → frontend → deployment → operations)** | [`docs/NEW_CHAIN_CHECKLIST.md`](./NEW_CHAIN_CHECKLIST.md) — the end-to-end obligation list linking every entry to its current source area and validation command | The listener row above plus every package-specific row that checklist marks affected; record intentionally unsupported components in its boundary register |
 | Change health/readiness reporting | The specific service's own module — `coordinator/src/readiness.ts`, `relayer/src/routes/health.ts`, or `resolver/src/health.ts` (each is independently implemented, no shared package) | [`docs/HEALTH_DASHBOARD.md`](./HEALTH_DASHBOARD.md), `packages/dashboard` if the aggregation contract changes |
 | Add a coordinator REST endpoint | `coordinator/src/server/routes/` | `packages/sdk/src/coordinator/client.ts` (the SDK's typed client for that endpoint), `packages/sdk/test/coordinator-client.test.ts` |
 | Change wallet connection / bridge form UX | `frontend/src/features/bridge/` and `frontend/src/hooks/` | `packages/sdk` client used under `frontend/src/lib/sdk-context.ts` — the frontend imports SDK source directly, so a broken SDK type breaks the frontend build immediately |
@@ -241,10 +242,15 @@ to a UI smoke test.
 
 ```bash
 pnpm test:e2e
+pnpm test:recovery
 ```
 
 Covers: cross-chain hashlock/preimage semantics and stuck-order refund
-sequencing, purely in-process against SDK logic and chain simulators.
+sequencing, purely in-process against SDK logic and chain simulators. The
+recovery exercise covers the failed-destination-leg → permissionless
+source-refund path end to end with fixed inputs — see
+[`e2e/RECOVERY_EXERCISE.md`](../e2e/RECOVERY_EXERCISE.md) for the step table
+and troubleshooting output.
 Does not cover: anything involving a real RPC endpoint, a running
 coordinator, or timing/network behavior — see the RPC-degradation test
 matrix (`*/test/rpc-degradation.test.ts` per service) for that.
@@ -311,12 +317,19 @@ which checks are automated and which are local-only.
 | Check | Command |
 |---|---|
 | Command contract | `pnpm validate:commands` → [`command-contract.yml`](../.github/workflows/command-contract.yml) |
+| Repository contract validators | `pnpm validate` → [`validate.yml`](../.github/workflows/validate.yml) → `validate` |
+| E2E recovery exercise (permissionless refund) | `pnpm test:recovery` → [`validate.yml`](../.github/workflows/validate.yml) → `recovery-exercise` |
+
+Each workflow also runs an informational `ci-summary` job after every check
+result is known — one row per check with its result, a link to the failing
+logs, and explicit skip reasons. It cannot turn a failed required check into
+a green workflow run.
 
 **Runs only when the matching paths are touched:**
 
 | Check | Trigger paths | Command |
 |---|---|---|
-| Foundry fuzz + invariant tests | `contracts/**` | `cd contracts && forge test` → [`foundry-contracts.yml`](../.github/workflows/foundry-contracts.yml) |
+| Foundry fuzz + invariant tests + Slither analysis | `contracts/**` | `cd contracts && forge test` → [`foundry-contracts.yml`](../.github/workflows/foundry-contracts.yml) |
 | Soroban cargo test | `soroban/**` | `cd soroban && cargo test` → [`soroban-contracts.yml`](../.github/workflows/soroban-contracts.yml) |
 | Frontend Vitest + type-check + lint | `frontend/**`, `packages/sdk/**`, `packages/config/**` | `pnpm --filter @wafflefinance/frontend test` → [`frontend.yml`](../.github/workflows/frontend.yml) |
 | Dependency CVE + licence scan | `pnpm-lock.yaml`, any `package.json` | GitHub action → [`dep-review.yml`](../.github/workflows/dep-review.yml) |
@@ -334,6 +347,8 @@ which checks are automated and which are local-only.
 | Deployment manifest validation | `pnpm validate:deployments` |
 | Doc-drift + stale links | `pnpm validate:docs` |
 | Release verification | `scripts/verify-release-locally.sh` |
+| SDK release-notes gate (release prep only) | `pnpm validate:sdk-release-notes` |
+| Release-check manifest wiring | `pnpm validate:release-checks` |
 | E2E cross-chain suite | `pnpm test:e2e` |
 
 A PR that only touches `coordinator/` or `relayer/` will receive **no

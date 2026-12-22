@@ -154,6 +154,8 @@ the tables below pin down exactly which packages participate in each.
 | `pnpm build` | `pnpm -r build` | Every package except `e2e` (test-only, nothing to build) |
 | `pnpm test` | `pnpm -r test` | Every package, including `e2e` |
 | `pnpm test:e2e` | Cross-package end-to-end suite only | `e2e` |
+| `pnpm test:recovery` | Deterministic local recovery exercise (failed destination leg → permissionless source refund), in-process, no wallets/RPC | `e2e` |
+| `pnpm test:scripts` | Hermetic Node tests for the repo's validation/release scripts (`scripts/test/`) | Script unit suites (`ci-summary`, release-notes gates, smoke checker) |
 | `pnpm lint` | `pnpm -r lint` | Every package that defines `lint` (`contracts` uses solhint, the rest eslint; `config` currently has no lint script) |
 | `pnpm dev` | `pnpm -r dev` | Long-running dev servers (coordinator, relayer, resolver, dashboard, frontend) |
 | `pnpm clean` | `pnpm -r clean` + removes root `node_modules` | Packages that define `clean` |
@@ -164,6 +166,9 @@ the tables below pin down exactly which packages participate in each.
 | `pnpm validate:manifests` | Validates names, versions, and export paths | All workspace manifests |
 | `pnpm validate:deployments` | Validates `deployments.testnet.json` | Deployment records |
 | `pnpm validate:release-artifacts` | Verifies built artifacts exist for every declared export path in publishable packages (`@wafflefinance/sdk`, `@wafflefinance/config`); requires `pnpm build` first | Shared package release readiness |
+| `pnpm validate:release-notes` | Structural release-note format check across every `releases/vX.Y.Z.md` (all eight sections, risk level, validation table, SDK §6 taxonomy rules) | Release notes |
+| `pnpm validate:sdk-release-notes` | SDK release-notes gate: fails when the changeset since the last release tag modifies `packages/sdk` source but the pending release note lacks a compliant §6 SDK changes section | SDK consumer impact |
+| `pnpm validate:release-checks` | Verifies every command in the release-check manifest exists and that CI workflows still invoke the required local gates | Release gate manifest |
 | `pnpm validate:versions` | Checks Node and pnpm version consistency across `.nvmrc`, `engines`, `packageManager`, CI workflows, and dev container | Platform tooling alignment |
 | `pnpm validate:config-reference` | Regenerates the configuration reference from the typed schemas and fails if the committed output is stale (check mode) | Configuration documentation |
 | `pnpm validate:release-checks` | Verifies every command in the release-check manifest exists and that CI workflows invoke the required local gates | Release gate manifest |
@@ -244,6 +249,18 @@ is expected to produce a type error — the CI check inverts its exit code.
 SDK extras: `build:analyze` reports bundle size; `verify:subpaths` confirms
 every declared export path exists in `dist/`. Build the SDK before working
 on any package that imports it (`pnpm --filter @wafflefinance/sdk build`).
+
+### `@wafflefinance/test-utils` — source-only shared test helpers
+
+| Script | Command | Validates |
+| --- | --- | --- |
+| `typecheck` | `tsc --noEmit` | The helper sources compile |
+
+`@wafflefinance/test-utils` (`packages/test-utils/`) intentionally defines no
+build, test, or lint scripts: it ships no `dist/` output and is consumed as
+TypeScript source (`./src/fake-clock.ts`, `./src/isolation.ts`) by the
+service test suites that depend on it. Its helpers are validated by the
+packages whose tests import them; `typecheck` is its only own check.
 
 ### `@wafflefinance/frontend` — browser app (Vite + React)
 
@@ -400,6 +417,8 @@ still need to verify locally before opening one.
 | Check | Command | When it runs | Workflow / job |
 |---|---|---|---|
 | Command contract (scripts match docs) | `pnpm validate:commands` | Every push + PR | [`command-contract.yml`](../.github/workflows/command-contract.yml) → `validate` |
+| Repository contract validators | `pnpm validate` | Every push + PR | [`validate.yml`](../.github/workflows/validate.yml) → `validate` |
+| **E2E recovery exercise (permissionless refund)** | `pnpm test:recovery` | Every push + PR | [`validate.yml`](../.github/workflows/validate.yml) → `recovery-exercise` |
 | Foundry fuzz + invariant tests | `cd contracts && forge test` | Push/PR to `contracts/**` | [`foundry-contracts.yml`](../.github/workflows/foundry-contracts.yml) → `foundry` |
 | Soroban format + cargo test + wasm build | `cd soroban && cargo fmt --all -- --check && cargo test --workspace --locked && cargo build --workspace --target wasm32-unknown-unknown --release --locked` | Push/PR to `soroban/**` | [`soroban-contracts.yml`](../.github/workflows/soroban-contracts.yml) → `test` |
 | Frontend Vitest (testnet + mainnet legs) | `pnpm --filter @wafflefinance/frontend test` | Push/PR to `frontend/**`, `packages/sdk/**`, `packages/config/**` | [`frontend.yml`](../.github/workflows/frontend.yml) → `vitest` |
@@ -413,7 +432,7 @@ still need to verify locally before opening one.
 | **SDK build + tests** | `pnpm --filter @wafflefinance/sdk build && pnpm --filter @wafflefinance/sdk test` | **Local only — no CI job** | — |
 | **Hardhat contract tests** (Node driver) | `pnpm --filter @wafflefinance/contracts test` | **Local only — no CI job** | — |
 | **Deployment manifest validation** | `pnpm validate:deployments` | **Local only — no CI job** | — |
-| **Doc-drift + stale links** | `pnpm validate:docs` | **Local only — no CI job** | — |
+| **Doc-drift + stale links** | `pnpm validate:docs` | Part of `pnpm validate` in CI (Repository Validation → `validate`) | [`validate.yml`](../.github/workflows/validate.yml) → `validate` |
 | **Config reference drift** | `pnpm validate:config-reference` | **Local only — no CI job** | — |
 | **Release-check manifest** | `pnpm validate:release-checks` | **Local only — no CI job** | — |
 | **Release verification** | `scripts/verify-release-locally.sh` (gates defined by [`scripts/release-checks.json`](../scripts/release-checks.json)) | **Local only — no CI job** | — |
@@ -422,14 +441,20 @@ still need to verify locally before opening one.
 
 **Key takeaways:**
 
-- CI only runs the command contract, Foundry/Soroban contract tests,
-  frontend suite, and dependency review. Everything else is local only.
+- CI runs the command contract, the repository-contract validators plus the
+  deterministic E2E recovery exercise (Repository Validation workflow),
+  Foundry/Soroban contract tests, the frontend suite, and dependency review.
+  Everything else is local only.
 - A green PR does **not** mean coordinator, relayer, resolver, or SDK tests
   passed — you must run those locally before opening a PR if you touched
   those packages.
 - Path filters mean CI is skipped entirely for a PR that only touches
   `coordinator/` or `relayer/` — those packages have no dedicated CI job.
-- `pnpm validate:deployments`, `pnpm validate:docs`,
-  `pnpm validate:config-reference`, and `pnpm validate:release-checks` must be
-  run manually; they catch manifest, doc, configuration-reference, and
-  release-gate drift that CI does not detect.
+- `pnpm validate:deployments`, `pnpm validate:config-reference`,
+  `pnpm validate:release-notes`, `pnpm validate:sdk-release-notes`, and
+  `pnpm validate:release-checks` must be run manually; they catch deployment,
+  configuration-reference, and release-gate drift CI does not detect.
+- Every workflow also runs an informational `ci-summary` job after all check
+  results are known. It lists each check with its result, links to the
+  failing logs, and states skip reasons — it never converts a failed required
+  check into a green run.

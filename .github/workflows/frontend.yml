@@ -24,7 +24,6 @@ name: Frontend
 # independent security-audit gate. Production mainnet enablement remains
 # controlled by the deployment configuration, which this workflow never
 # modifies.
-=======
 
 on:
   push:
@@ -69,7 +68,6 @@ jobs:
             # mainnet code paths in tests — never used for deployment.
             mainnet_rpc_url: "https://ethereum-rpc.publicnode.com"
             mainnet_factory_address: "0x0000000000000000000000000000000000000000"
-=======
 
     steps:
       - name: Checkout
@@ -130,7 +128,6 @@ jobs:
           # Suppress noisy console output from the feature-flag registry loader.
           CI: "true"
         run: pnpm test
-=======
 
       # Upload a coverage artifact only on the testnet leg to avoid duplicate
       # uploads (both legs produce identical coverage for non-mainnet code paths).
@@ -221,3 +218,27 @@ jobs:
       - name: Lint frontend
         working-directory: frontend
         run: pnpm lint
+
+  # ── CI summary (informational only) ───────────────────────────────────────
+  # One row per check above — both matrix legs are listed separately, so a
+  # contributor can see exactly which leg failed and follow the logs link.
+  # The summary job runs only after all results are known and cannot turn a
+  # failed required leg into a successful workflow run.
+  ci-summary:
+    name: CI summary (package-level results)
+    runs-on: ubuntu-latest
+    needs: [vitest, typecheck, lint]
+    if: always()
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22
+
+      - name: Publish CI summary
+        env:
+          CI_SUMMARY_JOBS: ${{ toJSON(needs) }}
+          CI_SUMMARY_WORKFLOW: Frontend
+          CI_SUMMARY_RUN_URL: ${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }}
+        run: node scripts/ci-summary.mjs

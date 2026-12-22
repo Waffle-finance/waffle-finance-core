@@ -18,7 +18,11 @@ listed here or re-exported from `src/index.ts` / a documented subpath, treat
 it as an implementation detail that may change without notice.
 
 Changes to this package must record a release note entry — see
-[RELEASE_NOTE_ENTRY_TEMPLATE.md](./RELEASE_NOTE_ENTRY_TEMPLATE.md).
+[RELEASE_NOTE_ENTRY_TEMPLATE.md](./RELEASE_NOTE_ENTRY_TEMPLATE.md), which
+defines the change taxonomy (`additive` / `behavior-changing` / `breaking` /
+`internal`), the required behavior/migration/runtime-compatibility fields,
+and one worked example per class. Release preparation enforces the section
+with `pnpm validate:sdk-release-notes`.
 
 ## Installation
 
