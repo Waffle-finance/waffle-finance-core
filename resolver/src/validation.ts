@@ -229,8 +229,35 @@ export async function validateResolverConfig(
     logger?.info({ stellarPublicKey: publicKey }, "Stellar resolver secret validated");
   }
 
-  // 2. Network / endpoint consistency. Optional so dry-runs stay offline.
-  if (checkConnectivity) {
+  // 2. Execution-mode flags. These are non-secret booleans; validate their
+  //    shape defensively (config may come from untyped env parsing) and emit
+  //    clear diagnostics so operators can confirm the active mode at startup.
+  const safeMode = validateModeFlag(cfg.safeMode, "RESOLVER_SAFE_MODE");
+  const dryRun = validateModeFlag(cfg.dryRun, "RESOLVER_DRY_RUN");
+
+  if (safeMode) {
+    logger?.info(
+      { safeMode: true, dryRun },
+      "Resolver safe mode enabled: all on-chain writes (settlement submissions) are disabled; observation continues"
+    );
+  }
+  if (dryRun) {
+    logger?.info(
+      { safeMode, dryRun: true },
+      "Resolver dry-run mode enabled: candidate decisions are evaluated but no transaction is signed or broadcast"
+    );
+  }
+  if (!safeMode && !dryRun) {
+    logger?.info({ safeMode: false, dryRun: false }, "Resolver write mode enabled");
+  }
+
+  // 3. Network / endpoint consistency. Optional so dry-runs stay offline.
+  //    In dry-run mode connectivity checks are skipped by default so operators
+  //    can validate configuration without live RPC access; an explicit
+  //    `checkConnectivity: true` still forces the probes.
+  const shouldCheckConnectivity =
+    opts.checkConnectivity ?? (dryRun ? false : true);
+  if (shouldCheckConnectivity) {
     await assertEthereumChainId(
       cfg.ethereum.rpcUrl,
       cfg.ethereum.chainId,
@@ -247,5 +274,30 @@ export async function validateResolverConfig(
       { networkPassphrase: cfg.soroban.networkPassphrase },
       "Soroban RPC connectivity verified"
     );
+  } else if (dryRun) {
+    logger?.info(
+      { dryRun: true },
+      "Skipping RPC connectivity checks in dry-run mode (set checkConnectivity to override)"
+    );
   }
+}
+
+/**
+ * Validate a boolean execution-mode flag. Accepts only real booleans or the
+ * strings "true"/"false" (case-insensitive) so misconfigured env values fail
+ * fast instead of silently coercing to a truthy/falsy value.
+ *
+ * @throws ConfigValidationError if the value is not a recognized boolean.
+ */
+function validateModeFlag(value: unknown, label: string): boolean {
+  if (value === undefined || value === null) return false;
+  if (typeof value === "boolean") return value;
+  if (typeof value === "string") {
+    const normalized = value.trim().toLowerCase();
+    if (normalized === "true") return true;
+    if (normalized === "false" || normalized === "") return false;
+  }
+  throw new ConfigValidationError(
+    `${label} must be a boolean ("true" or "false"). The provided value is not logged.`
+  );
 }

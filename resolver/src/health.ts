@@ -44,6 +44,72 @@ export interface ResolverHealthDeps {
   keyRings?: ReadonlyMap<string, { snapshot(): KeyRingSnapshot }>;
   /** Registry status monitor; when provided, readiness reflects on-chain standing. */
   registryMonitor?: Pick<ResolverStatusMonitor, "isReady" | "getStatusSnapshot">;
+  /**
+   * Per-chain, per-operation capability probes (issues #1298/#1299/#1302).
+   * Each probe is a low-cost check (e.g. a single RPC ping or a read-only
+   * eth_call) and is bounded by the timeout budget below.  Probes are optional:
+   * when absent, health falls back to the policy-derived checks.
+   */
+  chainProbes?: ReadonlyMap<string, ChainOperationProbes>;
+  /** Timeout budget for a single operation probe, in milliseconds. Defaults to 1500. */
+  probeTimeoutMs?: number;
+  /** True when the resolver is running in read-only safe mode (issue #1299). */
+  safeMode?: boolean;
+  /** True when the resolver is running in dry-run mode (issue #1302). */
+  dryRun?: boolean;
+}
+
+/**
+ * The operations the resolver performs against a chain client.  `required`
+ * operations gate readiness for order processing; `optional` operations are
+ * reported but never block readiness and never affect other chains.
+ */
+export type ChainOperation = "connectivity" | "read_orders" | "simulate_write" | "submit_tx";
+
+export const REQUIRED_OPERATIONS: readonly ChainOperation[] = ["connectivity", "read_orders"];
+export const OPTIONAL_OPERATIONS: readonly ChainOperation[] = ["simulate_write", "submit_tx"];
+
+export interface OperationProbeResult {
+  ok: boolean;
+  detail?: string;
+  latencyMs?: number;
+}
+
+/** A probe function per operation.  May be sync or async; always time-bounded. */
+export type ChainOperationProbes = Partial<
+  Record<ChainOperation, () => OperationProbeResult | Promise<OperationProbeResult>>
+>;
+
+export interface OperationStatus {
+  operation: ChainOperation;
+  required: boolean;
+  ok: boolean;
+  detail: string;
+  latencyMs: number | null;
+  timedOut: boolean;
+}
+
+export interface ChainHealthStatus {
+  chain: string;
+  /** Basic RPC reachability — distinct from readiness for required work. */
+  connectivity: boolean;
+  /** True when every *required* operation for this chain succeeded. */
+  ready: boolean;
+  /** True when the chain is configured/intended for this resolver. */
+  configured: boolean;
+  /** Optional capability failures scoped to this chain only. */
+  optionalFailures: ChainOperation[];
+  operations: OperationStatus[];
+}
+
+export interface ChainHealthReport {
+  chains: ChainHealthStatus[];
+  /** Chains whose required operations failed. */
+  unreadyChains: string[];
+  /** Optional failures, always scoped to their own chain. */
+  optionalFailures: Array<{ chain: string; operation: ChainOperation }>;
+  /** True when every configured chain is ready for required work. */
+  ready: boolean;
 }
 
 // ── Internal helpers ──────────────────────────────────────────────────────────
@@ -143,6 +209,144 @@ function readinessChecks(deps: ResolverHealthDeps, policy: SupportPolicy) {
   return { checks, ethIntentional, sorobanIntentional };
 }
 
+const DEFAULT_PROBE_TIMEOUT_MS = 1500;
+
+/**
+ * Run a single operation probe with an explicit timeout budget.  A probe that
+ * throws or exceeds the budget is reported as a failure for that operation
+ * only — it never rejects and never affects other operations or chains.
+ */
+async function runProbe(
+  operation: ChainOperation,
+  probe: (() => OperationProbeResult | Promise<OperationProbeResult>) | undefined,
+  timeoutMs: number,
+): Promise<OperationStatus> {
+  const required = REQUIRED_OPERATIONS.includes(operation);
+  if (!probe) {
+    return {
+      operation,
+      required,
+      ok: false,
+      detail: "not_configured",
+      latencyMs: null,
+      timedOut: false,
+    };
+  }
+
+  const started = Date.now();
+  let timer: ReturnType<typeof setTimeout> | undefined;
+  try {
+    const result = await Promise.race([
+      Promise.resolve().then(probe),
+      new Promise<OperationProbeResult>((resolve) => {
+        timer = setTimeout(
+          () => resolve({ ok: false, detail: "timeout" }),
+          timeoutMs,
+        );
+      }),
+    ]);
+    const latencyMs = Date.now() - started;
+    const timedOut = result.detail === "timeout";
+    return {
+      operation,
+      required,
+      ok: result.ok,
+      detail: result.detail ?? (result.ok ? "ok" : "failed"),
+      latencyMs: result.latencyMs ?? latencyMs,
+      timedOut,
+    };
+  } catch (err) {
+    return {
+      operation,
+      required,
+      ok: false,
+      detail: `error: ${err instanceof Error ? err.message : String(err)}`,
+      latencyMs: Date.now() - started,
+      timedOut: false,
+    };
+  } finally {
+    if (timer) clearTimeout(timer);
+  }
+}
+
+/**
+ * Evaluate per-chain, per-operation health (issue #1298).
+ *
+ * Readiness is derived *only* from required operations (`connectivity` and
+ * `read_orders`).  Optional capabilities (`simulate_write`, `submit_tx`) are
+ * reported for observability but never block readiness, and a failure on one
+ * chain is scoped to that chain — it never marks unrelated chains unavailable.
+ */
+async function evaluateChainHealth(
+  deps: ResolverHealthDeps,
+  policy: SupportPolicy,
+): Promise<ChainHealthReport> {
+  const timeoutMs = deps.probeTimeoutMs ?? DEFAULT_PROBE_TIMEOUT_MS;
+  const configuredChains: Array<{ chain: string; configured: boolean }> = [
+    { chain: "ethereum", configured: Boolean(deps.cfg.ethereum.resolverPrivateKey) },
+    { chain: "stellar", configured: Boolean(deps.cfg.soroban.resolverSecret) },
+  ];
+
+  const chains: ChainHealthStatus[] = [];
+  for (const { chain, configured } of configuredChains) {
+    const probes = deps.chainProbes?.get(chain);
+    const operations: OperationStatus[] = [];
+    for (const op of [...REQUIRED_OPERATIONS, ...OPTIONAL_OPERATIONS]) {
+      operations.push(await runProbe(op, probes?.[op], timeoutMs));
+    }
+
+    const connectivity = operations.find((o) => o.operation === "connectivity")?.ok ?? false;
+    const requiredOps = operations.filter((o) => o.required);
+    // A chain that was never configured is not a readiness failure.
+    const ready = !configured || requiredOps.every((o) => o.ok);
+    const optionalFailures = operations
+      .filter((o) => !o.required && !o.ok)
+      .map((o) => o.operation);
+
+    chains.push({
+      chain,
+      connectivity,
+      ready,
+      configured,
+      optionalFailures,
+      operations,
+    });
+  }
+
+  const unreadyChains = chains.filter((c) => !c.ready).map((c) => c.chain);
+  const optionalFailures = chains.flatMap((c) =>
+    c.optionalFailures.map((operation) => ({ chain: c.chain, operation })),
+  );
+
+  // Policy-level readiness: a chain with no supported claim action and no
+  // credentials is intentionally absent and does not block.
+  const policyReady =
+    (!configuredChains[0].configured || supportsAction(policy, "ethereum", "claim").supported) &&
+    (!configuredChains[1].configured || supportsAction(policy, "stellar", "claim").supported);
+
+  return {
+    chains,
+    unreadyChains,
+    optionalFailures,
+    ready: unreadyChains.length === 0 && policyReady,
+  };
+}
+
+/** Mode labels included in health payloads (issues #1299/#1302). */
+function modePayload(deps: ResolverHealthDeps) {
+  const safeMode = Boolean(deps.safeMode);
+  const dryRun = Boolean(deps.dryRun);
+  return {
+    mode: dryRun ? "dry_run" : safeMode ? "safe_mode" : "normal",
+    safeMode,
+    dryRun,
+    // Observation-only semantics: in safe mode or dry-run the resolver keeps
+    // observing order state but never submits settlement transactions.
+    observationOnly: safeMode || dryRun,
+    settlementEnabled: !safeMode && !dryRun,
+  };
+}
+
 // ── Server factory ────────────────────────────────────────────────────────────
 
 /**
@@ -165,7 +369,7 @@ export function createResolverHealthServer(deps: ResolverHealthDeps): Server {
   const telemetryCollector = new ResolverTelemetryCollector();
   const policy = deps.policy ?? buildSupportPolicy(deps.cfg);
 
-  return createServer((req, res) => {
+  return createServer(async (req, res) => {
     if (req.method !== "GET") {
       json(res, 405, { error: "method_not_allowed" });
       return;
@@ -192,6 +396,7 @@ export function createResolverHealthServer(deps: ResolverHealthDeps): Server {
     if (req.url === "/readyz") {
       const { checks, ethIntentional, sorobanIntentional } = readinessChecks(deps, policy);
       const state = deps.supervisor.state;
+      const chainHealth = await evaluateChainHealth(deps, policy);
 
       // Pods that are cleanly stopping should not receive new traffic.
       const isStoppingOrStopped =
@@ -209,13 +414,15 @@ export function createResolverHealthServer(deps: ResolverHealthDeps): Server {
         }
         return c.ok;
       });
-      const ok = allChecksOk && !isStoppingOrStopped;
+      const ok = allChecksOk && !isStoppingOrStopped && chainHealth.ready;
 
       json(res, ok ? 200 : 503, {
         status: ok ? "ok" : "degraded",
         supervisorState: state,
+        ...modePayload(deps),
         ...servicePayload(startedAt),
         checks,
+        chainHealth,
       });
       return;
     }
@@ -229,13 +436,14 @@ export function createResolverHealthServer(deps: ResolverHealthDeps): Server {
       const supervisorState = deps.supervisor.state;
       const effectiveState = lifecycleState ?? supervisorState;
       const dependencyFailures = checks.filter((c) => !c.ok);
+      const chainHealth = await evaluateChainHealth(deps, policy);
 
       const overallStatus =
         effectiveState === "failed"
           ? "unhealthy"
           : effectiveState === "stopping" || effectiveState === "stopped"
             ? "stopping"
-            : dependencyFailures.length > 0
+            : dependencyFailures.length > 0 || !chainHealth.ready
               ? "degraded"
               : "healthy";
 
@@ -244,8 +452,10 @@ export function createResolverHealthServer(deps: ResolverHealthDeps): Server {
         lifecycleState: effectiveState,
         supervisorState: supervisorState,
         restarts: deps.supervisor.restarts,
+        ...modePayload(deps),
         ...servicePayload(startedAt),
         checks,
+        chainHealth,
       });
       return;
     }

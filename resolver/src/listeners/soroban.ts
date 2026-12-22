@@ -12,6 +12,8 @@ import {
 } from '../metrics.js';
 import { globalStalenessMonitor } from '../telemetry.js';
 import { SorobanCursorStore } from '../utils/cursor-store.js';
+import { sanitizeForLog, boundPayload } from '../utils/sanitize.js';
+import { recordOperationHealth } from '../health.js';
 import {
   decodeSorobanHtlcEvent,
   SorobanEventDecodeError,
@@ -165,6 +167,13 @@ export class SorobanListener {
   private readonly dedupQueue: string[] = [];
   private static readonly DEDUP_WINDOW_SIZE = 500;
 
+  /**
+   * Maximum serialized size (in characters) of any raw event/provider payload
+   * that may be written to logs.  Larger payloads are truncated with an
+   * explicit marker so operators can tell that diagnostic context was cut.
+   */
+  private static readonly MAX_LOG_PAYLOAD_CHARS = 2048;
+
   constructor(
     cfg: ResolverConfig,
     pollMs: number,
@@ -261,6 +270,8 @@ export class SorobanListener {
         // Record a healthy tick so the staleness monitor can reset consecutive-failure
         // counters and update the health-state gauge to "healthy".
         globalStalenessMonitor.recordHealthyTick(CHAIN);
+        // Required read path is healthy: event polling succeeded.
+        recordOperationHealth(CHAIN, 'read_events', 'ok');
       } catch (err) {
         endTimer();
         listenerPollRunsTotal.inc({ chain: CHAIN, result: 'failure' });
@@ -268,7 +279,12 @@ export class SorobanListener {
         // Record the failure so the staleness monitor can accumulate consecutive
         // failures and flip the health-state gauge to "degraded" after threshold.
         globalStalenessMonitor.recordFailure(CHAIN);
-        this.log.warn({ err }, 'Soroban poll failed');
+        // Required read path is failing: this blocks order processing on this chain.
+        recordOperationHealth(CHAIN, 'read_events', 'error', safeErrorString(err));
+        this.log.warn(
+          sanitizeForLog({ err: boundPayload(err, SorobanListener.MAX_LOG_PAYLOAD_CHARS) }),
+          'Soroban poll failed'
+        );
       } finally {
         if (!this.stopped) {
           this.timeoutId = setTimeout(tick, this.pollMs);
@@ -285,8 +301,16 @@ export class SorobanListener {
     // very first poll but also don't replay the entire chain history.
     let startLedger: number | undefined;
     if (this.cursor === undefined) {
-      const latest = await retryRpcCall(() => this.server.getLatestLedger(), { logger: this.log });
-      startLedger = latest.sequence - 1;
+      try {
+        const latest = await retryRpcCall(() => this.server.getLatestLedger(), {
+          logger: this.log,
+        });
+        startLedger = latest.sequence - 1;
+        recordOperationHealth(CHAIN, 'read_latest_ledger', 'ok');
+      } catch (err) {
+        recordOperationHealth(CHAIN, 'read_latest_ledger', 'error', safeErrorString(err));
+        throw err;
+      }
     }
 
     const req: rpc.Server.GetEventsRequest = {
@@ -321,12 +345,12 @@ export class SorobanListener {
         const clampedLedger = latest.sequence - 1;
 
         this.log.warn(
-          {
+          sanitizeForLog({
             staleCursor: this.cursor,
             staleStartLedger: startLedger,
             clampedLedger,
             latestLedger: latest.sequence,
-          },
+          }),
           'Soroban history-window overflow: persisted cursor is older than RPC retention window. ' +
             'Clamping to current ledger head — events emitted during the gap may have been missed.'
         );
@@ -405,6 +429,15 @@ export class SorobanListener {
               ...meta,
             });
           }
+          this.log.debug(
+            sanitizeForLog({
+              ledger: meta.ledger,
+              txHash: meta.txHash,
+              topics: boundPayload(topics, SorobanListener.MAX_LOG_PAYLOAD_CHARS),
+              value: boundPayload(rawValue, SorobanListener.MAX_LOG_PAYLOAD_CHARS),
+            }),
+            'dispatched unknown Soroban event'
+          );
           // Still record in dedup window.
           this._trackDedup(dedupKey);
           continue;
@@ -456,12 +489,14 @@ export class SorobanListener {
             error_type: 'decode_error',
           });
           this.log.warn(
-            {
+            sanitizeForLog({
               eventName: err.eventName,
               reason: err.reason,
               ledger: meta.ledger,
               txHash: meta.txHash,
-            },
+              topics: boundPayload(topics, SorobanListener.MAX_LOG_PAYLOAD_CHARS),
+              value: boundPayload(rawValue, SorobanListener.MAX_LOG_PAYLOAD_CHARS),
+            }),
             'Soroban event decode error — skipping event'
           );
           // Still advance dedup so we don't re-attempt on next poll.
@@ -471,7 +506,10 @@ export class SorobanListener {
             chain: CHAIN,
             error_type: 'handler_error',
           });
-          this.log.warn({ err }, 'Soroban event handler threw');
+          this.log.warn(
+            sanitizeForLog({ err: boundPayload(err, SorobanListener.MAX_LOG_PAYLOAD_CHARS) }),
+            'Soroban event handler threw'
+          );
           // Do NOT advance dedup on handler error — allow retry on next poll.
           throw err;
         }
@@ -490,7 +528,10 @@ export class SorobanListener {
         this.cursorStore.save(this.cursorLabel, this.cursor);
       } catch (err) {
         // Non-fatal: worst case we reprocess the batch after a restart.
-        this.log.warn({ err }, 'failed to persist Soroban cursor to disk');
+        this.log.warn(
+          sanitizeForLog({ err: boundPayload(err, SorobanListener.MAX_LOG_PAYLOAD_CHARS) }),
+          'failed to persist Soroban cursor to disk'
+        );
       }
     }
   }
@@ -514,6 +555,8 @@ export class SorobanListener {
     }
     activeListeners.set({ chain: CHAIN }, 0);
     globalStalenessMonitor.recordStopped(CHAIN);
+    // Listener is no longer observing this chain.
+    recordOperationHealth(CHAIN, 'read_events', 'stopped');
   }
 
   /** Expose current in-memory cursor (useful in tests). */

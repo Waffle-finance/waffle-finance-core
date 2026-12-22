@@ -545,9 +545,27 @@ export function recordLifecycleMetrics(
 }
 
 /**
- * Get a human-readable description of a lifecycle state.
+ * Resolver operating mode, used to make lifecycle descriptions mode-aware.
+ *
+ * - `write`     — normal operation; settlement submissions are permitted
+ * - `safe`      — read-only operation; observation continues, all writes disabled
+ * - `dry-run`   — simulation only; decisions are evaluated but nothing is signed
+ *                 or broadcast
  */
-export function describeLifecycleState(state: LifecycleState): string {
+export type ResolverOperatingMode = "write" | "safe" | "dry-run";
+
+/**
+ * Get a human-readable description of a lifecycle state.
+ *
+ * When an operating mode is supplied, the description is annotated so operators
+ * can distinguish observation-only (`safe`), simulation (`dry-run`) and normal
+ * write-capable operation. Without a mode, the plain state description is
+ * returned for backwards compatibility.
+ */
+export function describeLifecycleState(
+  state: LifecycleState,
+  mode?: ResolverOperatingMode,
+): string {
   const descriptions: Record<LifecycleState, string> = {
     idle: "Service created but not yet started",
     starting: "Initializing listeners and preparing to process events",
@@ -559,7 +577,27 @@ export function describeLifecycleState(state: LifecycleState): string {
     stopped: "Cleanly stopped",
     failed: "Exhausted restarts or fatal error; will not recover",
   };
-  return descriptions[state] || "Unknown state";
+  const base = descriptions[state] || "Unknown state";
+  if (!mode) return base;
+
+  const modeSuffix: Record<ResolverOperatingMode, string> = {
+    write: " (mode: write — settlement submissions enabled)",
+    safe: " (mode: safe — read-only observation; no on-chain writes)",
+    "dry-run": " (mode: dry-run — simulation only; no signing or broadcasting)",
+  };
+  return `${base}${modeSuffix[mode]}`;
+}
+
+/**
+ * Describe the operating mode itself for health/log output.
+ */
+export function describeOperatingMode(mode: ResolverOperatingMode): string {
+  const descriptions: Record<ResolverOperatingMode, string> = {
+    write: "Normal operation: observation and settlement submissions enabled",
+    safe: "Safe mode: observation only; all resolver-initiated writes disabled",
+    "dry-run": "Dry-run mode: decisions simulated; no settlement occurred",
+  };
+  return descriptions[mode] || "Unknown mode";
 }
 
 /**
