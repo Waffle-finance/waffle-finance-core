@@ -207,4 +207,43 @@ describe("validateResolverConfig", () => {
       })
     ).rejects.toThrow(/chain id mismatch/i);
   });
+
+  it("runs configured contract-interface probes before startup", async () => {
+    const cfg = baseConfig();
+    cfg.ethereum.htlcEscrow = "0x0000000000000000000000000000000000000001";
+    cfg.soroban.htlc = "C" + "A".repeat(55);
+    const probes: string[] = [];
+    await expect(
+      validateResolverConfig(cfg, {
+        ethereumChainIdProbe: async () => cfg.ethereum.chainId,
+        sorobanPassphraseProbe: async () => cfg.soroban.networkPassphrase,
+        ethereumContractProbe: async (_rpcUrl, address, kind) => {
+          probes.push(`${kind}:${address}`);
+        },
+        sorobanContractProbe: async (_rpcUrl, contractId) => {
+          probes.push(`soroban:${contractId}`);
+        },
+      })
+    ).resolves.toBeUndefined();
+    expect(probes).toEqual([
+      `htlc:${cfg.ethereum.htlcEscrow}`,
+      `soroban:${cfg.soroban.htlc}`,
+    ]);
+  });
+
+  it("reports an incompatible configured contract interface", async () => {
+    const cfg = baseConfig();
+    cfg.ethereum.htlcEscrow = "0x0000000000000000000000000000000000000001";
+    await expect(
+      validateResolverConfig(cfg, {
+        ethereumChainIdProbe: async () => cfg.ethereum.chainId,
+        sorobanPassphraseProbe: async () => cfg.soroban.networkPassphrase,
+        ethereumContractProbe: async () => {
+          throw new ConfigValidationError(
+            "Ethereum htlc contract 0x0000000000000000000000000000000000000001 is incompatible: missing documented method selector(s)"
+          );
+        },
+      })
+    ).rejects.toThrow(/incompatible/i);
+  });
 });

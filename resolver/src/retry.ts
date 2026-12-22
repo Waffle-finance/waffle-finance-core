@@ -4,9 +4,24 @@ import {
   withRetry as sharedWithRetry,
   type RetryOptions as SharedRetryOptions,
 } from "../../shared/src/retry";
+import {
+  resolverRpcLimiter,
+  RpcQueueCancelledError,
+  RpcQueueExpiredError,
+  RpcQueueFullError,
+  type RpcCategory,
+} from "./rpc-concurrency.js";
 
 export interface RetryOptions extends SharedRetryOptions {
   logger?: { warn: (msg: string, ...args: unknown[]) => void };
+  /** Chain used for RPC concurrency isolation. */
+  chain?: string;
+  /** RPC operation category. Defaults to read. */
+  rpcCategory?: RpcCategory;
+  /** Priority queued RPC work (for example refund writes). */
+  rpcPriority?: boolean;
+  /** Maximum time to remain queued before returning a clear expiry error. */
+  rpcQueueTimeoutMs?: number;
   /**
    * When true the retry loop stops immediately on the first failure rather
    * than retrying.  Useful for write-path callers that must not double-submit.
@@ -225,10 +240,35 @@ export async function withRetry<T>(
   fn: () => Promise<T>,
   opts: RetryOptions = {}
 ): Promise<T> {
-  const { noRetry, logger: _logger, ...sharedOpts } = opts;
-  return sharedWithRetry(fn, {
+  const {
+    noRetry,
+    logger: _logger,
+    chain,
+    rpcCategory,
+    rpcPriority,
+    rpcQueueTimeoutMs,
+    ...sharedOpts
+  } = opts;
+  const execute = chain
+    ? () => resolverRpcLimiter.run(chain, rpcCategory ?? "read", fn, {
+        priority: rpcPriority,
+        timeoutMs: rpcQueueTimeoutMs,
+        signal: sharedOpts.signal,
+      })
+    : fn;
+  return sharedWithRetry(execute, {
     ...sharedOpts,
     maxAttempts: noRetry ? 1 : sharedOpts.maxAttempts,
+    shouldRetry: (error, attempt) => {
+      if (
+        error instanceof RpcQueueCancelledError ||
+        error instanceof RpcQueueExpiredError ||
+        error instanceof RpcQueueFullError
+      ) {
+        return false;
+      }
+      return sharedOpts.shouldRetry?.(error, attempt) ?? true;
+    },
     classifyError: (err) => {
       const errorClass = classifyRpcError(err);
       const base = sharedOpts.baseDelayMs ?? DEFAULTS.baseDelayMs;

@@ -1,6 +1,6 @@
-import { createPublicClient, http } from "viem";
+import { createPublicClient, http, toFunctionSelector } from "viem";
 import { privateKeyToAccount } from "viem/accounts";
-import { Keypair, StrKey, rpc } from "@stellar/stellar-sdk";
+import { Contract, Keypair, StrKey, rpc } from "@stellar/stellar-sdk";
 import type { Logger } from "pino";
 import type { ResolverConfig } from "./config.js";
 import {
@@ -105,6 +105,16 @@ export function validateEthereumPrivateKey(
 export type EthereumChainIdProbe = (rpcUrl: string) => Promise<number>;
 /** Probe the network passphrase reported by a Soroban RPC endpoint. */
 export type SorobanPassphraseProbe = (rpcUrl: string) => Promise<string>;
+export type EthereumContractKind = "htlc" | "registry";
+export type EthereumContractProbe = (
+  rpcUrl: string,
+  address: `0x${string}`,
+  kind: EthereumContractKind
+) => Promise<void>;
+export type SorobanContractProbe = (
+  rpcUrl: string,
+  contractId: string
+) => Promise<void>;
 
 async function defaultGetEthereumChainId(rpcUrl: string): Promise<number> {
   const client = createPublicClient({ transport: http(rpcUrl) });
@@ -115,6 +125,67 @@ async function defaultGetSorobanPassphrase(rpcUrl: string): Promise<string> {
   const server = new rpc.Server(rpcUrl, { allowHttp: rpcUrl.startsWith("http://") });
   const network = await server.getNetwork();
   return network.passphrase;
+}
+
+async function defaultEthereumContractProbe(
+  rpcUrl: string,
+  address: `0x${string}`,
+  kind: EthereumContractKind
+): Promise<void> {
+  const client = createPublicClient({ transport: http(rpcUrl) });
+  let bytecode: string | undefined;
+  try {
+    bytecode = await client.getBytecode({ address });
+  } catch (err) {
+    throw new ConfigValidationError(
+      `Could not inspect Ethereum ${kind} contract ${address} at ${redactUrl(rpcUrl)}: ${errMessage(err)}`
+    );
+  }
+  if (!bytecode || bytecode === "0x") {
+    throw new ConfigValidationError(
+      `Ethereum ${kind} contract ${address} has no deployed code at ${redactUrl(rpcUrl)}; configured address is missing or belongs to another network`
+    );
+  }
+
+  const signatures =
+    kind === "htlc"
+      ? [
+          "createOrder(address,address,address,uint256,uint256,bytes32,uint64)",
+          "claimOrder(uint256,bytes)",
+          "refundOrder(uint256)",
+          "getOrder(uint256)",
+        ]
+      : ["get(address)", "minStake()"];
+  const normalized = bytecode.toLowerCase();
+  const missing = signatures.filter(
+    (signature) => !normalized.includes(toFunctionSelector(signature).slice(2).toLowerCase())
+  );
+  if (missing.length > 0) {
+    throw new ConfigValidationError(
+      `Ethereum ${kind} contract ${address} at ${redactUrl(rpcUrl)} is incompatible: missing documented method selector(s) ${missing.join(", ")}`
+    );
+  }
+}
+
+async function defaultSorobanContractProbe(
+  rpcUrl: string,
+  contractId: string
+): Promise<void> {
+  const server = new rpc.Server(rpcUrl, { allowHttp: rpcUrl.startsWith("http://") });
+  try {
+    const key = new Contract(contractId).getFootprint();
+    const result = await server.getLedgerEntries(key);
+    if (!result.entries || result.entries.length === 0) {
+      throw new ConfigValidationError(
+        `Soroban HTLC contract ${contractId} was not found at ${redactUrl(rpcUrl)}`
+      );
+    }
+  } catch (err) {
+    if (err instanceof ConfigValidationError) throw err;
+    throw new ConfigValidationError(
+      `Could not inspect Soroban HTLC contract ${contractId} at ${redactUrl(rpcUrl)}: ${errMessage(err)}`
+    );
+  }
 }
 
 /**
@@ -180,6 +251,10 @@ export interface ValidateOptions {
   /** Overrideable probes — primarily for testing without live RPC. */
   ethereumChainIdProbe?: EthereumChainIdProbe;
   sorobanPassphraseProbe?: SorobanPassphraseProbe;
+  /** Overrideable EVM deployed-code/interface probes. */
+  ethereumContractProbe?: EthereumContractProbe;
+  /** Overrideable Soroban contract-instance probes. */
+  sorobanContractProbe?: SorobanContractProbe;
 }
 
 /**
@@ -274,6 +349,40 @@ export async function validateResolverConfig(
       { networkPassphrase: cfg.soroban.networkPassphrase },
       "Soroban RPC connectivity verified"
     );
+
+    const ethereumContractProbe = opts.ethereumContractProbe ?? defaultEthereumContractProbe;
+    if (cfg.ethereum.htlcEscrow) {
+      await ethereumContractProbe(
+        cfg.ethereum.rpcUrl,
+        cfg.ethereum.htlcEscrow,
+        "htlc"
+      );
+      logger?.info(
+        { contract: cfg.ethereum.htlcEscrow },
+        "Ethereum HTLC contract surface verified"
+      );
+    }
+    if (cfg.ethereum.resolverRegistry) {
+      await ethereumContractProbe(
+        cfg.ethereum.rpcUrl,
+        cfg.ethereum.resolverRegistry,
+        "registry"
+      );
+      logger?.info(
+        { contract: cfg.ethereum.resolverRegistry },
+        "Ethereum resolver registry contract surface verified"
+      );
+    }
+
+    if (cfg.soroban.htlc) {
+      const sorobanContractProbe =
+        opts.sorobanContractProbe ?? defaultSorobanContractProbe;
+      await sorobanContractProbe(cfg.soroban.rpcUrl, cfg.soroban.htlc);
+      logger?.info(
+        { contract: cfg.soroban.htlc },
+        "Soroban HTLC contract instance found"
+      );
+    }
   } else if (dryRun) {
     logger?.info(
       { dryRun: true },
