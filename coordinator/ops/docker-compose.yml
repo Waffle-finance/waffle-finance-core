@@ -1,5 +1,22 @@
 version: "3.9"
 
+# Log rotation defaults (issue #1321)
+# ------------------------------------
+# Every service here caps its local container logs so an unbounded json-file
+# driver can never exhaust host disk. The local files are only a transport
+# buffer: metrics already land durably in Prometheus (7d TSDB retention) and
+# structured application logs are expected to be exported to durable
+# monitoring before rotation discards the local copy. Full retention guidance,
+# per-runtime equivalents, and the external-export assumptions live in
+# docs/LOG_ROTATION.md.
+
+x-logging-defaults: &logging-defaults
+  driver: json-file
+  options:
+    max-size: "10m"
+    max-file: "5"
+    tag: "{{.ImageName}}/{{.Name}}"
+
 services:
   prometheus:
     image: prom/prometheus:v2.52.0
@@ -16,6 +33,7 @@ services:
     ports:
       - "9090:9090"
     restart: unless-stopped
+    logging: *logging-defaults
 
   # Host filesystem metrics for the host_disk_pressure alert group and the
   # disk-pressure runbook. Mounts are read-only; the exporter writes nothing.
@@ -46,6 +64,7 @@ services:
     depends_on:
       - prometheus
     restart: unless-stopped
+    logging: *logging-defaults
 
 volumes:
   grafana_data:
