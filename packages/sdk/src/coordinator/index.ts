@@ -33,6 +33,7 @@ export {
   CoordinatorApiError,
   CoordinatorParseError,
   CoordinatorNetworkError,
+  CoordinatorTimeoutError,
   CoordinatorValidationError,
 } from "./errors.js";
 

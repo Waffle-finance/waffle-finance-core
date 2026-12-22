@@ -270,6 +270,54 @@ describe('GET /api/orders/:id', () => {
     expect(typeof res.body.message).toBe('string');
     expect(res.body.message.length).toBeGreaterThan(0);
   });
+
+  it('returns 304 for an unchanged snapshot and a new ETag after a public mutation', async () => {
+    const originalOperatorKeys = process.env.COORDINATOR_OPERATOR_KEYS;
+    process.env.COORDINATOR_OPERATOR_KEYS = 'etag-test-operator';
+
+    try {
+      const app = await freshApp();
+      const announced = await request(app).post('/api/orders/announce').send(BASE_ANNOUNCE);
+      const path = `/api/orders/${announced.body.id}`;
+      const initial = await request(app).get(path).expect(200);
+      const etag = initial.headers.etag;
+
+      expect(etag).toMatch(/^W\/"[a-f0-9]{64}"$/);
+      expect(initial.headers['cache-control']).toBe('private, no-cache');
+      await request(app).get(path).set('If-None-Match', etag).expect(304).expect((res) => {
+        expect(res.text).toBe('');
+      });
+
+      await request(app)
+        .post(`${path}/src-locked`)
+        .set('Authorization', 'Bearer etag-test-operator')
+        .send({ orderId: 'src-1', txHash: '0xsrc', blockNumber: 1, timelock: 9999 })
+        .expect(200);
+
+      const changed = await request(app).get(path).set('If-None-Match', etag).expect(200);
+      expect(changed.headers.etag).not.toBe(etag);
+    } finally {
+      if (originalOperatorKeys === undefined) {
+        delete process.env.COORDINATOR_OPERATOR_KEYS;
+      } else {
+        process.env.COORDINATOR_OPERATOR_KEYS = originalOperatorKeys;
+      }
+    }
+  });
+
+  it('does not return 304 for a deleted order with a matching validator', async () => {
+    const app = await freshApp();
+    const announced = await request(app).post('/api/orders/announce').send(BASE_ANNOUNCE);
+    const path = `/api/orders/${announced.body.id}`;
+    const initial = await request(app).get(path).expect(200);
+    const getOrder = vi.spyOn(OrderService.prototype, 'get').mockResolvedValue(null);
+
+    try {
+      await request(app).get(path).set('If-None-Match', initial.headers.etag).expect(404);
+    } finally {
+      getOrder.mockRestore();
+    }
+  });
 });
 
 describe('GET /api/secrets/:publicId', () => {
@@ -446,6 +494,23 @@ describe('GET /api/orders/history', () => {
     expect(res.status).toBe(200);
     expect(res.body.transactions).toHaveLength(1);
     expect(res.body.pagination).toMatchObject({ limit: 50, offset: 0, count: 1 });
+  });
+
+  it('returns 304 for an unchanged history snapshot', async () => {
+    const app = await freshApp();
+    await request(app).post('/api/orders/announce').send(BASE_ANNOUNCE).expect(201);
+
+    const initial = await request(app)
+      .get('/api/orders/history')
+      .query({ address: VALID_ETH_ADDR })
+      .expect(200);
+    const unchanged = await request(app)
+      .get('/api/orders/history')
+      .query({ address: VALID_ETH_ADDR })
+      .set('If-None-Match', initial.headers.etag)
+      .expect(304);
+
+    expect(unchanged.text).toBe('');
   });
 
   it('accepts a valid Stellar address and returns matching orders', async () => {

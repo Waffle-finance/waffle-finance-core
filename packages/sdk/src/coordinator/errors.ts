@@ -18,8 +18,11 @@ export class CoordinatorError extends Error {
  *
  * `code` is the stable machine-readable `error` field from the response body.
  * `retryable` mirrors the coordinator's hint when present.
+ * `operationOutcomeUnknown` identifies a timed-out mutation that may have committed.
  */
 export class CoordinatorApiError extends CoordinatorError {
+  readonly operationOutcomeUnknown: boolean;
+
   constructor(
     public readonly status: number,
     public readonly code: string,
@@ -28,6 +31,7 @@ export class CoordinatorApiError extends CoordinatorError {
   ) {
     super(message);
     this.name = "CoordinatorApiError";
+    this.operationOutcomeUnknown = code === "mutation_outcome_unknown";
   }
 }
 
@@ -41,9 +45,25 @@ export class CoordinatorParseError extends CoordinatorError {
 
 /** A network-level failure (no response received). */
 export class CoordinatorNetworkError extends CoordinatorError {
-  constructor(message: string, public readonly cause?: unknown) {
+  constructor(
+    message: string,
+    public readonly cause?: unknown,
+    public readonly operationOutcomeUnknown = false
+  ) {
     super(message);
     this.name = "CoordinatorNetworkError";
+  }
+}
+
+/** The client-side deadline elapsed before a response was received. */
+export class CoordinatorTimeoutError extends CoordinatorNetworkError {
+  constructor(
+    message: string,
+    cause: unknown,
+    operationOutcomeUnknown: boolean
+  ) {
+    super(message, cause, operationOutcomeUnknown);
+    this.name = "CoordinatorTimeoutError";
   }
 }
 

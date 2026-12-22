@@ -1,3 +1,4 @@
+import { createServer } from 'node:http';
 import { loadConfig, logSolanaStatus, validateConfig } from './config.js';
 import { getLogger } from './logger.js';
 import { openDatabase } from './persistence/db.js';
@@ -33,6 +34,12 @@ import { buildSystemAuditEntry } from './audit/audit-log.js';
 import { PressureController } from './services/pressure-controller.js';
 import { SseBroker } from './sse/sse-broker.js';
 import { createRedisAdapter } from './sse/redis-adapter.js';
+import {
+  configureHttpServerTimeouts,
+  closeHttpServer,
+  HTTP_SERVER_TIMEOUTS,
+  loadRequestTimeouts,
+} from './server/middleware/request-timeout.js';
 
 // ── Startup dependency probes ────────────────────────────────────────────────
 
@@ -126,6 +133,7 @@ async function main(): Promise<void> {
     );
     process.exit(1);
   }
+  const requestTimeouts = loadRequestTimeouts();
 
   const log = getLogger(cfg.logLevel);
   log.info({ network: cfg.network, port: cfg.port }, 'WaffleFinance coordinator starting');
@@ -341,6 +349,7 @@ async function main(): Promise<void> {
   const app = createApp({
     log,
     corsOrigin: cfg.corsOrigin,
+    requestTimeouts,
     orders,
     secrets,
     quotes,
@@ -364,7 +373,11 @@ async function main(): Promise<void> {
     getReconciliationCursors: () => orders.getReconciliationCursorState(),
   });
 
-  const server = app.listen(cfg.port, () => {
+  const server = createServer(app);
+  configureHttpServerTimeouts(server, () => {
+    log.warn('HTTP socket idle timeout; closing connection');
+  });
+  server.listen(cfg.port, () => {
     log.info({ port: cfg.port }, 'HTTP server listening');
   });
 
@@ -521,7 +534,10 @@ async function main(): Promise<void> {
   );
 
   // ── 8. Graceful shutdown ────────────────────────────────────────────────
+  let shutdownStarted = false;
   const shutdown = async (signal: string) => {
+    if (shutdownStarted) return;
+    shutdownStarted = true;
     log.info({ signal }, 'shutting down');
     auditRepo
       .append(buildSystemAuditEntry('system.shutdown', `coordinator shutdown via ${signal}`))
@@ -543,10 +559,11 @@ async function main(): Promise<void> {
     ethListener.stop();
     sorobanListener.stop();
     solanaListener.stop();
-    server.close(() => {
-      if ('close' in db) (db as any).close();
-      process.exit(0);
+    await closeHttpServer(server, HTTP_SERVER_TIMEOUTS.shutdownGraceMs, () => {
+      log.warn('HTTP shutdown grace period elapsed; closing remaining connections');
     });
+    if ('close' in db) (db as any).close();
+    process.exit(0);
   };
 
   process.on('SIGINT', () => void shutdown('SIGINT'));
