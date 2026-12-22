@@ -44,6 +44,7 @@ import { validateRelayerStartup, formatStartupErrors } from './config-validator.
 import { validateEnvironment, formatValidationErrors } from '@wafflefinance/config';
 import { configureSitePresence } from './utils/site-presence.js';
 import { needsChainMonitoring } from './utils/order-poll-utils.js';
+import { createSignerReadinessService } from './signer-readiness.js';
 import { metricsRouter } from './routes/metrics.js';
 import { healthRouter } from './routes/health.js';
 import { ordersRouter } from './routes/orders.js';
@@ -152,6 +153,32 @@ async function initializeRelayer() {
   }
   logSupportPolicy(supportPolicy);
 
+  const signerReadiness = createSignerReadinessService({
+    networkMode: DEFAULT_NETWORK_MODE,
+    ethereum: {
+      rpcUrl: RELAYER_CONFIG.ethereum.rpcUrl,
+      privateKey: RELAYER_CONFIG.ethereum.privateKey,
+      factoryAddress: RELAYER_CONFIG.ethereum.escrowFactoryAddress,
+      htlcBridgeAddress: RELAYER_CONFIG.ethereum.contractAddress,
+    },
+    stellar: {
+      horizonUrl: RELAYER_CONFIG.stellar.horizonUrl,
+      secretKey: RELAYER_CONFIG.stellar.secretKey,
+    },
+  });
+  const signerReadinessSnapshot = await signerReadiness.refresh(true);
+  if (signerReadinessSnapshot.status !== 'ready') {
+    logger.warn(
+      { checks: signerReadinessSnapshot.checks },
+      'Signer readiness degraded; settlement writes are disabled',
+    );
+  } else {
+    logger.info(
+      { checks: signerReadinessSnapshot.checks },
+      'Signer readiness confirmed',
+    );
+  }
+
   logger.info({
     nodeEnv: RELAYER_CONFIG.nodeEnv,
     ethereumNetwork: RELAYER_CONFIG.ethereum.network,
@@ -192,7 +219,7 @@ async function initializeRelayer() {
   } catch (err) { logger.error({ err }, 'Failed to start monitoring'); }
 
   app.use(metricsRouter());
-  app.use(healthRouter());
+  app.use(healthRouter(signerReadiness));
   app.use(ordersRouter({
     relayerConfig: RELAYER_CONFIG,
     defaultNetworkMode: DEFAULT_NETWORK_MODE,
@@ -200,6 +227,7 @@ async function initializeRelayer() {
     activeOrders,
     orchestrator,
     storeActiveOrder,
+    signerReadiness,
   }));
   app.use(adminRouter({
     relayerConfig: RELAYER_CONFIG,
