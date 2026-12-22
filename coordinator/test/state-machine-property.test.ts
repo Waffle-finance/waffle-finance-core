@@ -19,6 +19,29 @@
  * and no test infrastructure for property testing, so sequences are generated
  * deterministically by enumeration rather than random sampling.  Every
  * equivalence class of interest is covered without flakiness.
+ *
+ * ── Seed reporting and reproduction ──────────────────────────────────────────
+ * Because sequences are deterministically enumerated (not randomly sampled),
+ * there is no random seed to record for this file.  If a test case fails:
+ *
+ *   1. The failing test name uniquely identifies the case — copy it verbatim.
+ *   2. Rerun in isolation:
+ *        pnpm --filter @wafflefinance/coordinator test \
+ *          --reporter=verbose \
+ *          --run state-machine-property
+ *   3. Add the minimised steps as a named regression in the
+ *      "regression: minimised counterexamples" describe block below so it
+ *      is always re-executed.
+ *
+ * To add a regression fixture, follow this template:
+ *
+ *   it("regression: <short description of bug>", async () => {
+ *     const { svc } = await freshService();
+ *     const order = await svc.announce(BASE_ORDER);
+ *     // paste the minimised reproduction steps here
+ *     expect((await svc.get(order.publicId))?.status).toBe("<expected status>");
+ *   });
+ * ─────────────────────────────────────────────────────────────────────────────
  */
 
 import { describe, it, expect } from "vitest";

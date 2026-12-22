@@ -68,6 +68,10 @@ const CONTRACT = {
     'test:watch': 'vitest',
     clean: '',
   },
+  '@wafflefinance/test-utils': {
+    typecheck: 'tsc',
+    test: 'vitest run',
+  },
   '@wafflefinance/frontend': {
     build: 'vite build',
     test: 'vitest run',

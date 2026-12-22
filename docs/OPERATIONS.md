@@ -309,6 +309,22 @@ release ticket.
 
 ## Pre-deployment Validation
 
+### Deployed testnet identifiers (kept in sync with `deployments.testnet.json`)
+
+The validator below cross-checks these documented values against
+`deployments.testnet.json` and the example environment file, so all three
+sources cannot drift apart. They are public on-chain identifiers — never
+secrets. When a deployment changes, update this table, the manifest, and
+`env.example` in the same change.
+
+- EVM HTLCEscrow: `0xb352339BEb146f2699d28D736700B953988bB178`
+- EVM ResolverRegistry: `0x7D9ce70Aa40E144E8BbE266a0dc3b3F91B6D1D99`
+- EVM deployer: `0x686Be1DEF4b9Bd725A5Df07505E25a94Fa71394c`
+- Stellar HTLC: `CDIKSJKVMXKGBRD3BBEBMF7Q4GQJ52ECU6R6G5HEKXKXVGGWK2CTA6JK`
+- Stellar ResolverRegistry: `CBSR7Z4MHLPMLFFM5K3PK3YLZAVCOMJ4KPVRWO4VPL3FF64MSTIZ4WGF`
+- Soroban deployer: `GC4VWBK5QSJCBSRWIZJYWCF2SJAPCKU3OFHH4XK7ZBTZ5HCK7VYLU6FL`
+- Stellar stakeAsset: `CDLZFC3SYJYDZT7K67VZ75HPJVIEUVNIXF47ZG2FB2RMQQVU2HHGCYSC`
+
 ### Validate Deployment Artifact
 
 Before deploying to a network, validate the deployment artifact:

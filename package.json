@@ -16,6 +16,9 @@
   "packageManager": "pnpm@8.15.0",
   "scripts": {
     "dev": "pnpm -r dev",
+    "dev:preflight": "node scripts/dev-preflight.mjs",
+    "dev:up": "node scripts/dev-up.mjs",
+    "test:preflight": "node --test scripts/test/dev-preflight.test.mjs",
     "build": "pnpm -r build",
     "build:prod": "NODE_ENV=production pnpm -r build",
     "test": "pnpm -r test",
@@ -50,6 +53,7 @@
     "validate:health-deployment": "node scripts/check-health-deployment-drift.mjs",
     "validate:encryption-at-rest": "node scripts/verify-encryption-at-rest.mjs",
     "validate:release-artifacts": "node scripts/verify-release-artifacts.mjs",
+    "validate:release-checks": "node scripts/validate-release-checks.mjs",
     "validate:release-manifest": "node scripts/generate-release-manifest.mjs && node scripts/verify-release-manifest.mjs",
     "validate:release-notes": "node scripts/check-release-notes.mjs --all",
     "validate:sdk-release-notes": "node scripts/check-sdk-release-notes.mjs",

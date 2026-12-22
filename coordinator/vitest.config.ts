@@ -16,6 +16,9 @@ export default defineConfig({
       "@wafflefinance/sdk/solana": resolve(__dirname, "../packages/sdk/src/solana/rpc-provider.ts"),
       "@wafflefinance/sdk/types": resolve(__dirname, "../packages/sdk/src/types/index.ts"),
       "@wafflefinance/sdk": resolve(__dirname, "../packages/sdk/src/index.ts"),
+      // Shared typed scenario fixtures (test-only): the coordinator's
+      // scenario tests consume the same catalogue as the e2e and SDK suites.
+      "@wafflefinance/test-utils/scenarios": resolve(__dirname, "../packages/test-utils/src/scenarios.ts"),
       // Stub for the optional @wormhole/config package, which is not installed
       // in this environment. The coordinator's tests never exercise the SDK's
       // config-validation layer at runtime; this alias lets the module graph

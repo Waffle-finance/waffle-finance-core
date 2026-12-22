@@ -6,10 +6,12 @@
   "type": "module",
   "exports": {
     "./fake-clock": "./src/fake-clock.ts",
-    "./isolation": "./src/isolation.ts"
+    "./isolation": "./src/isolation.ts",
+    "./scenarios": "./src/scenarios.ts"
   },
   "scripts": {
-    "typecheck": "tsc --noEmit"
+    "typecheck": "tsc --noEmit",
+    "test": "vitest run"
   },
   "devDependencies": {
     "@types/node": "^22.10.0",

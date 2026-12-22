@@ -30,6 +30,11 @@ import {
  *   - V2_APPROVED_OWNER     (approved multisig owner; REQUIRED on production)
  *   - DRY_RUN               (set to "1" to validate without broadcasting)
  *
+ * Offline gates (no RPC): run `pnpm --filter @wafflefinance/contracts
+ * validate:static` — manifest/schema/artifact validation for pull-request CI.
+ * Live verification (requires RPC): `validate:live:sepolia` /
+ * `validate:live:mainnet`. See docs/COMMANDS.md for the mode split.
+ *
  * See env.example at the repository root for a full variable reference.
  */
 

@@ -158,6 +158,9 @@ the tables below pin down exactly which packages participate in each.
 | `pnpm test:scripts` | Hermetic Node tests for the repo's validation/release scripts (`scripts/test/`) | Script unit suites (`ci-summary`, release-notes gates, smoke checker) |
 | `pnpm lint` | `pnpm -r lint` | Every package that defines `lint` (`contracts` uses solhint, the rest eslint; `config` currently has no lint script) |
 | `pnpm dev` | `pnpm -r dev` | Long-running dev servers (coordinator, relayer, resolver, dashboard, frontend) |
+| `pnpm dev:preflight` | Verifies prerequisites (Node/pnpm versions, `.env`, `node_modules`, SDK `dist/`) and prints the deterministic startup order — starts nothing | Workspace readiness |
+| `pnpm dev:up [-- --workflow <name>]` | Thin orchestration entry point: runs the preflight above, then spawns only the dependencies the requested workflow needs (`full`, `frontend`, `coordinator`, `contracts`) in order. Not a process manager; Ctrl-C stops everything it started | Local dev stack |
+| `pnpm test:preflight` | Hermetic Node test for the dev-preflight check logic (synthetic workspaces, no service dependencies) | `scripts/test/dev-preflight.test.mjs` |
 | `pnpm clean` | `pnpm -r clean` + removes root `node_modules` | Packages that define `clean` |
 | `pnpm format` / `pnpm format:check` | Prettier write / check across the repo | All TS/TSX/JSON/MD files |
 | `pnpm smoke:deployment` | Probes coordinator/relayer/resolver health after rollout, with redacted diagnostics | Local/stub or deployed service URLs |
@@ -193,10 +196,25 @@ you, and nothing more.
 | `coverage` | `hardhat coverage` | Test coverage report |
 | `clean` | Removes artifacts and cache | — |
 
-Deployment scripts (`deploy:*`, `validate:sepolia`, `validate:mainnet`,
-`verify`) are release tooling, not part of the day-to-day contract; see
-[RELEASE_POLICY.md](../RELEASE_POLICY.md). Foundry fuzz/invariant tests run
-via `scripts/verify-release-locally.{sh,ps1}`, not via a package script.
+Deployment scripts (`deploy:*`, `validate:static`, `validate:live:sepolia`,
+`validate:live:mainnet`, `verify`) are release tooling, not part of the
+day-to-day contract; see [RELEASE_POLICY.md](../RELEASE_POLICY.md). Foundry
+fuzz/invariant tests run via `scripts/verify-release-locally.{sh,ps1}`, not
+via a package script.
+
+Deployment validation is split into two explicit modes:
+
+| Script | Network access | What it verifies | Required when |
+| --- | --- | --- | --- |
+| `validate:static` | **None** (offline) | Every committed `deployments.*.json` manifest: address shapes, chainId consistency, config amounts, bytecode-hash formats; compiled artifact presence | Before every deploy; suitable for pull-request CI |
+| `validate:live:sepolia` / `validate:live:mainnet` | RPC required | On-chain chain ID, deployed bytecode presence and recorded-hash agreement, escrow→registry linkage, registry ownership | After deploying (or against a fork) — never in pull-request CI |
+
+Live output labels each check `EXECUTED` or `NOT RUN`; a check that could not
+run fails the stage, so a partial live pass cannot be mistaken for a complete
+verification. Static output states plainly that live on-chain checks did not
+run. The stage logic lives in `scripts/validate-deployment-core.ts` and is
+unit-tested against a mocked RPC reader
+(`pnpm --filter @wafflefinance/contracts test:validate`).
 
 ### `@wafflefinance/coordinator`, `@wafflefinance/relayer`, `@wafflefinance/resolver` — Node 22 services
 
