@@ -23,3 +23,18 @@ export type {
 } from './RecoveryAttemptStore.js';
 export { RecoveryService } from './RecoveryService.js';
 export type { RecoveryServiceOptions } from './RecoveryService.js';
+
+// Stage budgets for per-stage timeout control
+export {
+  withStageBudget,
+  validateStageBudgets,
+  StageTimeoutError,
+  isPostBroadcastStage,
+  DEFAULT_STAGE_BUDGETS,
+  STAGE_BUDGET_FLOORS,
+} from './RecoveryStageBudgets.js';
+export type {
+  RecoveryStage,
+  StageBudgets,
+  BudgetValidationResult,
+} from './RecoveryStageBudgets.js';
