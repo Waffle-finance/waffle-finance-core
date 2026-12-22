@@ -51,6 +51,32 @@ export interface ConflictRecord {
   eventType: EventType;
 }
 
+// ── Event provenance ─────────────────────────────────────────────────────────
+
+/**
+ * On-chain provenance of a claimed event — the position, transaction, and
+ * contract where the event was first observed.  Stored in processed_events so
+ * each durable idempotence key can be traced back to its origin.
+ */
+export interface EventProvenance {
+  /** On-chain position: block number (ETH), ledger (Soroban), or slot (Solana). */
+  blockPosition: number | null;
+  /** Transaction hash that emitted the event. */
+  txHash: string | null;
+  /** HTLC contract address that emitted the event (NULL for Solana). */
+  contractAddress: string | null;
+  /** Log index within the transaction (ETH/Soroban only; NULL for Solana). */
+  logIndex: number | null;
+}
+
+/** Empty provenance — used when the on-chain origin is not yet known. */
+export const EMPTY_PROVENANCE: EventProvenance = {
+  blockPosition: null,
+  txHash: null,
+  contractAddress: null,
+  logIndex: null,
+};
+
 // ─── Key builders ─────────────────────────────────────────────────────────────
 
 /**
@@ -96,6 +122,63 @@ export function solanaEventKey(
   signature: string,
 ): string {
   return `solana:${eventType}:${signature}`;
+}
+
+// ── Provenance builders ──────────────────────────────────────────────────────
+
+/**
+ * Build EventProvenance for an Ethereum log event.
+ * blockPosition = block number, txHash = transaction hash,
+ * contractAddress = HTLC contract address, logIndex = log index.
+ */
+export function ethEventProvenance(
+  blockNumber: number,
+  txHash: string,
+  contractAddress: string,
+  logIndex: number,
+): EventProvenance {
+  return {
+    blockPosition: blockNumber,
+    txHash: txHash.toLowerCase(),
+    contractAddress: contractAddress.toLowerCase(),
+    logIndex,
+  };
+}
+
+/**
+ * Build EventProvenance for a Soroban contract event.
+ * blockPosition = ledger sequence, txHash = transaction hash,
+ * contractAddress = HTLC contract ID, logIndex = event index within tx.
+ */
+export function sorobanEventProvenance(
+  ledger: number,
+  txHash: string,
+  contractAddress: string,
+  eventIndex: number,
+): EventProvenance {
+  return {
+    blockPosition: ledger,
+    txHash,
+    contractAddress,
+    logIndex: eventIndex,
+  };
+}
+
+/**
+ * Build EventProvenance for a Solana program log event.
+ * blockPosition = slot, txHash = transaction signature.
+ * contractAddress and logIndex are null (Solana emits one event per tx).
+ */
+export function solanaEventProvenance(
+  slot: number,
+  signature: string,
+): EventProvenance {
+  return {
+    blockPosition: slot,
+    txHash: signature,
+    contractAddress: null,
+    logIndex: null,
+  };
 }
 
 // ─── Semantic identity key (for reorder detection) ───────────────────────────

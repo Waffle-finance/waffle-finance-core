@@ -363,8 +363,8 @@ export class OrdersRepository {
         VALUES (:orderId, :eventType, :payloadJson)
       `,
       claimEventStmt: `
-        INSERT INTO processed_events (event_key, chain, event_type, order_id)
-        VALUES (:eventKey, :chain, :eventType, :orderId)
+        INSERT INTO processed_events (event_key, chain, event_type, order_id, block_position, tx_hash, contract_address, log_index)
+        VALUES (:eventKey, :chain, :eventType, :orderId, :blockPosition, :txHash, :contractAddress, :logIndex)
         ON CONFLICT(event_key) DO NOTHING
       `,
     };
@@ -429,12 +429,24 @@ export class OrdersRepository {
     chain: "ethereum" | "soroban" | "solana";
     eventType: "OrderCreated" | "OrderClaimed" | "OrderRefunded";
     orderId?: number | null;
+    /** Optional on-chain provenance of the event. */
+    provenance?: {
+      blockPosition?: number | null;
+      txHash?: string | null;
+      contractAddress?: string | null;
+      logIndex?: number | null;
+    };
   }): Promise<boolean> {
+    const prov = input.provenance;
     const result = await this.run(this.claimEventStmt, {
       eventKey: input.eventKey,
       chain: input.chain,
       eventType: input.eventType,
       orderId: input.orderId ?? null,
+      blockPosition: prov?.blockPosition ?? null,
+      txHash: prov?.txHash ?? null,
+      contractAddress: prov?.contractAddress ?? null,
+      logIndex: prov?.logIndex ?? null,
     });
     return result.changes > 0;
   }
