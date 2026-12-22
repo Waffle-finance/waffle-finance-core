@@ -70,6 +70,14 @@ import {
   type FaultClassifier,
   type FaultClass,
 } from '../utils/retry-engine.js';
+import {
+  TxLifecycleError,
+  outcomeToFaultClass,
+  isAmbiguous,
+  isPreBroadcast,
+  lifecycleFaultClassifier,
+  type TxLifecycleOutcome,
+} from './tx-lifecycle.js';
 import { IdempotencyManager } from '../idempotency.js';
 import {
   settlementAttemptsTotal,
@@ -200,6 +208,14 @@ export interface SettleResult {
   lastFaultClass?: FaultClass;
   /** Structured Solana outcome, when the action reported one. */
   outcome?: SolanaOutcome;
+  /**
+   * Structured lifecycle outcome of the last failure before eventual success,
+   * when the action threw a `TxLifecycleError`. Undefined on a clean first-try
+   * success. Callers can inspect `lifecycleOutcome.stage` to understand what
+   * kind of failure was recovered from (e.g. `broadcast_rejected` vs
+   * `send_timeout`).
+   */
+  lifecycleOutcome?: TxLifecycleOutcome;
 }
 
 export interface SettlementServiceOptions {
@@ -340,6 +356,7 @@ export class SettlementService {
     let attempts = 0;
     let knownSignature: string | undefined;
     let lastOutcome: SolanaOutcome | undefined;
+    let lastLifecycleOutcome: TxLifecycleOutcome | undefined;
     // Tracks whether the settlement was definitively finalized.  Only a
     // finalized outcome (or a plain string return) authorizes completion.
     let finalized = false;
@@ -354,6 +371,22 @@ export class SettlementService {
           try {
             hash = await action({ knownSignature });
           } catch (err) {
+            if (err instanceof TxLifecycleError) {
+              // Stage-explicit outcome from a structured settlement action.
+              lastLifecycleOutcome = err.outcome;
+              // For send_timeout: preserve any txRef the action managed to
+              // obtain before the timeout so retries can reuse it.
+              if (err.outcome.stage === 'send_timeout' && err.outcome.txRef) {
+                knownSignature = err.outcome.txRef;
+                try {
+                  this.store.ackSubmission(orderId, err.outcome.txRef);
+                } catch {
+                  // Record may have been advanced by concurrent reconciliation.
+                }
+                if (onTxHash) onTxHash(err.outcome.txRef);
+              }
+              throw err;
+            }
             if (err instanceof SolanaOutcomeError) {
               lastOutcome = err.outcome;
               if (onOutcome) onOutcome(err.outcome);
@@ -403,6 +436,16 @@ export class SettlementService {
         },
         {
           classifier: (err) => {
+            // Stage-based lifecycle outcomes take highest precedence — they
+            // carry explicit retry intent from the action itself.
+            if (err instanceof TxLifecycleError) {
+              const cls = outcomeToFaultClass(err.outcome);
+              lastFaultClass = cls;
+              if (cls !== 'terminal') {
+                settlementAttemptsTotal.inc({ direction, failure_category: cls });
+              }
+              return cls;
+            }
             // Structured Solana outcomes take precedence over generic
             // classification: pending/expired are retryable, failed is
             // terminal.
@@ -466,6 +509,7 @@ export class SettlementService {
         attempts,
         lastFaultClass: attempts > 1 ? lastFaultClass : undefined,
         outcome: lastOutcome,
+        lifecycleOutcome: attempts > 1 ? lastLifecycleOutcome : undefined,
       };
     } catch (err) {
       // Classify the final error to label the failure metric.
@@ -474,6 +518,8 @@ export class SettlementService {
         failureCategory = err.faultClass;
       } else if (err instanceof CircuitOpenError) {
         failureCategory = 'transient';
+      } else if (err instanceof TxLifecycleError) {
+        failureCategory = outcomeToFaultClass(err.outcome);
       } else if (err instanceof SolanaOutcomeError) {
         failureCategory =
           err.outcome.status === 'failed'
@@ -493,8 +539,9 @@ export class SettlementService {
       // non-retryable classification).
       const current = this.store.get(orderId);
       const isRetryableOutcome =
-        lastOutcome !== undefined &&
-        (lastOutcome.status === 'pending' || lastOutcome.status === 'expired');
+        (lastOutcome !== undefined &&
+          (lastOutcome.status === 'pending' || lastOutcome.status === 'expired')) ||
+        (lastLifecycleOutcome !== undefined && isAmbiguous(lastLifecycleOutcome));
       if (current && !isTerminalState(current.state) && !isRetryableOutcome) {
         try {
           this.store.markFailed(
@@ -519,6 +566,7 @@ export class SettlementService {
         failureCategory,
         attempts,
         err,
+        lastLifecycleOutcome,
       );
     }
   }
@@ -660,16 +708,20 @@ export class SettlementService {
  * Thrown by `SettlementService.settle()` when a settlement permanently fails.
  *
  * Properties:
- *   orderId       — the order that failed
- *   faultCategory — classification of the failure (transient / terminal / etc.)
- *   attempts      — how many attempts were made before giving up
- *   cause         — the original underlying error
+ *   orderId          — the order that failed
+ *   faultCategory    — classification of the failure (transient / terminal / etc.)
+ *   attempts         — how many attempts were made before giving up
+ *   cause            — the original underlying error
+ *   lifecycleOutcome — structured lifecycle stage of the final failure, when
+ *                      the action threw a `TxLifecycleError`. Callers should
+ *                      prefer checking this over matching `cause.message` text.
  */
 export class SettlementError extends Error {
   readonly orderId: string;
   readonly faultCategory: FaultClass | 'unknown';
   readonly attempts: number;
   readonly cause: unknown;
+  readonly lifecycleOutcome?: TxLifecycleOutcome;
 
   constructor(
     orderId: string,
@@ -677,6 +729,7 @@ export class SettlementError extends Error {
     faultCategory: FaultClass | 'unknown',
     attempts: number,
     cause?: unknown,
+    lifecycleOutcome?: TxLifecycleOutcome,
   ) {
     super(`[settlement] orderId=${orderId}: ${message}`);
     this.name = 'SettlementError';
@@ -684,6 +737,7 @@ export class SettlementError extends Error {
     this.faultCategory = faultCategory;
     this.attempts = attempts;
     this.cause = cause;
+    this.lifecycleOutcome = lifecycleOutcome;
   }
 }
 

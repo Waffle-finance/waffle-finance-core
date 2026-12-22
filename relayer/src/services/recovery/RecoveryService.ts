@@ -24,6 +24,15 @@ import { RecoveryAttemptStore } from './RecoveryAttemptStore.js';
 import type { RecoveryAttemptRecord } from './RecoveryAttemptStore.js';
 import { hostname } from 'os';
 import { randomBytes } from 'crypto';
+import {
+  withStageBudget,
+  validateStageBudgets,
+  StageTimeoutError,
+  isPostBroadcastStage,
+  DEFAULT_STAGE_BUDGETS,
+  type StageBudgets,
+} from './RecoveryStageBudgets.js';
+import { recoveryStageTimeoutsTotal } from '../../metrics.js';
 
 const log = getLogger().child({ service: 'recovery' });
 
@@ -62,10 +71,24 @@ export interface RecoveryServiceOptions {
    * durable store is configured. Pass `null` to disable recording.
    */
   attemptStore?: RecoveryAttemptStore | null;
+  /**
+   * Per-stage wall-clock budgets (ms). Partial overrides are merged with
+   * `DEFAULT_STAGE_BUDGETS` and validated by `validateStageBudgets`. Any
+   * value below its minimum floor is clamped and a warning is logged at
+   * construction time.
+   *
+   * The `full_attempt` budget caps the entire `orchestrator.executeRecovery()`
+   * call. Post-broadcast timeouts (`broadcast`, `confirmation`, `full_attempt`)
+   * produce `ambiguous` outcomes; pre-broadcast timeouts produce `transient`.
+   *
+   * Defaults: state_lookup=10 s, fee_estimation=8 s, tx_preparation=5 s,
+   *           broadcast=15 s, confirmation=60 s, full_attempt=120 s.
+   */
+  stageBudgets?: Partial<StageBudgets>;
 }
 
 export class RecoveryService implements IRecoveryService, RecoverySafetyCheck {
-  private orchestrator: IRecoveryOrchestrator;
+  private readonly orchestrator: IRecoveryOrchestrator;
   /**
    * Optional durable store for recovery jobs. When set, every state change is
    * persisted and eligible unfinished jobs are restored on construction so a
@@ -81,6 +104,11 @@ export class RecoveryService implements IRecoveryService, RecoverySafetyCheck {
   private readonly leaseTtlMs: number;
   /** Append-only per-job attempt history (bounded + secret-free). */
   private readonly attemptStore: RecoveryAttemptStore | null;
+  /**
+   * Validated per-stage wall-clock budgets. Set at construction time from
+   * `opts.stageBudgets` merged with `DEFAULT_STAGE_BUDGETS`.
+   */
+  readonly stageBudgets: Readonly<StageBudgets>;
   private recoveryRequests: Map<string, RecoveryRequestRecord> = new Map();
   private monitoringInterval: NodeJS.Timeout | null = null;
   private stats: RecoveryStats = {
@@ -111,6 +139,14 @@ export class RecoveryService implements IRecoveryService, RecoverySafetyCheck {
       opts.attemptStore !== undefined
         ? opts.attemptStore
         : new RecoveryAttemptStore({ storageDir: jobStore?.getStorageDir() ?? null });
+
+    // Validate and merge stage budget overrides. Log warnings for any clamped values.
+    const { budgets, warnings } = validateStageBudgets(opts.stageBudgets ?? {});
+    this.stageBudgets = budgets;
+    for (const w of warnings) {
+      log.warn({ warning: w }, '[recovery] stage budget clamped to minimum floor');
+    }
+
     if (this.jobStore) {
       this.restorePendingJobs();
     }
@@ -392,12 +428,50 @@ export class RecoveryService implements IRecoveryService, RecoverySafetyCheck {
     this.logRequest(request, 'attempt_started');
     let result: RecoveryResult;
     try {
-      result = await this.orchestrator.executeRecovery(request.order, request.type);
-    } catch {
-      // Submission may have succeeded before throwing. Inspect chain state
-      // rather than automatically submitting a second refund.
-      result = { success: false, errorType: 'ambiguous', chain: request.chain,
-        timestamp: Date.now(), error: 'Recovery threw; inspect chain state before resubmission' };
+      // Wrap the entire orchestrator call in the full_attempt budget so a
+      // hung RPC call cannot hold the worker indefinitely.
+      result = await withStageBudget(
+        this.orchestrator.executeRecovery(request.order, request.type),
+        'full_attempt',
+        this.stageBudgets,
+      );
+    } catch (err) {
+      if (err instanceof StageTimeoutError) {
+        // A post-broadcast timeout means the transaction may be in-flight.
+        // Never treat this as a definitive failure — produce `ambiguous` so
+        // reconciliation can poll the tx ref before any new submission.
+        const outcome = isPostBroadcastStage(err.stage) ? 'ambiguous' : 'transient';
+        recoveryStageTimeoutsTotal.inc({ stage: err.stage, outcome });
+        log.warn(
+          {
+            orderId: request.orderId,
+            requestId: request.id,
+            stage: err.stage,
+            budgetMs: err.budgetMs,
+            outcome,
+            txRef: (err as StageTimeoutError & { txRef?: string }).txRef,
+          },
+          '[recovery] stage budget exceeded',
+        );
+        result = {
+          success: false,
+          errorType: outcome,
+          chain: request.chain,
+          timestamp: Date.now(),
+          error: err.message,
+          txHash: (err as StageTimeoutError & { txRef?: string }).txRef,
+        };
+      } else {
+        // The submission may have succeeded before throwing. Record it as
+        // ambiguous so the job history shows the attempt happened.
+        result = {
+          success: false,
+          errorType: 'ambiguous',
+          chain: request.chain,
+          timestamp: Date.now(),
+          error: 'Recovery threw; inspect chain state before resubmission',
+        };
+      }
     }
     request.updatedAt = Date.now();
     request.chain = result.chain;

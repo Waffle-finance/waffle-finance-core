@@ -149,6 +149,9 @@ temp/
 !.vscode/tasks.json
 !.vscode/launch.json
 
+# Session-scoped change summaries (not part of source history)
+CHANGES-*.md
+
 # Test snapshots
 **/__snapshots__/
 **/*.snap
