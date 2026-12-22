@@ -107,6 +107,15 @@ cypress/screenshots/
 .cursor/
 .soroban-cursor/
 
+# Relayer durable runtime stores (state — never commit; see
+# docs/DISK_PRESSURE_RUNBOOK.md before removing any of them on disk)
+.idempotency-store/
+.tx-state-store/
+.settlement-failures/
+.refund-ledger/
+.stellar-proof-ledger/
+event-history/
+
 # Kiro agent workspace (local tooling state)
 .kilo/
 

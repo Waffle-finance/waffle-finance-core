@@ -6,6 +6,8 @@ For a rollback-first, step-by-step procedure specific to redeploying the coordin
 
 For replacing the escrow (whose registry reference is immutable), including the values that change, how new order intake is gated while in-flight orders remain claimable or refundable on the old contract, the rollback point, and the dry-run validator, see [Escrow Replacement Migration](#escrow-replacement-migration).
 
+For disk-pressure response — the persistent paths used by the coordinator, relayer, resolver, and deployment containers, the per-service failure symptoms as free space runs out, and a remediation order that never deletes live orders, recovery jobs, or encryption keys — see [Disk Pressure Runbook](DISK_PRESSURE_RUNBOOK.md).
+
 ---
 
 ## Table of Contents

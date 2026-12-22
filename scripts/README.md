@@ -35,6 +35,41 @@ PowerShell script that runs the same release verification checks on Windows.
 .\scripts\verify-release-locally.ps1
 ```
 
+## Disk-Pressure Audit Script
+
+### `disk-pressure-audit.sh` (bash)
+
+Read-first inventory of every persistent path used by the coordinator, relayer, resolver, and deployment/ops containers, plus free-space, crash-leftover, and archive-age signals. It is the companion tool for [docs/DISK_PRESSURE_RUNBOOK.md](../docs/DISK_PRESSURE_RUNBOOK.md) (issue #1320).
+
+**Prerequisites:** bash, coreutils (`df`, `du`, `find`, `stat`, `cmp`).
+
+**Usage:**
+
+```bash
+# Report only — changes nothing.
+bash scripts/disk-pressure-audit.sh
+
+# Machine-readable report for dashboards/tickets.
+bash scripts/disk-pressure-audit.sh --json
+
+# Whitelisted safe actions only: remove store-directory crash-leftover `*.tmp`
+# files older than 24h, and move event-history archive batches older than 30
+# days into an archive directory (copied first across filesystems). Live
+# `*.json` records, SQLite files, cursors, secrets, and deployment artifacts
+# are never touched.
+bash scripts/disk-pressure-audit.sh --apply-safe \
+  --archive-dir /mnt/archive/wafflefinance/relayer-event-history
+```
+
+Exit codes: `0` healthy, `2` below the warning free-space threshold (default 20%), `3` below the critical threshold (default 10%). Thresholds are adjustable with `--warn-free-pct` / `--crit-free-pct`.
+
+**When to run:**
+- On any `HostDiskSpace*` alert firing (see `coordinator/ops/coordinator-alerts.yml`, group `host_disk_pressure`).
+- Before planned storage changes, to snapshot store sizes and record counts.
+- As step 1 and the final verification step of the disk-pressure runbook's response order.
+
+**Extending it:** any new action must stay inside the safe-cleanup boundary table in the runbook. Default mode must remain read-only.
+
 ## What These Scripts Do
 
 Both scripts perform the following verification steps:
