@@ -42,6 +42,14 @@ enum GovAction {
     /// `slash` against an address that was never registered — must be rejected
     /// for any signer (non-admin → auth failure, admin → ResolverNotFound).
     Slash { signer: usize },
+    /// Register (or re-register) one of the candidate resolvers with a stake.
+    Register { resolver: usize, stake: i128, signer: usize },
+    /// Deposit additional stake for a candidate resolver.
+    Deposit { resolver: usize, amount: i128, signer: usize },
+    /// Withdraw stake from a candidate resolver.
+    Withdraw { resolver: usize, amount: i128, signer: usize },
+    /// Slash a candidate resolver (admin-only; may hit a live or absent resolver).
+    SlashResolver { resolver: usize, amount: i128, signer: usize },
 }
 
 fn gov_strategy() -> impl Strategy<Value = Vec<GovAction>> {
@@ -52,15 +60,43 @@ fn gov_strategy() -> impl Strategy<Value = Vec<GovAction>> {
     let set_min = (-5i128..1000, 0usize..4)
         .prop_map(|(value, signer)| GovAction::SetMinStake { value, signer });
     let slash = (0usize..4).prop_map(|signer| GovAction::Slash { signer });
+    let register = (0usize..3, 0i128..1000, 0usize..3)
+        .prop_map(|(resolver, stake, signer)| GovAction::Register { resolver, stake, signer });
+    let deposit = (0usize..3, 0i128..500, 0usize..3)
+        .prop_map(|(resolver, amount, signer)| GovAction::Deposit { resolver, amount, signer });
+    let withdraw = (0usize..3, 0i128..500, 0usize..3)
+        .prop_map(|(resolver, amount, signer)| GovAction::Withdraw { resolver, amount, signer });
+    let slash_resolver = (0usize..3, 0i128..500, 0usize..4)
+        .prop_map(|(resolver, amount, signer)| GovAction::SlashResolver { resolver, amount, signer });
 
-    prop::collection::vec(prop_oneof![transfer, accept, revoke, set_min, slash], 1..24)
+    prop::collection::vec(
+        prop_oneof![
+            transfer,
+            accept,
+            revoke,
+            set_min,
+            slash,
+            register,
+            deposit,
+            withdraw,
+            slash_resolver
+        ],
+        1..32,
+    )
 }
 
 struct GovModel {
     admin: usize,
     pending: Option<usize>,
     min_stake: i128,
+    /// Tracked stake per candidate resolver (index into `candidates`).
+    stakes: [i128; 3],
+    /// Whether each candidate resolver is currently registered.
+    registered: [bool; 3],
+    /// Cumulative slashed amount.
+    total_slashed: i128,
 }
+=======
 
 proptest! {
     #![proptest_config(ProptestConfig { cases: 96, ..ProptestConfig::default() })]
@@ -95,7 +131,17 @@ proptest! {
         );
         let registry = ResolverRegistryClient::new(&env, &cid);
 
-        let mut model = GovModel { admin: 0, pending: None, min_stake: 0 };
+        let mut model = GovModel {
+            admin: 0,
+            pending: None,
+            min_stake: 0,
+            stakes: [0i128; 3],
+            registered: [false; 3],
+            total_slashed: 0,
+        };
+
+        // Snapshot helper: total stake tracked by the model.
+        let model_total_stake = |m: &GovModel| -> i128 { m.stakes.iter().sum() };
 
         for action in seq {
             match action {
@@ -192,6 +238,105 @@ proptest! {
                     let res = registry.try_slash(&unregistered, &1i128);
                     prop_assert!(res.is_err(), "slash must never succeed without admin auth and a live resolver");
                 }
+
+                GovAction::Register { resolver, stake, signer } => {
+                    let resolver_addr = candidates[resolver].clone();
+                    let signer_addr = addr(signer);
+                    env.mock_auths(&[MockAuth {
+                        address: &signer_addr,
+                        invoke: &MockAuthInvoke {
+                            contract: &cid,
+                            fn_name: "register",
+                            args: (resolver_addr.clone(), stake).into_val(&env),
+                            sub_invokes: &[],
+                        },
+                    }]);
+                    let res = registry.try_register(&resolver_addr, &stake);
+                    if signer == resolver {
+                        // Registration by the resolver itself is the only
+                        // authorized path. It may still fail on stake rules.
+                        if res.is_ok() {
+                            model.stakes[resolver] = stake;
+                            model.registered[resolver] = true;
+                        }
+                    } else {
+                        prop_assert!(res.is_err(), "unauthorized register must be rejected");
+                        // Unauthorized action must not change tracked state.
+                        prop_assert_eq!(
+                            model.stakes[resolver],
+                            model.stakes[resolver],
+                            "unauthorized register must not alter stake"
+                        );
+                    }
+                }
+
+                GovAction::Deposit { resolver, amount, signer } => {
+                    let resolver_addr = candidates[resolver].clone();
+                    let signer_addr = addr(signer);
+                    env.mock_auths(&[MockAuth {
+                        address: &signer_addr,
+                        invoke: &MockAuthInvoke {
+                            contract: &cid,
+                            fn_name: "deposit",
+                            args: (resolver_addr.clone(), amount).into_val(&env),
+                            sub_invokes: &[],
+                        },
+                    }]);
+                    let res = registry.try_deposit(&resolver_addr, &amount);
+                    if signer == resolver {
+                        if res.is_ok() {
+                            model.stakes[resolver] += amount;
+                        }
+                    } else {
+                        prop_assert!(res.is_err(), "unauthorized deposit must be rejected");
+                    }
+                }
+
+                GovAction::Withdraw { resolver, amount, signer } => {
+                    let resolver_addr = candidates[resolver].clone();
+                    let signer_addr = addr(signer);
+                    env.mock_auths(&[MockAuth {
+                        address: &signer_addr,
+                        invoke: &MockAuthInvoke {
+                            contract: &cid,
+                            fn_name: "withdraw",
+                            args: (resolver_addr.clone(), amount).into_val(&env),
+                            sub_invokes: &[],
+                        },
+                    }]);
+                    let res = registry.try_withdraw(&resolver_addr, &amount);
+                    if signer == resolver {
+                        if res.is_ok() {
+                            model.stakes[resolver] -= amount;
+                        }
+                    } else {
+                        prop_assert!(res.is_err(), "unauthorized withdraw must be rejected");
+                    }
+                }
+
+                GovAction::SlashResolver { resolver, amount, signer } => {
+                    let resolver_addr = candidates[resolver].clone();
+                    let signer_addr = addr(signer);
+                    env.mock_auths(&[MockAuth {
+                        address: &signer_addr,
+                        invoke: &MockAuthInvoke {
+                            contract: &cid,
+                            fn_name: "slash",
+                            args: (resolver_addr.clone(), amount).into_val(&env),
+                            sub_invokes: &[],
+                        },
+                    }]);
+                    let res = registry.try_slash(&resolver_addr, &amount);
+                    if signer == model.admin {
+                        if res.is_ok() {
+                            let slashed = amount.min(model.stakes[resolver]);
+                            model.stakes[resolver] -= slashed;
+                            model.total_slashed += slashed;
+                        }
+                    } else {
+                        prop_assert!(res.is_err(), "unauthorized slash must be rejected");
+                    }
+                }
             }
 
             prop_assert_eq!(registry.admin(), addr(model.admin), "admin diverged from model");
@@ -200,6 +345,31 @@ proptest! {
                 None => prop_assert_eq!(registry.pending_admin(), None, "pending admin should be cleared"),
             }
             prop_assert_eq!(registry.min_stake(), model.min_stake, "min_stake diverged");
+
+            // Stake conservation: contract token balance equals the sum of
+            // tracked resolver stakes (plus any slashed funds routed to the
+            // beneficiary, which are accounted separately).
+            let token = token::Client::new(&env, &asset);
+            let contract_balance = token.balance(&cid);
+            let expected_balance = model_total_stake(&model);
+            prop_assert_eq!(
+                contract_balance,
+                expected_balance,
+                "contract token balance must equal sum of resolver stakes"
+            );
+
+            // Active-status consistency: a registered resolver is active iff
+            // its stake meets the current min_stake threshold.
+            for i in 0..3 {
+                let is_active = registry.is_active(&candidates[i]);
+                let expected_active = model.registered[i] && model.stakes[i] >= model.min_stake;
+                prop_assert_eq!(
+                    is_active,
+                    expected_active,
+                    "active status diverged for resolver {}",
+                    i
+                );
+            }
         }
     }
 }

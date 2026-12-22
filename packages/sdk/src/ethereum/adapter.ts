@@ -10,6 +10,16 @@
  * viem simulation failures and wallet rejections are caught and re-thrown as
  * HTLCError instances with stable machine-readable codes. The original
  * low-level error is preserved in HTLCError.cause for debugging.
+ *
+ * Retryability contract (Ethereum)
+ * ────────────────────────────────
+ * - `rpc_timeout`, `nonce_conflict`  → retryable: true (request never landed)
+ * - `tx_unconfirmed`                 → requiresStatusLookup: true (ambiguous)
+ * - `wallet_rejected`, `wallet_unavailable`, `simulation_failed`,
+ *   `invalid_preimage`, `timelock_not_expired`, `order_not_found`,
+ *   `insufficient_allowance`, `resolver_not_authorised`,
+ *   `safety_deposit_too_small`       → terminal user errors (retryable: false)
+ * - `chain_error`                    → unknown; not assumed retry-safe
  */
 
 import type { Hex } from "viem";
@@ -19,6 +29,7 @@ import {
   type IHTLCClient,
   type HTLCCreateResult,
   type HTLCTxResult,
+  type HTLCStatusResult,
 } from "../htlc-client.js";
 
 // ── Error message heuristics ─────────────────────────────────────────────────
@@ -29,18 +40,73 @@ function classifyViemError(err: unknown): HTLCError {
   const msg = err instanceof Error ? err.message : String(err);
   const lc = msg.toLowerCase();
 
+  // ── submitted but unconfirmed ──────────────────────────────────────────────
+  // The transaction was broadcast but we never observed a receipt. The outcome
+  // is ambiguous, so callers must look up the status before retrying.
+  if (
+    lc.includes("timed out waiting for transaction") ||
+    lc.includes("transaction receipt") ||
+    lc.includes("waitfortransactionreceipt") ||
+    lc.includes("unconfirmed") ||
+    lc.includes("pending transaction")
+  ) {
+    return new HTLCError({
+      code: "tx_unconfirmed",
+      message: "Transaction was submitted but not confirmed — check status before retrying: " + msg,
+      retryable: false,
+      requiresStatusLookup: true,
+      cause: err,
+    });
+  }
+
+  // ── RPC timeout / transient transport failure ──────────────────────────────
+  // Safe to retry: the request never reached the chain (or was rejected by the
+  // node before broadcast).
+  if (
+    lc.includes("timeout") ||
+    lc.includes("timed out") ||
+    lc.includes("econnrefused") ||
+    lc.includes("econnreset") ||
+    lc.includes("network error") ||
+    lc.includes("fetch failed") ||
+    lc.includes("rate limit") ||
+    lc.includes("429")
+  ) {
+    return new HTLCError({
+      code: "rpc_timeout",
+      message: "RPC request failed or timed out: " + msg,
+      retryable: true,
+      cause: err,
+    });
+  }
+
   // ── wallet / signer ────────────────────────────────────────────────────────
+  // User rejection is a terminal user error: retrying will prompt again and
+  // cannot succeed without the user changing their decision.
   if (
     lc.includes("user rejected") ||
     lc.includes("rejected the request") ||
+    lc.includes("user denied") ||
+    lc.includes("denied transaction")
+  ) {
+    return new HTLCError({
+      code: "wallet_rejected",
+      message: "Wallet rejected the request: " + msg,
+      retryable: false,
+      cause: err,
+    });
+  }
+
+  if (
     lc.includes("wallet client") ||
     lc.includes("walletclient") ||
-    lc.includes("signer")
+    lc.includes("signer") ||
+    lc.includes("no accounts")
   ) {
     return new HTLCError({
       code: "wallet_unavailable",
-      message: "Wallet rejected or is unavailable: " + msg,
-      retryable: true,
+      message: "Wallet is unavailable: " + msg,
+      retryable: false,
       cause: err,
     });
   }
@@ -132,11 +198,21 @@ function classifyViemError(err: unknown): HTLCError {
     });
   }
 
+  // Nonce conflicts are transient and safe to retry with a fresh nonce.
+  if (lc.includes("nonce")) {
+    return new HTLCError({
+      code: "nonce_conflict",
+      message: "Nonce conflict — retry with a fresh nonce: " + msg,
+      retryable: true,
+      cause: err,
+    });
+  }
+
   return new HTLCError({
     code: "chain_error",
     message: "Ethereum chain error: " + msg,
-    // Timeouts / nonce conflicts / RPC errors are generally retryable
-    retryable: lc.includes("timeout") || lc.includes("nonce") || lc.includes("network"),
+    // Unknown failures are not assumed retry-safe.
+    retryable: false,
     cause: err,
   });
 }
@@ -200,6 +276,20 @@ export class EthereumHTLCAdapter
     try {
       const txHash = await this.client.refundOrder(BigInt(orderId));
       return { txId: txHash };
+    } catch (err) {
+      if (err instanceof HTLCError) throw err;
+      throw classifyViemError(err);
+    }
+  }
+
+  /**
+   * Fetch the on-chain status of an order.
+   *
+   * @param orderId  Decimal or hex string of the uint256 order id.
+   */
+  async getOrderStatus(orderId: string): Promise<HTLCStatusResult> {
+    try {
+      return await this.client.getOrderStatus(BigInt(orderId));
     } catch (err) {
       if (err instanceof HTLCError) throw err;
       throw classifyViemError(err);

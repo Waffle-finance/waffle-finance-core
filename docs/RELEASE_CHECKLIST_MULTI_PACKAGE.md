@@ -25,7 +25,7 @@ downstream package listed.
 
 | If you changed… | Directly affected | Transitively affected | What to verify |
 |---|---|---|---|
-| `packages/sdk` | `coordinator`, `relayer`, `resolver`, `frontend`, `e2e` | — | Build + test all five consumers; check SDK subpath exports haven't shrunk |
+| `packages/sdk` | `coordinator`, `relayer`, `resolver`, `frontend`, `e2e` | — | Build + test all five consumers; check SDK subpath exports haven't shrunk; release notes carry a taxonomy-classified §6 SDK section (`pnpm validate:sdk-release-notes`) |
 | `packages/config` | `coordinator`, `relayer`, `resolver`, `frontend`, `packages/sdk` | all of the above | All consumers still build cleanly against the new config schema |
 | `contracts/` (EVM) | `packages/sdk` (ABI bindings), `relayer` (ABI in index.ts), `e2e` | `frontend`, `coordinator` (via SDK) | Hardhat + Foundry compile; SDK ABI imports resolve; relayer ABI updated if signatures changed |
 | `soroban/` (Stellar contracts) | `packages/sdk` (TS bindings), `resolver` (Soroban settle path), `e2e` | `frontend`, `coordinator` | Regenerate TS bindings (TD-020); build SDK; `cargo test` in `soroban/` |
@@ -50,12 +50,22 @@ pnpm --filter @wafflefinance/sdk build
 pnpm --filter @wafflefinance/sdk test
 # Verify subpath exports haven't shrunk:
 pnpm validate:manifests
+# Release-prep gates for SDK consumer impact:
+pnpm validate:release-notes
+pnpm validate:sdk-release-notes
 ```
 
 - [ ] Build succeeds, all subpath export files present in `dist/`
 - [ ] Test suite green
 - [ ] `pnpm validate:manifests` passes
 - [ ] Bundle size checked (`pnpm --filter @wafflefinance/sdk build:analyze`) — warn if > 10 MB
+- [ ] Every SDK change carries a release-note entry classified per the
+  taxonomy (`additive` / `behavior-changing` / `breaking` / `internal`) with
+  migration guidance and runtime compatibility —
+  [packages/sdk/RELEASE_NOTE_ENTRY_TEMPLATE.md](../packages/sdk/RELEASE_NOTE_ENTRY_TEMPLATE.md)
+- [ ] `pnpm validate:sdk-release-notes` passes: a release whose changeset
+  touched `packages/sdk` source cannot omit the §6 SDK changes summary in
+  the pending `releases/vX.Y.Z.md`
 
 **SDK change impact on consumers:** after changing the SDK, run a build for
 every consuming package before considering the SDK release ready:
@@ -184,11 +194,16 @@ pnpm --filter @wafflefinance/frontend lint
 
 ```bash
 pnpm --filter @wafflefinance/e2e test
+# Deterministic permissionless-recovery exercise (no services, no RPC):
+pnpm test:recovery
 # or from root:
 pnpm test:e2e
 ```
 
 - [ ] Cross-package E2E suite green against a locally running stack
+- [ ] Recovery exercise green: failed destination leg → permissionless
+  source refund to the terminal `Refunded` state without coordinator
+  authority ([e2e/RECOVERY_EXERCISE.md](../e2e/RECOVERY_EXERCISE.md))
 - [ ] If Solana devnet tests are enabled (`RUN_DEVNET_E2E=true`): devnet round-trip passes
 
 ---

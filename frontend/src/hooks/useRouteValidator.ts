@@ -40,6 +40,7 @@ import {
   isLiveDirection,
   type LiveRouteDirection,
 } from '@wafflefinance/sdk/routes';
+import { resolveAssetStrict } from '@wafflefinance/sdk/assets';
 import { isTestnet } from '../config/networks';
 import {
   validateAmount,
@@ -281,9 +282,22 @@ export function useRouteValidator({
     }
 
     // ── Layer 4: Asset pair ────────────────────────────────────────────────────
-    const assetResult = validateAssetPair(fromTokenSymbol, toTokenSymbol);
-    if (!assetResult.isValid) {
-      errs.push({ code: 'asset_pair_unsupported', message: assetResult.message, field: 'route' });
+    // Strict resolution: an unsupported token must never silently fall back to
+    // a native asset during order construction.
+    const fromAsset = resolveAssetStrict(fromTokenSymbol);
+    const toAsset = resolveAssetStrict(toTokenSymbol);
+    if (!fromAsset.ok || !toAsset.ok) {
+      const unsupported = !fromAsset.ok ? fromTokenSymbol : toTokenSymbol;
+      errs.push({
+        code: 'asset_pair_unsupported',
+        message: `Unsupported asset "${unsupported}". Please select a supported token.`,
+        field: 'route',
+      });
+    } else {
+      const assetResult = validateAssetPair(fromTokenSymbol, toTokenSymbol);
+      if (!assetResult.isValid) {
+        errs.push({ code: 'asset_pair_unsupported', message: assetResult.message, field: 'route' });
+      }
     }
 
     // ── Layer 5–7: Amount ──────────────────────────────────────────────────────

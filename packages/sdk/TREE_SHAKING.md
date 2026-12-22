@@ -124,6 +124,30 @@ colocated `.d.ts`. It replaces a hardcoded list of eight filenames that had
 drifted out of sync with `package.json` — it could not have caught a dangling
 entry, which is the failure mode that only appears after publish.
 
+## Export-map verification
+
+The export map is verified from the **built artifact**, not from source, by
+package-level tests that run against `dist/` in a clean Node process:
+
+- **Every declared subpath resolves.** The test enumerates the keys of
+  `package.json#exports` and imports each one from the built package in a fresh
+  Node process, so a subpath that only works because of a stale build, a
+  leftover file, or a source-level alias fails the suite.
+- **Internal deep imports are rejected.** Representative undocumented paths
+  (e.g. `@wafflefinance/sdk/dist/...`, `@wafflefinance/sdk/shared-utils/...`)
+  are asserted to fail resolution, so an export-map change cannot accidentally
+  expose internal implementation modules.
+- **Size analysis stays available.** `analyze:cost` and `analyze:cost:bundle`
+  remain runnable alongside the tests, so the numbers in this document can be
+  re-measured at any time.
+
+Run them with:
+
+```bash
+pnpm build                 # tests import the built artifact
+pnpm test                  # includes the export-map verification suite
+```
+
 ## For bundler users
 
 Modern bundlers will automatically:

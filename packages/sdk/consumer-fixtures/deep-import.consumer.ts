@@ -1,12 +1,12 @@
 /**
  * Deep-import failure fixture.
  *
- * This file intentionally imports from an internal SDK path that is NOT
- * listed in package.json#exports.  It must FAIL to type-check.
+ * This file intentionally imports from internal SDK paths that are NOT
+ * listed in package.json#exports.  Each import must FAIL to type-check.
  *
  * HOW TO RUN
  * ----------
- * The check scripts expect this file to produce a type error:
+ * The check scripts expect this file to produce type errors:
  *
  *   pnpm --filter @wafflefinance/sdk exec tsc --noEmit -p tsconfig.consumer-dist.json 2>&1 \
  *     | grep deep-import.consumer.ts
@@ -22,5 +22,14 @@
 // @ts-expect-error — this internal path is not in package.json#exports and
 // must not be importable by consumers.
 import { openDatabase } from "@wafflefinance/sdk/persistence/db";
+
+// @ts-expect-error — internal implementation module, not a declared subpath.
+import { createClient } from "@wafflefinance/sdk/dist/internal/client";
+
+// @ts-expect-error — internal source module, not a declared subpath.
+import { resolveConfig } from "@wafflefinance/sdk/src/config";
+
+// @ts-expect-error — internal build artifact, not a declared subpath.
+import { version } from "@wafflefinance/sdk/dist/index";
 
 export {};

@@ -12,10 +12,14 @@
  * Usage: node scripts/prepare-release.mjs [patch|minor|major]
  */
 
-import { readFileSync, writeFileSync } from 'fs';
+import { readFileSync, writeFileSync, existsSync as fsExistsRaw } from 'fs';
 import { execSync } from 'child_process';
 import { fileURLToPath } from 'url';
 import { dirname, join } from 'path';
+
+function fsExists(relPath) {
+  return fsExistsRaw(join(rootDir, relPath));
+}
 
 const __filename = fileURLToPath(import.meta.url);
 const __dirname = dirname(__filename);
@@ -132,11 +136,36 @@ function buildPackages() {
 
 function generateProvenance() {
   console.log('\n🧾 Generating release provenance manifest...');
+  if (!fsExists('scripts/generate-provenance.mjs')) {
+    console.warn('  ⚠️  scripts/generate-provenance.mjs is not present — skipping provenance generation.');
+    console.warn('      Track this gap before publishing (see docs/RELEASE_CONTRACT.md).');
+    return;
+  }
   try {
     exec('node scripts/generate-provenance.mjs');
     console.log('✅ Provenance manifest generated\n');
   } catch (err) {
     console.error('\n❌ Provenance manifest generation failed');
+    process.exit(1);
+  }
+}
+
+/**
+ * SDK release-notes gate: a release whose changeset touches packages/sdk
+ * source cannot omit the required §6 SDK changes summary. Runs BEFORE tests
+ * and builds so the release engineer gets the fastest possible failure with
+ * the exact remediation (taxonomy, migration guidance, runtime
+ * compatibility — see docs/RELEASE_NOTES_PROCESS.md §6).
+ */
+function checkSdkReleaseNotes(newVersion) {
+  console.log('\nSDK release-note coverage gate...');
+  try {
+    exec(`node scripts/check-sdk-release-notes.mjs --version v${newVersion}`);
+    console.log('✅ SDK release-note coverage satisfied\n');
+  } catch (err) {
+    console.error('\n❌ SDK changes are not covered by the pending release notes');
+    console.error('    Create releases/v' + newVersion + '.md §6 "SDK changes" per');
+    console.error('    packages/sdk/RELEASE_NOTE_ENTRY_TEMPLATE.md, then re-run.');
     process.exit(1);
   }
 }
@@ -163,21 +192,31 @@ function main() {
   
   // Step 2: Bump version
   const newVersion = bumpVersion(type);
+
+  // Step 3: SDK release-notes gate — a release containing SDK changes cannot
+  // omit the required change summary (behavior, entry-points, migration
+  // guidance, runtime compatibility). Fails fast before any test/build time
+  // is spent.
+  checkSdkReleaseNotes(newVersion);
   
-  // Step 3: Run tests
+  // Step 4: Run tests
   runTests();
   
-  // Step 4: Build packages
+  // Step 5: Build packages
   buildPackages();
   
-  // Step 5: Generate provenance manifest (after production builds)
+  // Step 6: Generate provenance manifest (after production builds)
   generateProvenance();
   
-  // Step 6: Validate release
+  // Step 7: Validate release
   validateRelease();
   
   console.log('✨ Release preparation complete!');
   console.log(`\n📝 Next steps:`);
+  console.log(`  0. Confirm releases/v${newVersion}.md exists and passes:`);
+  console.log(`     node scripts/check-release-notes.mjs releases/v${newVersion}.md`);
+  console.log(`     node scripts/check-sdk-release-notes.mjs --version v${newVersion}`);
+  console.log(`     pnpm validate:release-checks`);
   console.log(`  1. Review changes with: git diff`);
   console.log(`  2. Commit: git commit -am "chore: release v${newVersion}"`);
   console.log(`  3. Tag: git tag -a v${newVersion} -m "Release v${newVersion}"`);

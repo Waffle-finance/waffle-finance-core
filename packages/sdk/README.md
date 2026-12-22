@@ -18,7 +18,11 @@ listed here or re-exported from `src/index.ts` / a documented subpath, treat
 it as an implementation detail that may change without notice.
 
 Changes to this package must record a release note entry — see
-[RELEASE_NOTE_ENTRY_TEMPLATE.md](./RELEASE_NOTE_ENTRY_TEMPLATE.md).
+[RELEASE_NOTE_ENTRY_TEMPLATE.md](./RELEASE_NOTE_ENTRY_TEMPLATE.md), which
+defines the change taxonomy (`additive` / `behavior-changing` / `breaking` /
+`internal`), the required behavior/migration/runtime-compatibility fields,
+and one worked example per class. Release preparation enforces the section
+with `pnpm validate:sdk-release-notes`.
 
 ## Installation
 
@@ -292,7 +296,65 @@ documentation: [Soroban HTLC IDL Reference](../../soroban/docs/HTLC_IDL.md).
 It covers account layouts, data types (`OrderStatus`, `Order`), and entrypoint
 parameters needed for SDK development.
 
-## Examples
+## Runtime compatibility
+
+The table below records which SDK entry points are tested in each runtime
+environment.  "Tested" means a consumer fixture exists under
+`test/consumer-compat/` and runs in CI.  "Experimental" means the import
+resolves and the types are correct, but no CI fixture exercises it in that
+environment today.  "Not supported" means the entry point has a hard runtime
+dependency that the environment cannot satisfy.
+
+> This table is generated from `package.json#exports` and the fixtures under
+> `test/consumer-compat/`.  Update `test/consumer-compat/` and re-run
+> `npm run typecheck:consumers` whenever an entry point or dependency changes.
+
+| Entry point | Browser (bundler) | Node ESM | Ethereum env | Soroban env | Solana env |
+|---|:---:|:---:|:---:|:---:|:---:|
+| `@wafflefinance/sdk` (barrel) | Tested | Tested | — | — | — |
+| `@wafflefinance/sdk/types` | Tested | Tested | — | — | — |
+| `@wafflefinance/sdk/htlc-client` | Tested | Tested | — | — | — |
+| `@wafflefinance/sdk/secrets` | Tested¹ | Tested¹ | — | — | — |
+| `@wafflefinance/sdk/state-machine` | Tested | Tested | — | — | — |
+| `@wafflefinance/sdk/assets` | Tested | Tested | — | — | — |
+| `@wafflefinance/sdk/routes` | Tested | Tested | — | — | — |
+| `@wafflefinance/sdk/routes/fee-policy` | Tested | Tested | — | — | — |
+| `@wafflefinance/sdk/coordinator` | Tested | Tested | — | — | — |
+| `@wafflefinance/sdk/config-validation` | Tested | Tested | — | — | — |
+| `@wafflefinance/sdk/approval` | Tested | Tested | — | — | — |
+| `@wafflefinance/sdk/ethereum` | Tested | Tested | Tested | — | — |
+| `@wafflefinance/sdk/ethereum/adapter` | Tested | Tested | Tested | — | — |
+| `@wafflefinance/sdk/soroban` | Not supported² | Tested | — | Tested | — |
+| `@wafflefinance/sdk/soroban/adapter` | Not supported² | Tested | — | Tested | — |
+| `@wafflefinance/sdk/soroban/orchestrator` | Not supported² | Tested | — | Tested | — |
+| `@wafflefinance/sdk/solana` | Experimental³ | Tested | — | — | Tested |
+| `@wafflefinance/sdk/solana/adapter` | Experimental³ | Tested | — | — | Tested |
+| `@wafflefinance/sdk/solana/rpc-provider` | Experimental³ | Tested | — | — | Tested |
+| `@wafflefinance/sdk/solana/account-validation` | Experimental³ | Tested | — | — | Tested |
+| `@wafflefinance/sdk/solana/idl` | Tested | Tested | — | — | — |
+| `@wafflefinance/sdk/solana/wallet` | Tested | Not supported⁴ | — | — | — |
+| `@wafflefinance/sdk/internal/fixtures` | — | Tested | — | — | — |
+
+**Notes**
+
+¹ `./secrets` pulls in **viem** (the SDK's only source of `keccak256`).  In a
+browser bundle this is tree-shaken fine; in a Node script without viem
+installed the import will fail.  See `KNOWN_COUPLINGS` in
+`scripts/verify-subpath-isolation.mjs`.
+
+² `stellar-sdk` uses Node built-ins (`crypto`, `http`) that are not available
+in a standard browser bundle without polyfills.  Use it in Node services and
+Soroban-aware browser builds with explicit polyfill configuration only.
+
+³ `@solana/web3.js` v1 has browser support but bundles `ws` and `node-fetch`
+which require polyfills in Webpack/Vite without special configuration.  Test
+your bundler config before shipping Solana entry points to browsers.
+
+⁴ `./solana/wallet` exports Phantom provider helpers that are browser-only
+(they access `window.phantom`).  Importing in Node will not error at import
+time but the runtime functions will return `null` or throw.
+
+
 
 Runnable, tested examples live under [`examples/`](./examples):
 
@@ -304,6 +366,13 @@ Runnable, tested examples live under [`examples/`](./examples):
 - [`asset-resolution.ts`](./examples/asset-resolution.ts) — resolving the
   destination asset for each live direction, and detecting directions that
   aren't coordinator-supported yet.
+- [`recovery-decision.ts`](./examples/recovery-decision.ts) — inspecting an
+  order via the coordinator and deciding whether to claim, wait, or refund,
+  without submitting any transaction automatically. Uses a `MockRecoveryClient`
+  so it runs without production credentials or a live RPC. See the
+  [important limitation note](./examples/recovery-decision.ts) in that file:
+  the decision is based on coordinator state only and must be verified on-chain
+  before signing.
 
 These are exercised by [`test/examples.test.ts`](./test/examples.test.ts) and
 type-checked by `npm run typecheck` (see below), so a renamed or removed
