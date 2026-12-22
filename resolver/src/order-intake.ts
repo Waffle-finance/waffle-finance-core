@@ -17,15 +17,37 @@ import type { ResolverWorkLimiter, WorkOutcome } from "./work-limiter.js";
 import type { Eligibility, OrderEligibilityGate, RecoveryAction } from "./order-eligibility.js";
 import type { ResolverKeyRing, ResolverSigner } from "./key-rotation.js";
 import type { ResolverWritePolicy } from "./write-policy.js";
+import { candidateDecisionsTotal } from "./metrics.js";
 
 export type IntakeResult =
   | { status: "processed" }
   | { status: "skipped"; reason: string }
+  | { status: "deferred"; reason: "state_unavailable" }
   | { status: "safe_mode"; reason: string; observed: ObservedCandidate }
   | { status: "dry_run"; planned: PlannedAction }
   | Exclude<WorkOutcome<unknown>, { status: "completed" }>;
 
-export type IntakeHandler = (signer: ResolverSigner | undefined) => Promise<void> | void;
+export type FinalEligibilityReason =
+  | "order_changed"
+  | "unsupported_route"
+  | "insufficient_timelock"
+  | "state_unavailable";
+
+export type FinalEligibilityResult =
+  | { eligible: true }
+  | { eligible: false; reason: FinalEligibilityReason };
+
+/**
+ * Prepared work must not sign or broadcast. No signer is available during
+ * preparation or final validation. The final check runs immediately before
+ * execute(), which is the only stage permitted to sign or submit a transaction.
+ */
+export interface PreparedResolverAction {
+  validateBeforeSubmit: () => Promise<FinalEligibilityResult>;
+  execute: (signer: ResolverSigner | undefined) => Promise<void> | void;
+}
+
+export type IntakeHandler = () => Promise<PreparedResolverAction> | PreparedResolverAction;
 
 /** What the resolver observed about a candidate order without acting on it. */
 export interface ObservedCandidate {
@@ -62,6 +84,7 @@ export interface ResolverOrderIntakeOptions {
 type Inner =
   | { status: "processed" }
   | { status: "skipped"; reason: string }
+  | { status: "deferred"; reason: "state_unavailable" }
   | { status: "safe_mode"; reason: string; observed: ObservedCandidate }
   | { status: "dry_run"; planned: PlannedAction };
 
@@ -87,33 +110,48 @@ export class ResolverOrderIntake {
 
   /** A new order was observed: take it only if the resolver is eligible. */
   async onOrderCreated(chain: string, orderId: string, handler: IntakeHandler): Promise<IntakeResult> {
-    return this.unwrap(
-      await this.limiter.run({ chain, action: "order_created", orderId }, async (): Promise<Inner> => {
-        const decision = this.gate.accept(chain, orderId);
-        if (!decision.eligible) return skipped(decision);
+    const key = { chain, action: "order_created", orderId };
+    try {
+      return this.unwrap(
+        await this.limiter.run(key, async (): Promise<Inner> => {
+          const decision = this.gate.accept(chain, orderId);
+          if (!decision.eligible) return skipped(decision);
 
-        const gate = this.writePolicy.check("order_created", { chain, orderId });
-        if (gate.action === "deny") {
-          return this.observeOnly(chain, orderId, "order_created", decision, gate.reason);
-        }
-        if (gate.action === "simulate") {
-          return this.simulate(chain, orderId, "order_created", decision);
-        }
+          const gate = this.writePolicy.check("order_created", { chain, orderId });
+          if (gate.action === "deny") {
+            return this.observeOnly(chain, orderId, "order_created", decision, gate.reason);
+          }
+          if (gate.action === "simulate") {
+            return this.simulate(chain, orderId, "order_created", decision);
+          }
 
-        const ring = this.keyRings.get(chain);
-        try {
-          const signer = ring?.signerForNewOrder(orderId);
-          await handler(signer);
-        } catch (err) {
-          // The order was never taken on: drop the acceptance and key binding
-          // so a retry starts from scratch instead of inheriting stale state.
-          this.gate.complete(chain, orderId);
-          ring?.releaseOrder(orderId);
-          throw err;
-        }
-        return { status: "processed" };
-      }, REMEMBER_PROCESSED)
-    );
+          const ring = this.keyRings.get(chain);
+          try {
+            const prepared = await handler();
+            const finalDecision = await prepared.validateBeforeSubmit();
+            if (!finalDecision.eligible) {
+              this.gate.complete(chain, orderId);
+              ring?.releaseOrder(orderId);
+              if (finalDecision.reason === "state_unavailable") {
+                return { status: "deferred", reason: "state_unavailable" };
+              }
+              return { status: "skipped", reason: finalDecision.reason };
+            }
+            const signer = ring?.signerForNewOrder(orderId);
+            await prepared.execute(signer);
+          } catch (err) {
+            this.gate.complete(chain, orderId);
+            ring?.releaseOrder(orderId);
+            throw err;
+          }
+          return { status: "processed" };
+        }, REMEMBER_PROCESSED),
+        key
+      );
+    } catch (err) {
+      this.recordDecision(key, "rejected", "handler_error");
+      throw err;
+    }
   }
 
   /**
@@ -127,27 +165,46 @@ export class ResolverOrderIntake {
     action: RecoveryAction,
     handler: IntakeHandler
   ): Promise<IntakeResult> {
-    return this.unwrap(
-      await this.limiter.run({ chain, action, orderId }, async (): Promise<Inner> => {
-        const decision = this.gate.checkRecovery(chain, orderId, action);
-        if (!decision.eligible) return skipped(decision);
+    const key = { chain, action, orderId };
+    try {
+      return this.unwrap(
+        await this.limiter.run(key, async (): Promise<Inner> => {
+          const decision = this.gate.checkRecovery(chain, orderId, action);
+          if (!decision.eligible) return skipped(decision);
 
-        const gate = this.writePolicy.check(action, { chain, orderId });
-        if (gate.action === "deny") {
-          return this.observeOnly(chain, orderId, action, decision, gate.reason);
-        }
-        if (gate.action === "simulate") {
-          return this.simulate(chain, orderId, action, decision);
-        }
+          const gate = this.writePolicy.check(action, { chain, orderId });
+          if (gate.action === "deny") {
+            return this.observeOnly(chain, orderId, action, decision, gate.reason);
+          }
+          if (gate.action === "simulate") {
+            return this.simulate(chain, orderId, action, decision);
+          }
 
-        const ring = this.keyRings.get(chain);
-        const signer = ring?.signerForOrder(orderId, action);
-        await handler(signer);
-        this.gate.complete(chain, orderId);
-        ring?.releaseOrder(orderId);
-        return { status: "processed" };
-      }, REMEMBER_PROCESSED)
-    );
+          const ring = this.keyRings.get(chain);
+          const prepared = await handler();
+          const finalDecision = await prepared.validateBeforeSubmit();
+          if (!finalDecision.eligible) {
+            if (finalDecision.reason === "order_changed") {
+              this.gate.complete(chain, orderId);
+              ring?.releaseOrder(orderId);
+            }
+            if (finalDecision.reason === "state_unavailable") {
+              return { status: "deferred", reason: "state_unavailable" };
+            }
+            return { status: "skipped", reason: finalDecision.reason };
+          }
+          const signer = ring?.signerForOrder(orderId, action);
+          await prepared.execute(signer);
+          this.gate.complete(chain, orderId);
+          ring?.releaseOrder(orderId);
+          return { status: "processed" };
+        }, REMEMBER_PROCESSED),
+        key
+      );
+    } catch (err) {
+      this.recordDecision(key, "rejected", "handler_error");
+      throw err;
+    }
   }
 
   /**
@@ -214,10 +271,44 @@ export class ResolverOrderIntake {
     return { status: "dry_run", planned };
   }
 
-  private unwrap(outcome: WorkOutcome<Inner>): IntakeResult {
-    if (outcome.status === "completed") return outcome.value;
+  private unwrap(
+    outcome: WorkOutcome<Inner>,
+    key: { chain: string; action: string; orderId: string }
+  ): IntakeResult {
+    if (outcome.status === "completed") {
+      const value = outcome.value;
+      if (value.status === "processed") {
+        this.recordDecision(key, "accepted", "eligible");
+      } else if (value.status === "skipped") {
+        this.recordDecision(key, "rejected", value.reason);
+      } else if (value.status === "deferred") {
+        this.recordDecision(key, "deferred", value.reason);
+      } else if (value.status === "safe_mode") {
+        this.recordDecision(key, "deferred", "safe_mode");
+      } else if (value.status === "dry_run") {
+        this.recordDecision(key, "deferred", "dry_run");
+      }
+      return value;
+    }
     this.log.debug({ outcome }, "order work not executed");
     return outcome;
+  }
+
+  private recordDecision(
+    key: { chain: string; action: string; orderId: string },
+    outcome: "accepted" | "deferred" | "rejected",
+    reason: string
+  ): void {
+    candidateDecisionsTotal.inc({
+      chain: key.chain,
+      action: key.action,
+      outcome,
+      reason,
+    });
+    this.log.info(
+      { chain: key.chain, action: key.action, orderId: key.orderId, outcome, reason },
+      "resolver candidate decision"
+    );
   }
 }
 

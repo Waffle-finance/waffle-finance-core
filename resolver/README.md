@@ -42,6 +42,10 @@ described below for whichever chain(s) are configured.
 | `RESOLVER_KEY_OVERLAP_MS` | Minimum time the previous key keeps serving its in-flight orders after a rotation (default `86400000`, 24 h). |
 | `RESOLVER_MAX_CONCURRENT_PER_CHAIN` | Event handlers allowed to run at once per chain (default `4`). |
 | `RESOLVER_MAX_QUEUED_PER_CHAIN` | Handlers allowed to wait for a slot per chain before new work is rejected (default `256`). |
+| `RESOLVER_RPC_READ_CONCURRENT` | Concurrent RPC reads/simulations per chain (default `8`). |
+| `RESOLVER_RPC_WRITE_CONCURRENT` | Concurrent RPC writes per chain (default `2`); independent of read capacity. |
+| `RESOLVER_RPC_QUEUE_LIMIT` | Maximum queued RPC calls per chain and category (default `64`). |
+| `RESOLVER_RPC_QUEUE_TIMEOUT_MS` | Maximum time an RPC call waits for a slot (default `30000`); expiry returns an explicit error. |
 | `RESOLVER_MAX_ATTEMPTS_PER_ORDER` | Handler runs allowed per order and action within the attempt window (default `5`). |
 | `RESOLVER_ORDER_ATTEMPT_WINDOW_MS` | Sliding window for the per-order attempt budget (default `60000`). |
 | `RESOLVER_DEDUP_TTL_MS` | How long a successfully handled event absorbs identical replays (default `30000`). |
@@ -50,6 +54,18 @@ A resolver without a signing key/secret for a chain runs **observe-only** on
 that chain: it still watches events and exposes metrics, but never attempts a
 claim/refund there, and the status monitor described below skips it (there is
 no on-chain identity to check).
+
+## Startup contract readiness
+
+Before listeners attach, the resolver validates RPC network identity and,
+when configured, checks that EVM contract addresses have deployed code and
+contain the selectors for the documented HTLC or registry surface. Contract
+bytecode/selector checks are evidence of interface compatibility, not a full
+implementation or semantic verification. Soroban startup verifies that a
+configured HTLC contract instance exists; export/contract-spec verification
+is intentionally deferred until the resolver's startup RPC path can reliably
+read and decode Soroban contract specifications. Address reachability alone
+does not make a resolver ready.
 
 ## Graceful shutdown and draining
 
@@ -103,6 +119,17 @@ Rejected, deduplicated and deferred work is counted in
 `resolver_work_rejected_total`, `resolver_work_deduplicated_total` and
 `resolver_work_deferred_total`. Current load is in `resolver_work_in_flight` and
 `resolver_work_queue_depth`.
+
+RPC calls use a separate limiter per chain and operation category: reads and
+simulations share the read pool, while writes use an independent pool. Defaults
+allow eight concurrent reads and two writes per chain. The queue is bounded per
+chain/category and queued calls expire after `RESOLVER_RPC_QUEUE_TIMEOUT_MS`;
+`AbortSignal` can cancel a call before it starts. Queue depth, active RPCs, and
+queue wait duration are exposed as `resolver_rpc_queue_depth`,
+`resolver_rpc_in_flight`, and `resolver_rpc_queue_wait_seconds`. Safety-critical
+refund writes should be queued with the limiter's `priority` option so they
+move ahead of ordinary writes; the separate write pool ensures reads cannot
+block them.
 
 ## Local development keys (test identities only)
 
@@ -247,3 +274,19 @@ Decisions are counted in
 Integration tests that cover each row are in
 `test/registry-eligibility.integration.test.ts`, and the fixtures are in
 `test/fixtures/registry.ts`.
+
+### Final order check before execution
+
+`ResolverOrderIntake` handlers return a prepared action with separate
+`validateBeforeSubmit()` and `execute()` phases. No signer is available during
+preparation or final validation. The final validation runs after preparation
+and immediately before execution; it must re-read current order state, verify
+route support, and apply the route's protocol-defined remaining-timelock margin.
+A state RPC failure returns `state_unavailable`, which defers work without
+executing. Changed orders, unsupported routes, and inadequate timelock margins
+are skipped with distinct reasons.
+
+The current `run` command only observes/logs events and therefore uses an
+observer-only check. Any future transaction-submitting handler must implement
+the real route-aware validation in its prepared action; the resolver currently
+has no HTLC transaction-submission path.

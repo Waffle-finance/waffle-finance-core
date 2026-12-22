@@ -25,6 +25,25 @@ describe("resolver metrics", () => {
     expect(metrics).toContain("resolver_operation_duration_seconds");
     expect(metrics).toContain("resolver_operation_failures_total");
     expect(metrics).toContain("resolver_active_operations");
+    expect(metrics).toContain("resolver_candidate_decisions_total");
+    expect(metrics).toContain("resolver_rpc_in_flight");
+    expect(metrics).toContain("resolver_rpc_queue_depth");
+    expect(metrics).toContain("resolver_rpc_queue_wait_seconds");
+  });
+
+  it("records bounded candidate outcomes without order identifiers", async () => {
+    const { candidateDecisionsTotal } = await import("../src/metrics.js");
+    candidateDecisionsTotal.inc({
+      chain: "ethereum",
+      action: "order_created",
+      outcome: "rejected",
+      reason: "not_active",
+    });
+    const metrics = await registry.metrics();
+    expect(metrics).toContain(
+      'resolver_candidate_decisions_total{chain="ethereum",action="order_created",outcome="rejected",reason="not_active"} 1'
+    );
+    expect(metrics).not.toMatch(/resolver_candidate_decisions_total\{[^}]*order_id=/);
   });
 
   it("increments events_total counter", async () => {
