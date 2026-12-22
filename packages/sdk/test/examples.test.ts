@@ -20,6 +20,12 @@ import {
   TEST_VECTOR_PREIMAGE,
 } from "../examples/secrets-walkthrough.js";
 import {
+  decideRecoveryAction,
+  describeRecoveryAction,
+  possibleNextStatuses,
+  MockRecoveryClient,
+} from "../examples/recovery-decision.js";
+import {
   CoordinatorApiError,
   CoordinatorNetworkError,
   CoordinatorParseError,
@@ -28,6 +34,7 @@ import {
 } from "../src/coordinator/index.js";
 import { HTLCError } from "../src/htlc-client.js";
 import { UnsupportedAssetError } from "../src/assets/index.js";
+import type { Order } from "../src/types/index.js";
 import type { HistoryRecord } from "../src/coordinator/history-client.js";
 
 const ETH_ADDR = "0x1111111111111111111111111111111111111111";
@@ -70,6 +77,39 @@ function makeOrder(overrides: Partial<CoordinatorOrder> = {}): CoordinatorOrder 
   };
 }
 
+/** Build a minimal SDK Order for recovery-decision tests. */
+function makeSdkOrder(overrides: Partial<Order> = {}): Order {
+  return {
+    publicId: ORDER_ID,
+    direction: "eth_to_xlm",
+    status: "src_locked",
+    hashlock: HASHLOCK as `0x${string}`,
+    src: {
+      chain: "ethereum",
+      address: ETH_ADDR,
+      asset: "native",
+      amount: "1000000000000000000",
+      safetyDeposit: "1000000000000000",
+      orderId: "42",
+      lockTx: "0xdeadbeef",
+      timelock: 1_700_010_000,
+    },
+    dst: {
+      chain: "stellar",
+      address: XLM_ADDR,
+      asset: "native",
+      amount: "100000000",
+      orderId: null,
+      lockTx: null,
+      timelock: null,
+    },
+    preimage: null,
+    ...overrides,
+  };
+}
+
+// ─────────────────────────────────────────────────────────────────────────────
+
 describe("examples/announce-and-track-order", () => {
   it("announces, watches status changes, and resolves on settlement", async () => {
     let call = 0;
@@ -87,10 +127,6 @@ describe("examples/announce-and-track-order", () => {
       throw new Error(`unexpected fetch: ${u}`);
     });
 
-    // Patch the base URL's fetch globally isn't needed — CoordinatorClient
-    // takes a fetcher directly, but this example only accepts a baseUrl.
-    // We inject fetch via the global so the example stays representative of
-    // real usage (no fetcher param needed by callers in a browser/Node 18+).
     const originalFetch = globalThis.fetch;
     globalThis.fetch = fetcher as unknown as typeof fetch;
 
@@ -256,5 +292,130 @@ describe("examples/secrets-walkthrough", () => {
     expect(redacted.sha256).toBe(secret.sha256);
     expect(redacted.keccak256).toBe(secret.keccak256);
     expect(JSON.stringify(redacted)).not.toContain(secret.preimage.slice(2));
+  });
+});
+
+describe("examples/recovery-decision", () => {
+  // ── Scenario helpers ──────────────────────────────────────────────────────
+
+  // A fixed "now" well before the timelock so we can test both sides.
+  const TIMELOCK_S = 1_700_010_000; // Unix seconds
+  const BEFORE_EXPIRY = (TIMELOCK_S - 3_600) * 1_000; // 1 h before
+  const AFTER_EXPIRY  = (TIMELOCK_S + 1)     * 1_000; // 1 s after
+
+  it("returns 'none' when the order is already in a terminal state", async () => {
+    for (const status of ["completed", "refunded", "failed", "cancelled", "abandoned"] as const) {
+      const client = new MockRecoveryClient();
+      client.setOrder(makeSdkOrder({ status }));
+      const action = await decideRecoveryAction(client, ORDER_ID, BEFORE_EXPIRY);
+      expect(action).toMatchObject({ action: "none", reason: "already_terminal", status });
+    }
+  });
+
+  it("returns 'wait/insufficient_state' when the order is not found", async () => {
+    const client = new MockRecoveryClient();
+    const action = await decideRecoveryAction(client, "wf_unknown", BEFORE_EXPIRY);
+    expect(action).toEqual({ action: "wait", reason: "insufficient_state" });
+  });
+
+  it("returns 'wait/insufficient_state' when src leg has no on-chain lock yet", async () => {
+    const client = new MockRecoveryClient();
+    client.setOrder(
+      makeSdkOrder({
+        status: "src_locked",
+        src: { ...makeSdkOrder().src, orderId: null, timelock: null },
+      })
+    );
+    const action = await decideRecoveryAction(client, ORDER_ID, BEFORE_EXPIRY);
+    expect(action).toEqual({ action: "wait", reason: "insufficient_state" });
+  });
+
+  it("returns 'wait/timelock_active' when the src timelock has not passed", async () => {
+    const client = new MockRecoveryClient();
+    client.setOrder(makeSdkOrder({ status: "src_locked" }));
+    const action = await decideRecoveryAction(client, ORDER_ID, BEFORE_EXPIRY);
+    expect(action).toMatchObject({
+      action: "wait",
+      reason: "timelock_active",
+      waitUntilMs: TIMELOCK_S * 1_000,
+    });
+  });
+
+  it("returns 'refund' when the src timelock has passed", async () => {
+    const client = new MockRecoveryClient();
+    client.setOrder(makeSdkOrder({ status: "expired" }));
+    const action = await decideRecoveryAction(client, ORDER_ID, AFTER_EXPIRY);
+    // 'expired' is not terminal and src has orderId + timelock set
+    expect(action).toMatchObject({
+      action: "refund",
+      chain: "ethereum",
+      onChainOrderId: "42",
+    });
+  });
+
+  it("returns 'claim' when secret is revealed and dst timelock is active", async () => {
+    const DST_TIMELOCK_S = TIMELOCK_S + 3_600; // dst always shorter
+    const client = new MockRecoveryClient();
+    client.setOrder(
+      makeSdkOrder({
+        status: "secret_revealed",
+        preimage: ("0x" + "cc".repeat(32)) as `0x${string}`,
+        dst: {
+          chain: "stellar",
+          address: XLM_ADDR,
+          asset: "native",
+          amount: "100000000",
+          orderId: "99",
+          lockTx: "0xabc",
+          timelock: DST_TIMELOCK_S,
+        },
+      })
+    );
+    const nowMs = (DST_TIMELOCK_S - 1_800) * 1_000; // 30 min before dst expiry
+    const action = await decideRecoveryAction(client, ORDER_ID, nowMs);
+    expect(action).toMatchObject({
+      action: "claim",
+      chain: "stellar",
+      onChainOrderId: "99",
+    });
+    // Verify the preimage is present but we do not log it in the description
+    if (action.action === "claim") {
+      expect(action.preimage).toBe("0x" + "cc".repeat(32));
+    }
+  });
+
+  it("describeRecoveryAction produces human-readable output for each variant", () => {
+    const FIXED_NOW = BEFORE_EXPIRY;
+
+    expect(
+      describeRecoveryAction({ action: "none", reason: "already_terminal", status: "completed" }, FIXED_NOW)
+    ).toContain("completed");
+
+    expect(
+      describeRecoveryAction({ action: "wait", reason: "insufficient_state" }, FIXED_NOW)
+    ).toContain("not yet recoverable");
+
+    expect(
+      describeRecoveryAction({ action: "wait", reason: "timelock_active", waitUntilMs: TIMELOCK_S * 1_000 }, FIXED_NOW)
+    ).toContain("Refund eligible");
+
+    expect(
+      describeRecoveryAction({ action: "refund", chain: "ethereum", onChainOrderId: "42", timelockExpiredAtMs: AFTER_EXPIRY }, FIXED_NOW)
+    ).toContain("ethereum");
+
+    const claimDesc = describeRecoveryAction(
+      { action: "claim", chain: "stellar", onChainOrderId: "99", preimage: ("0x" + "cc".repeat(32)) as `0x${string}` },
+      FIXED_NOW
+    );
+    expect(claimDesc).toContain("stellar");
+    // Preimage must not appear verbatim in the description
+    expect(claimDesc).not.toContain("cc".repeat(32));
+  });
+
+  it("possibleNextStatuses returns the documented transition targets", () => {
+    expect(possibleNextStatuses("src_locked")).toEqual(
+      expect.arrayContaining(["dst_locked", "refunded", "failed", "expired"])
+    );
+    expect(possibleNextStatuses("completed")).toEqual([]);
   });
 });

@@ -43,6 +43,16 @@
  *   P2  If the SDK section is non-None, each table row must include an
  *       export path cell that is not a placeholder.
  *
+ *   P3  If the SDK section is non-None, each table row must carry a change
+ *       class cell drawn from the SDK release-note taxonomy in
+ *       docs/RELEASE_NOTES_PROCESS.md §6: additive / behavior-changing /
+ *       breaking / internal.
+ *
+ *   P4  If the SDK section is non-None, it must include filled
+ *       "Migration guidance" and "Runtime compatibility" subsections —
+ *       both are required fields for SDK consumer impact, not optional
+ *       extras reserved for breaking changes.
+ *
  * Internal-only change exception:
  *   Pass --internal-only to skip H3 checks for sections 3, 4, 5 (relayer,
  *   resolver, frontend) when the release only touches coordinator or
@@ -63,7 +73,7 @@
 
 import fs from 'fs';
 import path from 'path';
-import { fileURLToPath } from 'url';
+import { fileURLToPath, pathToFileURL } from 'url';
 
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
 const ROOT = path.resolve(__dirname, '..');
@@ -104,13 +114,16 @@ const PLACEHOLDER_RE = /<!--\s*(?:description|change|component|contract|package|
 /** A cell that contains only a placeholder comment. */
 const PLACEHOLDER_CELL_RE = /^\s*<!--[^>]*-->\s*$/;
 
+/** SDK release-note taxonomy classes (docs/RELEASE_NOTES_PROCESS.md §6). */
+export const SDK_CHANGE_CLASSES = ['additive', 'behavior-changing', 'breaking', 'internal'];
+
 // ─── Helpers ─────────────────────────────────────────────────────────────────
 
 /**
  * Extract the text content of a section starting at `heading` up to the
  * next same-or-higher-level heading.
  */
-function extractSection(content, headingRe) {
+export function extractSection(content, headingRe) {
   const m = content.match(headingRe);
   if (!m) return null;
 
@@ -124,7 +137,7 @@ function extractSection(content, headingRe) {
 }
 
 /** True when a section body is explicitly "None" (possibly in a paragraph). */
-function isSectionNone(body) {
+export function isSectionNone(body) {
   return /^\s*None\s*$/im.test(body) || /^\s*>\s*None\s*$/im.test(body);
 }
 
@@ -133,7 +146,7 @@ function isSectionNone(body) {
  * Returns arrays of cell strings, one array per data row (skips the
  * separator row `|---|---|`).
  */
-function parseTableRows(body) {
+export function parseTableRows(body) {
   const rows = [];
   for (const line of body.split('\n')) {
     const trimmed = line.trim();
@@ -152,7 +165,7 @@ function isAllPlaceholders(row) {
 
 // ─── Checks ──────────────────────────────────────────────────────────────────
 
-function checkFile(filePath) {
+export function checkFile(filePath) {
   const errors   = [];
   const warnings = [];
   const rel      = path.relative(ROOT, filePath);
@@ -273,6 +286,32 @@ function checkFile(filePath) {
           `(e.g. @wafflefinance/sdk/ethereum).`
         );
       }
+
+      // P3 — change class cell must use the SDK release-note taxonomy.
+      const classCell = row[3];
+      if (classCell !== undefined && !SDK_CHANGE_CLASSES.includes(classCell.toLowerCase())) {
+        errors.push(
+          `  [P3] SDK changes section: row "${row[0] ?? ''}" has change class ` +
+          `"${classCell}". Use one of the taxonomy classes from ` +
+          `docs/RELEASE_NOTES_PROCESS.md §6: ${SDK_CHANGE_CLASSES.join(' / ')}.`
+        );
+      }
+    }
+
+    // P4 — migration guidance and runtime compatibility are required
+    // subsections of a non-None SDK section (docs/RELEASE_NOTES_PROCESS.md §6).
+    for (const label of ['Migration guidance', 'Runtime compatibility']) {
+      const labelRe = new RegExp(`\\*\\*${label}\\*\\*[^\\n]*\\n+[\\s\\S]*?[^<\\n]`, 'm');
+      const filled = labelRe.test(sdkBody);
+      const presentButPlaceholder =
+        new RegExp(`\\*\\*${label}\\*\\*[^\\n]*\\n\\s*<!--`, 'm').test(sdkBody);
+      if (!filled || presentButPlaceholder) {
+        errors.push(
+          `  [P4] SDK changes section: the "${label}" subsection is missing or ` +
+          `still a template placeholder. It is a required field whenever the ` +
+          `SDK section is not "None" (see docs/RELEASE_NOTES_PROCESS.md §6).`
+        );
+      }
     }
   }
 
@@ -368,4 +407,11 @@ function main() {
   }
 }
 
-main();
+// Direct-execution guard: importing this module (from the SDK release-notes
+// gate or the node:test suite) must not run the CLI main() and, worse, exit
+// the importer's process on a usage error.
+const invokedDirectly =
+  process.argv[1] && import.meta.url === pathToFileURL(process.argv[1]).href;
+if (invokedDirectly) {
+  main();
+}

@@ -6,6 +6,8 @@ For a rollback-first, step-by-step procedure specific to redeploying the coordin
 
 For replacing the escrow (whose registry reference is immutable), including the values that change, how new order intake is gated while in-flight orders remain claimable or refundable on the old contract, the rollback point, and the dry-run validator, see [Escrow Replacement Migration](#escrow-replacement-migration).
 
+For disk-pressure response — the persistent paths used by the coordinator, relayer, resolver, and deployment containers, the per-service failure symptoms as free space runs out, and a remediation order that never deletes live orders, recovery jobs, or encryption keys — see [Disk Pressure Runbook](DISK_PRESSURE_RUNBOOK.md).
+
 ---
 
 ## Table of Contents
@@ -309,6 +311,22 @@ release ticket.
 
 ## Pre-deployment Validation
 
+### Deployed testnet identifiers (kept in sync with `deployments.testnet.json`)
+
+The validator below cross-checks these documented values against
+`deployments.testnet.json` and the example environment file, so all three
+sources cannot drift apart. They are public on-chain identifiers — never
+secrets. When a deployment changes, update this table, the manifest, and
+`env.example` in the same change.
+
+- EVM HTLCEscrow: `0xb352339BEb146f2699d28D736700B953988bB178`
+- EVM ResolverRegistry: `0x7D9ce70Aa40E144E8BbE266a0dc3b3F91B6D1D99`
+- EVM deployer: `0x686Be1DEF4b9Bd725A5Df07505E25a94Fa71394c`
+- Stellar HTLC: `CDIKSJKVMXKGBRD3BBEBMF7Q4GQJ52ECU6R6G5HEKXKXVGGWK2CTA6JK`
+- Stellar ResolverRegistry: `CBSR7Z4MHLPMLFFM5K3PK3YLZAVCOMJ4KPVRWO4VPL3FF64MSTIZ4WGF`
+- Soroban deployer: `GC4VWBK5QSJCBSRWIZJYWCF2SJAPCKU3OFHH4XK7ZBTZ5HCK7VYLU6FL`
+- Stellar stakeAsset: `CDLZFC3SYJYDZT7K67VZ75HPJVIEUVNIXF47ZG2FB2RMQQVU2HHGCYSC`
+
 ### Validate Deployment Artifact
 
 Before deploying to a network, validate the deployment artifact:
@@ -454,6 +472,124 @@ Services must be started in this order:
 | Coordinator | `GET /metrics`                 | Prometheus metrics      |
 | Relayer     | `GET /api/health`              | Service health          |
 | Relayer     | `GET /api/debug/chain-monitor` | Chain monitoring status |
+| Resolver    | `GET /health` (on `RESOLVER_HEALTH_PORT`) | Per-chain operation health, mode, and readiness |
+
+### Resolver Health Interpretation
+
+The resolver health endpoint reports **connectivity** and **readiness** as
+separate signals, and reports them **per chain** and **per operation**. A
+single successful RPC ping is not sufficient to declare the resolver ready.
+
+**Connectivity vs readiness**
+
+- **Connectivity** answers "can the resolver reach the chain's RPC at all?"
+  It is a low-cost probe (for example `eth_blockNumber` / `getHealth`). A
+  connectivity failure means the chain is unreachable.
+- **Readiness** answers "can the resolver perform the work required to
+  process orders on this chain?" It is derived from the required operations
+  below. A chain can be connected but not ready.
+
+**Required vs optional operations**
+
+| Operation | Class | Blocks order processing? | Notes |
+|---|---|---|---|
+| Read orders / order state | Required | Yes | Low-cost read; failure marks the chain not ready for order processing |
+| Simulate write (estimate / dry-run call) | Optional | No | Failure is reported but does not mark unrelated chains or required reads unavailable |
+| Submit transaction | Optional (write capability) | No for readiness; gated by mode | Disabled in safe mode and dry-run; reported as `disabled`, not `failed` |
+
+Each check runs under a bounded timeout budget so a slow RPC cannot stall the
+health endpoint. A check that exceeds its budget is reported as a timeout for
+that operation only.
+
+**Per-chain isolation**
+
+Health is evaluated independently per chain. A failure of an optional
+capability (for example write simulation) on one chain must **not** mark other
+chains unavailable, and must not mark required reads on the same chain
+unavailable. Interpret the response by looking at the specific chain and
+operation entry rather than a single top-level boolean.
+
+**Blocking failures**
+
+The following block order processing for the affected chain only:
+
+- Required read check failing or timing out.
+- Connectivity failure on the chain.
+
+Optional capability failures are surfaced for operator awareness but do not
+block order processing.
+
+### Resolver Safe Mode (Read-Only Operation)
+
+Safe mode is a deliberate, validated configuration that disables all
+resolver-initiated on-chain writes while the resolver continues to observe
+order state. It is safer than removing signing keys as an emergency control.
+
+**Enablement**
+
+Set the resolver safe-mode flag in configuration (for example
+`RESOLVER_SAFE_MODE=true`) and restart the resolver. The configuration is
+validated at startup; an invalid value prevents startup rather than silently
+falling back to write mode.
+
+**Behavior**
+
+- Every transaction submission path is gated through a single explicit policy
+  check. In safe mode no resolver-initiated on-chain write is attempted.
+- Reads, event listeners, and order-state observation continue to operate.
+- Candidate orders are still observed and reported, but the resolver does
+  **not** report them as settled.
+
+**Expected health response**
+
+- The health payload reports the resolver mode as `safe` / read-only.
+- Write operations are reported as `disabled` (not `failed`).
+- Observation health continues to be reported normally.
+
+**Returning to write mode**
+
+Return to write mode only when:
+
+1. The contract incident or deployment verification that prompted safe mode
+   is resolved and confirmed.
+2. Required read health is green on every chain the resolver serves.
+3. Write capability checks pass on the chains where settlement is expected.
+4. The safe-mode flag is cleared and the resolver restarted, and the health
+   payload reports write mode with write operations enabled.
+
+### Resolver Dry-Run Mode
+
+Dry-run mode exercises route configuration and candidate eligibility decision
+logic without signing or broadcasting any transaction.
+
+**Behavior**
+
+- The dry-run branch is taken **before** signing and has no access to a write
+  signer or broadcast method.
+- The resolver reports the planned action, validation outcomes, and any
+  estimate available for each candidate.
+- Dry-run never signs or broadcasts an on-chain transaction.
+
+**Labels**
+
+Logs and health explicitly label dry-run output as simulation, distinct from
+settlement. Dry-run output states that **no settlement occurred** and includes
+the decision-relevant validation results (valid order, invalid order,
+unavailable RPC, or requested write action).
+
+### Resolver Diagnostic Redaction and Truncation
+
+Resolver logs and error reports apply field-aware redaction and payload-size
+limits so diagnostics stay useful without becoming an unbounded sensitive
+data channel.
+
+- Known secret-bearing fields (preimages, wallet addresses, keys) are redacted
+  at every resolver log boundary, including nested payloads, arrays, and
+  encoded errors.
+- Safe correlation fields (order IDs, chain IDs, request IDs) are preserved.
+- Oversized payloads (for example large provider responses) are bounded, and
+  truncation is **explicit and observable** — the log indicates that
+  truncation occurred rather than silently dropping diagnostic context.
 
 ---
 

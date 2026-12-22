@@ -35,6 +35,41 @@ PowerShell script that runs the same release verification checks on Windows.
 .\scripts\verify-release-locally.ps1
 ```
 
+## Disk-Pressure Audit Script
+
+### `disk-pressure-audit.sh` (bash)
+
+Read-first inventory of every persistent path used by the coordinator, relayer, resolver, and deployment/ops containers, plus free-space, crash-leftover, and archive-age signals. It is the companion tool for [docs/DISK_PRESSURE_RUNBOOK.md](../docs/DISK_PRESSURE_RUNBOOK.md) (issue #1320).
+
+**Prerequisites:** bash, coreutils (`df`, `du`, `find`, `stat`, `cmp`).
+
+**Usage:**
+
+```bash
+# Report only — changes nothing.
+bash scripts/disk-pressure-audit.sh
+
+# Machine-readable report for dashboards/tickets.
+bash scripts/disk-pressure-audit.sh --json
+
+# Whitelisted safe actions only: remove store-directory crash-leftover `*.tmp`
+# files older than 24h, and move event-history archive batches older than 30
+# days into an archive directory (copied first across filesystems). Live
+# `*.json` records, SQLite files, cursors, secrets, and deployment artifacts
+# are never touched.
+bash scripts/disk-pressure-audit.sh --apply-safe \
+  --archive-dir /mnt/archive/wafflefinance/relayer-event-history
+```
+
+Exit codes: `0` healthy, `2` below the warning free-space threshold (default 20%), `3` below the critical threshold (default 10%). Thresholds are adjustable with `--warn-free-pct` / `--crit-free-pct`.
+
+**When to run:**
+- On any `HostDiskSpace*` alert firing (see `coordinator/ops/coordinator-alerts.yml`, group `host_disk_pressure`).
+- Before planned storage changes, to snapshot store sizes and record counts.
+- As step 1 and the final verification step of the disk-pressure runbook's response order.
+
+**Extending it:** any new action must stay inside the safe-cleanup boundary table in the runbook. Default mode must remain read-only.
+
 ## What These Scripts Do
 
 Both scripts perform the following verification steps:
@@ -162,6 +197,80 @@ Ensure your local environment matches CI:
 - Check pnpm version: `pnpm --version` (should be 8.15.0)
 - Ensure dependencies are installed: `pnpm install`
 - Clean build artifacts: `pnpm clean && pnpm install`
+
+## Release-notes and CI-summary scripts
+
+### `check-release-notes.mjs`
+
+Structural release-note format check (sections, risk level, validation table,
+rollback plan, SDK §6 taxonomy rules P2/P3/P4).
+
+```bash
+node scripts/check-release-notes.mjs releases/v1.0.1.md
+pnpm validate:release-notes        # every file under releases/
+```
+
+### `check-sdk-release-notes.mjs`
+
+SDK release-notes gate: compares the git changeset since the last release tag
+against `packages/sdk/` and fails when SDK source changed but the pending
+`releases/vX.Y.Z.md` lacks a compliant §6 SDK changes section. Markdown-only
+SDK changes (README, templates) do not require a consumer-impact section.
+
+```bash
+pnpm validate:sdk-release-notes
+node scripts/check-sdk-release-notes.mjs --version v1.0.1
+```
+
+### `prepare-release.mjs`
+
+Release preparation entry point: version sync/bump across packages, the SDK
+release-notes gate (before tests/builds), tests, builds, provenance (skipped
+with a warning while `scripts/generate-provenance.mjs` is absent), and
+workspace validation.
+
+```bash
+node scripts/prepare-release.mjs patch
+```
+
+### `validate-release-checks.mjs`
+
+Validates `scripts/release-checks.json` — every check command resolves to an
+existing root or package script, conditional checks declare a skip reason,
+and every CI entry still invokes its required local gate.
+
+```bash
+pnpm validate:release-checks
+```
+
+### `verify-release-artifacts.mjs`
+
+Post-build export-artifact checker for the publishable packages listed in
+`scripts/release-checks.json`; also writes/verifies the deterministic root
+`release-manifest.json` digests (see `--verify-manifest`).
+
+```bash
+pnpm --filter @wafflefinance/sdk build && pnpm --filter @wafflefinance/config build
+pnpm validate:release-artifacts
+```
+
+### `ci-summary.mjs`
+
+Publishes the per-workflow CI summary appended to `$GITHUB_STEP_SUMMARY`:
+one row per check with result, logs link, and explicit skip reasons. It runs
+after all check results are known, exits 0 even when jobs failed, and never
+runs a package check — so it cannot convert a failed required check into a
+successful workflow.
+
+### Script unit tests
+
+`scripts/test/` holds hermetic `node:test` suites for the validation and
+release scripts (CI summary rendering, SDK release-notes gate, release-check
+manifest resolution, deployment smoke checker). Run them all:
+
+```bash
+pnpm test:scripts
+```
 
 ## Related Documentation
 

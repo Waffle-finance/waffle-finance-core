@@ -55,6 +55,181 @@ export interface CapabilityResult {
   reason: string;
 }
 
+// ── Write policy (safe mode / dry run) ────────────────────────────────────────
+
+/**
+ * Resolver execution mode.
+ *
+ *   - `"write"`   — normal operation: reads and on-chain writes are allowed.
+ *   - `"dry-run"` — decision logic runs, but no signer is exposed and no
+ *                   transaction is signed or broadcast.  The planned action is
+ *                   reported as a simulation.
+ *   - `"safe"`    — read-only operation: all resolver-initiated on-chain writes
+ *                   are rejected.  Observation, listeners and health reporting
+ *                   continue to operate.
+ */
+export type ResolverMode = "write" | "dry-run" | "safe";
+
+export interface WritePolicyOptions {
+  /** Disable every resolver-initiated on-chain write. */
+  safeMode?: boolean;
+  /** Exercise decision logic without signing or broadcasting. */
+  dryRun?: boolean;
+  /** Logger for policy decisions. */
+  log?: Logger;
+}
+
+/**
+ * Outcome of a write-policy check.
+ *
+ * `allowed` is true only when a real transaction may be signed and broadcast.
+ * `simulated` is true in dry-run mode: the caller should report the planned
+ * action and validation results, and must not sign or broadcast.
+ */
+export interface WriteDecision {
+  allowed: boolean;
+  simulated: boolean;
+  mode: ResolverMode;
+  /** Machine-readable code when the write is not allowed, or null. */
+  code: string | null;
+  /** Human-readable explanation for logs and operators. */
+  reason: string;
+}
+
+/**
+ * Thrown when a write is attempted while the resolver is in safe mode.
+ */
+export class WritePolicyError extends CapabilityError {
+  constructor(code: string, message: string) {
+    super(code, message);
+    this.name = "WritePolicyError";
+  }
+}
+
+/**
+ * Single explicit gate for every resolver-initiated on-chain write.
+ *
+ * All transaction submission paths must call `assertWritesAllowed` (or
+ * `decide`) before constructing, signing or broadcasting a transaction.
+ * In dry-run mode the gate never exposes a signer or broadcast method: it
+ * returns a simulation decision so the caller can report the planned action.
+ */
+export class WritePolicy {
+  private readonly safeMode: boolean;
+  private readonly dryRun: boolean;
+  private readonly log: Logger | undefined;
+
+  constructor(opts: WritePolicyOptions = {}) {
+    this.safeMode = opts.safeMode === true;
+    this.dryRun = opts.dryRun === true;
+    this.log = opts.log;
+  }
+
+  /** The active execution mode, for health responses and metrics labels. */
+  get mode(): ResolverMode {
+    if (this.safeMode) return "safe";
+    if (this.dryRun) return "dry-run";
+    return "write";
+  }
+
+  /** True when no on-chain write may be signed or broadcast. */
+  get readOnly(): boolean {
+    return this.mode !== "write";
+  }
+
+  /** True when safe mode is enabled. */
+  get isSafeMode(): boolean {
+    return this.safeMode;
+  }
+
+  /** True when dry-run mode is enabled. */
+  get isDryRun(): boolean {
+    return this.dryRun;
+  }
+
+  /**
+   * Decide whether a write action may proceed.
+   *
+   * @param action  The action being attempted (e.g. `"claim"`).
+   * @param chain   Optional chain label for logs.
+   */
+  decide(action: ResolverAction, chain?: string): WriteDecision {
+    if (this.safeMode) {
+      const reason =
+        `resolver is in safe mode (read-only): ${action} on ${chain ?? "unknown chain"} ` +
+        `was not submitted; no settlement occurred.`;
+      this.log?.warn({ action, chain, mode: "safe" }, reason);
+      return {
+        allowed: false,
+        simulated: false,
+        mode: "safe",
+        code: "safe_mode",
+        reason,
+      };
+    }
+
+    if (this.dryRun) {
+      const reason =
+        `resolver is in dry-run mode: ${action} on ${chain ?? "unknown chain"} ` +
+        `was simulated only; no transaction was signed or broadcast and no settlement occurred.`;
+      this.log?.info({ action, chain, mode: "dry-run" }, reason);
+      return {
+        allowed: false,
+        simulated: true,
+        mode: "dry-run",
+        code: "dry_run",
+        reason,
+      };
+    }
+
+    return {
+      allowed: true,
+      simulated: false,
+      mode: "write",
+      code: null,
+      reason: "write mode: action may be submitted",
+    };
+  }
+
+  /**
+   * Assert that a write action may proceed.
+   *
+   * Throws `WritePolicyError` in safe mode.  In dry-run mode it throws a
+   * `WritePolicyError` with code `"dry_run"` so that a caller that forgot to
+   * branch on `decide()` cannot accidentally reach a signer or broadcast
+   * method.  Callers that want to report a simulation should use `decide()`.
+   */
+  assertWritesAllowed(action: ResolverAction, chain?: string): void {
+    const decision = this.decide(action, chain);
+    if (!decision.allowed) {
+      throw new WritePolicyError(decision.code!, decision.reason);
+    }
+  }
+
+  /** Health/metrics labels describing the active mode. */
+  healthLabels(): { mode: ResolverMode; readOnly: boolean; writesEnabled: boolean } {
+    return {
+      mode: this.mode,
+      readOnly: this.readOnly,
+      writesEnabled: this.mode === "write",
+    };
+  }
+}
+
+/**
+ * Convenience helper: assert that writes are allowed for `action`.
+ * Suitable for guard clauses where a full `WritePolicy` instance is not
+ * threaded through; defaults to write mode when no policy is supplied.
+ */
+export function assertWritesAllowed(
+  policy: WritePolicy | undefined,
+  action: ResolverAction,
+  chain?: string
+): void {
+  if (!policy) return;
+  policy.assertWritesAllowed(action, chain);
+}
+
 // ── Error class ───────────────────────────────────────────────────────────────
 
 /**
@@ -65,6 +240,8 @@ export interface CapabilityResult {
  *   - `chain_suspended`     — the chain-fallback policy has suspended this chain.
  *   - `registry_not_ready`  — the resolver's on-chain registry status is
  *                             low_stake / slashed / unbonding / inactive.
+ *   - `safe_mode`           — the resolver is in read-only safe mode.
+ *   - `dry_run`             — the resolver is in dry-run mode (simulation only).
  */
 export class CapabilityError extends Error {
   constructor(
@@ -93,6 +270,12 @@ export interface CapabilityCheckerOptions {
   statusMonitor?: ResolverStatusMonitor;
   /** Logger for failed capability checks. */
   log?: Logger;
+  /**
+   * Write policy for safe-mode / dry-run gating.  Optional — when absent the
+   * checker behaves as in write mode.  When present, non-`"observe"` actions
+   * are rejected in safe mode and reported as simulations in dry-run mode.
+   */
+  writePolicy?: WritePolicy;
 }
 
 /**
@@ -114,12 +297,14 @@ export class CapabilityChecker {
   private readonly fallback: ChainFallbackPolicy | undefined;
   private readonly statusMonitor: ResolverStatusMonitor | undefined;
   private readonly log: Logger | undefined;
+  private readonly writePolicy: WritePolicy | undefined;
 
   constructor(opts: CapabilityCheckerOptions) {
     this.policy = opts.policy;
     this.fallback = opts.fallback;
     this.statusMonitor = opts.statusMonitor;
     this.log = opts.log;
+    this.writePolicy = opts.writePolicy;
   }
 
   /**
@@ -141,6 +326,19 @@ export class CapabilityChecker {
     runtimeChain?: string
   ): CapabilityResult {
     const chain = runtimeChain ?? policyChain;
+
+    // ── Layer 0: write policy (safe mode / dry run) ─────────────────────────
+    // Observation is always allowed; every other action is gated.
+    if (this.writePolicy && action !== "observe") {
+      const decision = this.writePolicy.decide(action, chain);
+      if (!decision.allowed) {
+        return {
+          ok: false,
+          code: decision.code,
+          reason: decision.reason,
+        };
+      }
+    }
 
     // ── Layer 1: static support policy ──────────────────────────────────────
     const policyResult = supportsAction(

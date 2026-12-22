@@ -11,6 +11,15 @@ export * from './IRecoveryService.js';
 export { EthereumRecoveryHandler } from './ethereum/EthereumRecoveryHandler.js';
 export { StellarRecoveryHandler } from './stellar/StellarRecoveryHandler.js';
 
-// Export orchestrator and service
+// Export orchestrator, lease store, and service
 export { RecoveryOrchestrator } from './RecoveryOrchestrator.js';
+export { RecoveryLeaseStore } from './RecoveryLeaseStore.js';
+export type { RecoveryLease, RecoveryLeaseStoreOptions } from './RecoveryLeaseStore.js';
+export { RecoveryAttemptStore } from './RecoveryAttemptStore.js';
+export type {
+  RecoveryAttemptOutcome,
+  RecoveryAttemptRecord,
+  RecoveryAttemptStoreOptions,
+} from './RecoveryAttemptStore.js';
 export { RecoveryService } from './RecoveryService.js';
+export type { RecoveryServiceOptions } from './RecoveryService.js';

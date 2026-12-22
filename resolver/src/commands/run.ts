@@ -33,6 +33,18 @@ import {
   activeListeners,
   listenerLastEventTimestampSeconds,
 } from "../metrics.js";
+import {
+  resolveResolverMode,
+  describeResolverMode,
+  createWritePolicy,
+  type ResolverMode,
+  type WritePolicy,
+} from "../write-policy.js";
+import {
+  startOperationHealthChecks,
+  operationHealthOptionsFromEnv,
+  type OperationHealthMonitor,
+} from "../operation-health.js";
 
 /** Return the first 8 hex chars of a preimage for log correlation — never the full value. */
 function preimagePrefix(preimage: string | undefined): string | null {
@@ -110,27 +122,58 @@ export async function runCommand(): Promise<void> {
   }
   logSupportPolicy(policy, log);
 
+  // ── 2b-ii. Operating mode (safe mode / dry run) ──────────────────────────
+  //
+  // Safe mode (#1299) and dry run (#1302) are deliberate, validated operator
+  // controls that disable every resolver-initiated on-chain write.  They are
+  // resolved before any signing key is loaded so a read-only process never
+  // constructs a write signer at all.
+  let mode: ResolverMode;
+  let writePolicy: WritePolicy;
+  try {
+    mode = resolveResolverMode(process.env);
+    writePolicy = createWritePolicy(mode, log);
+  } catch (err) {
+    log.error(
+      { reason: err instanceof Error ? err.message : "invalid resolver mode configuration" },
+      "resolver startup aborted: invalid operating mode"
+    );
+    process.exit(1);
+  }
+  log.info(describeResolverMode(mode), "resolver operating mode");
+
   // ── 2c. Signing keys, registry eligibility, work limits ──────────────────
   //
   // Key rings (#1091) own which signing key serves which order, so a key can
   // be rotated with an overlap window instead of a service interruption.
   // Only key identifiers are ever logged — never key material.
+  //
+  // In safe mode / dry run the write signer is never constructed: the key
+  // rings are empty and every write path is refused by the policy gate.
   let keyRings: Map<string, ResolverKeyRing>;
-  try {
-    keyRings = buildKeyRings(
-      {
-        ethereumPrivateKey: cfg.ethereum.resolverPrivateKey,
-        stellarSecret: cfg.soroban.resolverSecret,
-      },
-      process.env,
-      log
+  if (writePolicy.writesEnabled) {
+    try {
+      keyRings = buildKeyRings(
+        {
+          ethereumPrivateKey: cfg.ethereum.resolverPrivateKey,
+          stellarSecret: cfg.soroban.resolverSecret,
+        },
+        process.env,
+        log
+      );
+    } catch (err) {
+      log.error(
+        { reason: err instanceof KeyRotationError ? err.message : "invalid signing key configuration" },
+        "resolver startup aborted: signing keys could not be loaded"
+      );
+      process.exit(1);
+    }
+  } else {
+    keyRings = new Map();
+    log.warn(
+      { mode: mode.kind },
+      "write signers not loaded: resolver is running in read-only mode"
     );
-  } catch (err) {
-    log.error(
-      { reason: err instanceof KeyRotationError ? err.message : "invalid signing key configuration" },
-      "resolver startup aborted: signing keys could not be loaded"
-    );
-    process.exit(1);
   }
 
   // Registry standing (#1097): new orders require an active, fresh registry
@@ -145,7 +188,13 @@ export async function runCommand(): Promise<void> {
   // Work limiter (#1096): per-order dedup + attempt budget and per-chain
   // concurrency so replayed events cannot cause unbounded RPC/signing calls.
   const limiter = new ResolverWorkLimiter({ log, ...workLimiterOptionsFromEnv(process.env) });
-  const intake = new ResolverOrderIntake({ limiter, gate: eligibility, keyRings, log });
+  const intake = new ResolverOrderIntake({
+    limiter,
+    gate: eligibility,
+    keyRings,
+    log,
+    writePolicy,
+  });
 
   // ── 3. Metrics HTTP server ────────────────────────────────────────────────
   const metricsPort = Number(process.env.RESOLVER_METRICS_PORT ?? 3002);
@@ -187,6 +236,16 @@ export async function runCommand(): Promise<void> {
     (chain) => supportsAction(policy, chain, "observe").supported
   );
 
+  // Per-operation health checks (#1298): connectivity alone does not prove
+  // the resolver can read orders or submit transactions.  Checks run with
+  // explicit timeout budgets and report per-chain operation status; an
+  // optional capability failure never marks unrelated chains unavailable.
+  const operationHealth: OperationHealthMonitor = startOperationHealthChecks(
+    cfg,
+    log,
+    operationHealthOptionsFromEnv(process.env)
+  );
+
   const healthServer = startResolverHealthServer(
     {
       cfg,
@@ -195,10 +254,13 @@ export async function runCommand(): Promise<void> {
       telemetryChains: observedChains.map(chainLabel),
       keyRings,
       registryMonitor,
+      mode,
+      writePolicy,
+      operationHealth,
     },
     healthPort
   );
-  log.info({ port: healthPort }, "resolver health server listening");
+  log.info({ port: healthPort, mode: mode.kind }, "resolver health server listening");
 
   // ── 5. Drain coordination and signal handlers ───────────────────────────
   //
@@ -273,6 +335,7 @@ export async function runCommand(): Promise<void> {
         // Tell the supervisor to stop and cancel any pending restart sleep.
         supervisor.stop();
         registryMonitor.stop();
+        operationHealth.stop();
 
         // Stop listeners concurrently.  Each stop is independently try-caught
         // so one failure doesn't prevent the other from being cleaned up.
@@ -480,7 +543,12 @@ export async function runCommand(): Promise<void> {
   };
 
   // ── 7. Run ───────────────────────────────────────────────────────────────
-  log.info("resolver running; press Ctrl-C to exit");
+  log.info(
+    { mode: mode.kind, writesEnabled: writePolicy.writesEnabled },
+    mode.kind === "live"
+      ? "resolver running; press Ctrl-C to exit"
+      : `resolver running in ${mode.kind} mode (no on-chain writes will be submitted); press Ctrl-C to exit`
+  );
 
   supervisorRunPromise = supervisor.run(listeners);
 

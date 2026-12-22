@@ -96,6 +96,8 @@ yarn.lock
 html-report/
 blob-reports/
 junit.xml
+testsnapshot*
+testsnapshots/
 
 # Playwright / Cypress / E2E artifacts
 e2e-results/
@@ -106,6 +108,15 @@ cypress/screenshots/
 # Cursor stores (runtime state — not source)
 .cursor/
 .soroban-cursor/
+
+# Relayer durable runtime stores (state — never commit; see
+# docs/DISK_PRESSURE_RUNBOOK.md before removing any of them on disk)
+.idempotency-store/
+.tx-state-store/
+.settlement-failures/
+.refund-ledger/
+.stellar-proof-ledger/
+event-history/
 
 # Kiro agent workspace (local tooling state)
 .kilo/
@@ -154,3 +165,6 @@ proptest-regressions/
 AGENTS.md
 .kilocode/
  
+
+# Local change-summary notes
+RECOVERY_CHANGES_1283_1284_1285_1286.md

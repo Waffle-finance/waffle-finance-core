@@ -182,6 +182,13 @@ pnpm test
 # RUN_DEVNET_E2E is not set → devnet tests are skipped automatically
 ```
 
+For a focused, no-network recovery walkthrough — failed destination leg →
+permissionless source refund, with fixed inputs and per-step troubleshooting
+output — run `pnpm test:recovery` from the repository root and see
+[RECOVERY_EXERCISE.md](./RECOVERY_EXERCISE.md). That exercise never reads a
+single environment variable listed in this guide; the two paths are
+complements, not substitutes.
+
 ### Preflight report (fail fast on missing prerequisites)
 
 When `RUN_DEVNET_E2E="true"` is set, the `devnet preflight` case runs before

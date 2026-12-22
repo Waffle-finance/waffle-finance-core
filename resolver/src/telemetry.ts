@@ -72,6 +72,165 @@ const INACTIVE_SUPERVISOR_STATES: readonly SupervisorState[] = [
   "failed",
 ];
 
+// ── Resolver operating mode (issues #1299, #1302) ─────────────────────────────
+
+/**
+ * The resolver's operating mode. Reported alongside observation health so
+ * operators can tell a healthy read-only resolver from one that is settling.
+ *
+ * - `write`   — normal operation: reads, listeners and settlement submissions.
+ * - `safe`    — read-only mode: listeners and observation continue, but every
+ *               resolver-initiated on-chain write is refused.
+ * - `dry-run` — decision simulation: candidate eligibility and route checks
+ *               are evaluated and reported, but nothing is signed or broadcast.
+ *
+ * `safe` and `dry-run` are observation-only modes: health in these modes
+ * describes observation health and must never imply that orders were settled.
+ */
+export type ResolverMode = "write" | "safe" | "dry-run";
+
+export const RESOLVER_MODES: readonly ResolverMode[] = ["write", "safe", "dry-run"];
+
+/** True when the mode permits resolver-initiated on-chain writes. */
+export function modeAllowsWrites(mode: ResolverMode): boolean {
+  return mode === "write";
+}
+
+/** True when the mode is observation-only (safe mode or dry-run). */
+export function isObservationOnlyMode(mode: ResolverMode): boolean {
+  return mode !== "write";
+}
+
+// ── Per-chain operation health (issue #1298) ──────────────────────────────────
+
+/**
+ * The operations a resolver must be able to perform on a chain.
+ *
+ * - `read`     — required: reading order state / events. A failure blocks
+ *                order processing on that chain.
+ * - `simulate` — required: simulating writes (estimate / call) before
+ *                submitting. A failure blocks order processing on that chain.
+ * - `write`    — optional: submitting transactions. A failure degrades the
+ *                chain's write capability but does not by itself mark the
+ *                chain unavailable for observation.
+ */
+export type ChainOperation = "read" | "simulate" | "write";
+
+export const CHAIN_OPERATIONS: readonly ChainOperation[] = ["read", "simulate", "write"];
+
+/** Operations whose failure blocks order processing on a chain. */
+export const REQUIRED_CHAIN_OPERATIONS: readonly ChainOperation[] = ["read", "simulate"];
+
+/** Operations that are optional for readiness. */
+export const OPTIONAL_CHAIN_OPERATIONS: readonly ChainOperation[] = ["write"];
+
+export type OperationHealthStatus = "ok" | "failed" | "unknown";
+
+export const OPERATION_HEALTH_STATUSES: readonly OperationHealthStatus[] = [
+  "ok",
+  "failed",
+  "unknown",
+];
+
+/**
+ * Per-chain operation health state.
+ *
+ * - `ready`        — all required operations are `ok`; optional operations may
+ *                    be `ok` or `failed` without changing readiness.
+ * - `degraded`     — all required operations are `ok`, but at least one
+ *                    optional operation has failed. Order processing can
+ *                    continue; writes may not.
+ * - `unavailable`  — at least one required operation has failed. Order
+ *                    processing on this chain is blocked.
+ * - `unknown`      — no operation check has reported yet.
+ */
+export type ChainOperationHealthState = "ready" | "degraded" | "unavailable" | "unknown";
+
+export const CHAIN_OPERATION_HEALTH_STATES: readonly ChainOperationHealthState[] = [
+  "ready",
+  "degraded",
+  "unavailable",
+  "unknown",
+];
+
+export interface ChainOperationHealth {
+  chain: string;
+  /** Per-operation status. Missing operations are reported as `unknown`. */
+  operations: Record<ChainOperation, OperationHealthStatus>;
+  /** Aggregate readiness for required work on this chain. */
+  state: ChainOperationHealthState;
+  /** Required operations that are currently failing (blocks order processing). */
+  blockingOperations: ChainOperation[];
+  /** Optional operations that are currently failing (does not block readiness). */
+  degradedOperations: ChainOperation[];
+  /** Seconds since the last completed check, or null if never checked. */
+  secondsSinceLastCheck: number | null;
+  /** Timeout budget applied to each operation check, in seconds. */
+  timeoutSeconds: number;
+}
+
+export interface ChainOperationHealthInput {
+  chain: string;
+  operations: Partial<Record<ChainOperation, OperationHealthStatus>>;
+  lastCheckSeconds?: number | null;
+  timeoutSeconds?: number;
+}
+
+/** Default per-operation check timeout budget, in seconds. */
+export const DEFAULT_OPERATION_CHECK_TIMEOUT_SECONDS = 5;
+
+/**
+ * Pure classification of a chain's operation health.
+ *
+ * Precedence: unavailable > degraded > ready > unknown.
+ * A failed required operation always makes the chain unavailable regardless
+ * of optional operation status. A failed optional operation only degrades
+ * the chain and never marks unrelated chains unavailable.
+ */
+export function classifyChainOperationHealth(
+  input: ChainOperationHealthInput,
+  nowSeconds: number = Math.floor(Date.now() / 1000),
+): ChainOperationHealth {
+  const operations: Record<ChainOperation, OperationHealthStatus> = {
+    read: input.operations.read ?? "unknown",
+    simulate: input.operations.simulate ?? "unknown",
+    write: input.operations.write ?? "unknown",
+  };
+
+  const blockingOperations = REQUIRED_CHAIN_OPERATIONS.filter(
+    (op) => operations[op] === "failed",
+  );
+  const degradedOperations = OPTIONAL_CHAIN_OPERATIONS.filter(
+    (op) => operations[op] === "failed",
+  );
+
+  let state: ChainOperationHealthState;
+  if (blockingOperations.length > 0) {
+    state = "unavailable";
+  } else if (degradedOperations.length > 0) {
+    state = "degraded";
+  } else if (REQUIRED_CHAIN_OPERATIONS.every((op) => operations[op] === "ok")) {
+    state = "ready";
+  } else {
+    state = "unknown";
+  }
+
+  const secondsSinceLastCheck =
+    input.lastCheckSeconds === null || input.lastCheckSeconds === undefined
+      ? null
+      : Math.max(0, nowSeconds - input.lastCheckSeconds);
+
+  return {
+    chain: input.chain,
+    operations,
+    state,
+    blockingOperations,
+    degradedOperations,
+    secondsSinceLastCheck,
+    timeoutSeconds: input.timeoutSeconds ?? DEFAULT_OPERATION_CHECK_TIMEOUT_SECONDS,
+  };
+}
+
 // ── Listener health state type (issue #769) ───────────────────────────────────
 
 /**
@@ -243,6 +402,9 @@ export interface ChainTelemetry {
   secondsSinceLastPoll: number | null;
   /** Seconds since the last event handed to handlers; null if none yet. */
   secondsSinceLastProcessedEvent: number | null;
+  // Operation health (issue #1298)
+  /** Per-operation health for this chain. */
+  operationHealth: ChainOperationHealth;
 }
 
 export interface ChainHealthData {
@@ -276,6 +438,25 @@ export interface ResolverTelemetrySnapshot {
   unhealthyChains: string[];
   /** Chains whose progress state is stale or degraded (not advancing). */
   stalledChains: string[];
+  // Operation health (issue #1298)
+  /** Per-chain operation health, keyed by chain. */
+  operationHealth: ChainOperationHealth[];
+  /** Chains whose required operations are failing (order processing blocked). */
+  unavailableChains: string[];
+  /** Chains whose optional operations are failing (readiness unaffected). */
+  degradedOperationChains: string[];
+  // Operating mode (issues #1299, #1302)
+  /** Current resolver operating mode. */
+  mode: ResolverMode;
+  /** True when the resolver cannot submit on-chain writes in this mode. */
+  observationOnly: boolean;
+  /** True when the resolver is permitted to submit on-chain writes. */
+  writesEnabled: boolean;
+  /**
+   * True when the reported health describes observation only and must not be
+   * read as evidence that orders were settled.
+   */
+  settlementDisabled: boolean;
 }
 
 export interface ComputeTelemetryInput {
@@ -301,6 +482,10 @@ export interface ComputeTelemetryInput {
   consecutiveRpcErrorThreshold?: number;
   // Extended inputs for issue #769 per-chain health (+ #1093 progress age)
   chainHealthData?: ChainHealthData[];
+  // Operation health inputs (issue #1298)
+  chainOperationHealth?: ChainOperationHealthInput[];
+  // Operating mode (issues #1299, #1302)
+  mode?: ResolverMode;
 }
 
 // ── Per-chain health state computation ───────────────────────────────────────
@@ -347,6 +532,12 @@ function computeChainHealthState(opts: {
  * because a stale chain may prevent settlements even if the supervisor is active.
  * A resolver with no recent events but no active errors is STALE.
  * Everything healthy is CONNECTED.
+ *
+ * Operation health (issue #1298) is reported per chain and is independent of
+ * the coarse state: a failed optional capability (e.g. write) degrades that
+ * chain's operation health without marking unrelated chains unavailable.
+ * In `safe` and `dry-run` modes the snapshot describes observation health
+ * only and never implies that settlement occurred.
  */
 export function computeResolverTelemetry(input: ComputeTelemetryInput): ResolverTelemetrySnapshot {
   const {
@@ -360,13 +551,21 @@ export function computeResolverTelemetry(input: ComputeTelemetryInput): Resolver
     commandQueueDepth,
     degradedFailureThreshold,
     chainHealthData = [],
+    chainOperationHealth = [],
   } = input;
+
+  const mode: ResolverMode = input.mode ?? "write";
+  const writesEnabled = modeAllowsWrites(mode);
+  const observationOnly = isObservationOnlyMode(mode);
 
   const consecutiveRpcErrors = input.consecutiveRpcErrors ?? 0;
   const consecutiveRpcErrorThreshold = input.consecutiveRpcErrorThreshold ?? 3;
 
   // Build a lookup map for the extended health data.
   const healthMap = new Map(chainHealthData.map((d) => [d.chain, d]));
+
+  // Build a lookup map for operation health inputs.
+  const operationInputMap = new Map(chainOperationHealth.map((d) => [d.chain, d]));
 
   const chains: ChainTelemetry[] = chainLastEventSeconds.map(({ chain, lastEventSeconds }) => {
     const health = healthMap.get(chain);
@@ -418,6 +617,18 @@ export function computeResolverTelemetry(input: ComputeTelemetryInput): Resolver
     const eventLive = secondsSinceLastEvent !== null && secondsSinceLastEvent <= staleAfterSeconds;
     const live = eventLive || (hasPollProgress && progressState === "idle");
 
+    // ── Operation health (issue #1298) ─────────────────────────────────────
+    const opInput = operationInputMap.get(chain);
+    const operationHealth = classifyChainOperationHealth(
+      {
+        chain,
+        operations: opInput?.operations ?? {},
+        lastCheckSeconds: opInput?.lastCheckSeconds ?? null,
+        timeoutSeconds: opInput?.timeoutSeconds,
+      },
+      nowSeconds,
+    );
+
     return {
       chain,
       secondsSinceLastEvent,
@@ -432,6 +643,7 @@ export function computeResolverTelemetry(input: ComputeTelemetryInput): Resolver
       progressStaleAfterSeconds,
       secondsSinceLastPoll,
       secondsSinceLastProcessedEvent,
+      operationHealth,
     };
   });
 
@@ -440,6 +652,14 @@ export function computeResolverTelemetry(input: ComputeTelemetryInput): Resolver
   const stalledChains = chains
     .filter((c) => c.progressState === "stale" || c.progressState === "degraded")
     .map((c) => c.chain);
+
+  const operationHealth = chains.map((c) => c.operationHealth);
+  const unavailableChains = operationHealth
+    .filter((o) => o.state === "unavailable")
+    .map((o) => o.chain);
+  const degradedOperationChains = operationHealth
+    .filter((o) => o.state === "degraded")
+    .map((o) => o.chain);
 
   const base = {
     supervisorState,
@@ -452,6 +672,13 @@ export function computeResolverTelemetry(input: ComputeTelemetryInput): Resolver
     totalMissedEventBatches,
     unhealthyChains,
     stalledChains,
+    operationHealth,
+    unavailableChains,
+    degradedOperationChains,
+    mode,
+    observationOnly,
+    writesEnabled,
+    settlementDisabled: observationOnly,
   };
 
   // ── INACTIVE: supervisor is not running ───────────────────────────────────
@@ -520,7 +747,25 @@ export function computeResolverTelemetry(input: ComputeTelemetryInput): Resolver
     };
   }
 
-  return { ...base, state: "connected", reason: "all chains live, no elevated failures" };
+  // Required operation failures block order processing on the affected chain.
+  // Optional capability failures (e.g. write) are reported per chain but do
+  // not mark the resolver degraded or unrelated chains unavailable.
+  if (unavailableChains.length > 0) {
+    return {
+      ...base,
+      state: "degraded",
+      reason: `required operations failing on: ${unavailableChains.join(", ")}`,
+    };
+  }
+
+  const modeNote = observationOnly
+    ? ` (${mode} mode: observation only, no settlement)`
+    : "";
+  return {
+    ...base,
+    state: "connected",
+    reason: `all chains live, no elevated failures${modeNote}`,
+  };
 }
 
 // ── StalenessMonitor (issue #769) ─────────────────────────────────────────────
@@ -553,6 +798,10 @@ export class StalenessMonitor {
   private readonly startedAt = new Map<string, number>();
   private readonly listenerKinds = new Map<string, ListenerKind>();
   private readonly progressThresholds = new Map<string, number>();
+  // Operation health tracking (issue #1298)
+  private readonly operationStatus = new Map<string, Partial<Record<ChainOperation, OperationHealthStatus>>>();
+  private readonly operationLastCheck = new Map<string, number>();
+  private readonly operationTimeouts = new Map<string, number>();
 
   constructor(opts: StalenessMonitorOptions = {}) {
     for (const [chain, seconds] of Object.entries(opts.progressStaleAfterSeconds ?? {})) {
@@ -586,6 +835,38 @@ export class StalenessMonitor {
   }
 
   /**
+   * Record the outcome of an operation health check for `chain` (issue #1298).
+   * Updates the per-operation status and the last-check timestamp.
+   */
+  recordOperationHealth(
+    chain: string,
+    operation: ChainOperation,
+    status: OperationHealthStatus,
+    timeoutSeconds?: number,
+  ): void {
+    const current = this.operationStatus.get(chain) ?? {};
+    current[operation] = status;
+    this.operationStatus.set(chain, current);
+    this.operationLastCheck.set(chain, Math.floor(Date.now() / 1000));
+    if (timeoutSeconds !== undefined) {
+      this.operationTimeouts.set(chain, timeoutSeconds);
+    }
+  }
+
+  /**
+   * Snapshot the current per-chain operation health inputs for use by the
+   * telemetry collector.
+   */
+  snapshotOperationHealth(): ChainOperationHealthInput[] {
+    return Array.from(this.operationStatus.keys()).map((chain) => ({
+      chain,
+      operations: { ...(this.operationStatus.get(chain) ?? {}) },
+      lastCheckSeconds: this.operationLastCheck.get(chain) ?? null,
+      timeoutSeconds: this.operationTimeouts.get(chain),
+    }));
+  }
+
+  /**
    * Record a healthy tick for `chain`: a successful poll (`source="poll"`, the
    * default) or a live event (`source="event"`). Resets the consecutive-failure
    * counter, updates the healthy-tick timestamp and the matching progress
@@ -599,367 +880,4 @@ export class StalenessMonitor {
 
     listenerLastHealthyTimestampSeconds.set({ chain }, nowSeconds);
     listenerStalenessSeconds.set({ chain }, 0);
-    listenerConsecutiveFailures.set({ chain }, 0);
-
-    this._publishHealthState(chain, "healthy");
-
-    if (source === "event") {
-      this._stampProcessedEvent(chain, nowSeconds);
-    } else {
-      this.lastPollSuccess.set(chain, nowSeconds);
-      listenerLastPollSuccessTimestampSeconds.set(
-        { chain, listener: this.listenerKindFor(chain) },
-        nowSeconds,
-      );
-    }
-    this._publishProgress(chain, nowSeconds);
-  }
-
-  /**
-   * Record that an event was handed to the listener's handlers. Poll-based
-   * listeners call this per event and `recordHealthyTick(chain)` once the
-   * poll completes.
-   */
-  recordEventProcessed(chain: string): void {
-    const nowSeconds = Math.floor(Date.now() / 1000);
-    this._stampProcessedEvent(chain, nowSeconds);
-    this._publishProgress(chain, nowSeconds);
-  }
-
-  /**
-   * Record a poll failure for `chain`.
-   * Increments the consecutive-failure counter and publishes updated metrics.
-   */
-  recordFailure(chain: string): void {
-    const current = this.consecutiveFailures.get(chain) ?? 0;
-    const next = current + 1;
-    this.consecutiveFailures.set(chain, next);
-
-    listenerConsecutiveFailures.set({ chain }, next);
-
-    // State transitions after threshold
-    if (next >= 3) {
-      this._publishHealthState(chain, "degraded");
-    }
-    this._publishProgress(chain);
-  }
-
-  /**
-   * Record that a batch of events was missed (RPC history-window overflow or
-   * reconnect gap) for `chain`. `reason` is the error classification for
-   * the `resolver_missed_events_total` counter label.
-   */
-  recordMissedBatch(chain: string, reason: string): void {
-    const current = this.missedBatches.get(chain) ?? 0;
-    this.missedBatches.set(chain, current + 1);
-
-    missedEventsTotal.inc({ chain, reason });
-    this._publishHealthState(chain, "degraded");
-  }
-
-  /**
-   * Mark a chain listener as stopped (activeListeners went to 0).
-   */
-  recordStopped(chain: string): void {
-    this.activeState.set(chain, false);
-    this._publishHealthState(chain, "stopped");
-    this._publishProgress(chain);
-  }
-
-  /**
-   * Mark a chain listener as started / reactivated. `kind` sets the
-   * `listener` label; it defaults to the chain's known listener kind.
-   */
-  recordStarted(chain: string, kind?: ListenerKind): void {
-    this.activeState.set(chain, true);
-    if (kind) this.listenerKinds.set(chain, kind);
-    // Progress age counts from start until the first poll or event.
-    const nowSeconds = Math.floor(Date.now() / 1000);
-    this.startedAt.set(chain, nowSeconds);
-    // Do not automatically mark as healthy — wait for first successful tick.
-    this._publishProgress(chain, nowSeconds);
-  }
-
-  /**
-   * Update the staleness gauge for all known chains. Called periodically
-   * (e.g. every telemetry collection cycle) to keep the gauge current even
-   * when no new events arrive.
-   */
-  updateStalenessGauges(staleAfterSeconds: number): void {
-    const nowSeconds = Math.floor(Date.now() / 1000);
-    for (const [chain, lastTick] of this.lastHealthyTick) {
-      const staleness = Math.max(0, nowSeconds - lastTick);
-      listenerStalenessSeconds.set({ chain }, staleness);
-
-      const isActive = this.activeState.get(chain) ?? true;
-      const consecutiveFails = this.consecutiveFailures.get(chain) ?? 0;
-      const healthState = computeChainHealthState({
-        isActive,
-        secondsSinceLastHealthyTick: staleness,
-        consecutiveFailures: consecutiveFails,
-        staleAfterSeconds,
-      });
-      this._publishHealthState(chain, healthState);
-    }
-
-    // Progress age must keep counting even when nothing new is recorded.
-    this.refreshProgressGauges(nowSeconds);
-  }
-
-  /**
-   * Snapshot the current per-chain health data for use by the telemetry collector.
-   */
-  snapshotChainData(): Required<ChainHealthData>[] {
-    return this._knownChains().map((chain) => ({
-      chain,
-      lastHealthyTickSeconds: this.lastHealthyTick.get(chain) ?? null,
-      consecutiveFailures: this.consecutiveFailures.get(chain) ?? 0,
-      missedEventBatches: this.missedBatches.get(chain) ?? 0,
-      isActive: this.activeState.get(chain) ?? true,
-      listener: this.listenerKindFor(chain),
-      lastPollSuccessSeconds: this.lastPollSuccess.get(chain) ?? null,
-      lastProcessedEventSeconds: this.lastProcessedEvent.get(chain) ?? null,
-      startedAtSeconds: this.startedAt.get(chain) ?? null,
-      progressStaleAfterSeconds: this.progressThresholdFor(chain),
-    }));
-  }
-
-  /** Recompute progress age/state gauges for every known chain. */
-  refreshProgressGauges(nowSeconds = Math.floor(Date.now() / 1000)): void {
-    for (const chain of this._knownChains()) {
-      this._publishProgress(chain, nowSeconds);
-    }
-  }
-
-  /**
-   * Progress state for `chain` at `nowSeconds` (defaults to the current time).
-   */
-  progressStateFor(chain: string, nowSeconds = Math.floor(Date.now() / 1000)): ListenerProgressState {
-    return classifyListenerProgress(this._progressInput(chain, nowSeconds));
-  }
-
-  // ── Private ─────────────────────────────────────────────────────────────────
-
-  private _knownChains(): string[] {
-    return Array.from(
-      new Set([
-        ...this.lastHealthyTick.keys(),
-        ...this.consecutiveFailures.keys(),
-        ...this.missedBatches.keys(),
-        ...this.activeState.keys(),
-        ...this.lastPollSuccess.keys(),
-        ...this.lastProcessedEvent.keys(),
-        ...this.startedAt.keys(),
-      ]),
-    );
-  }
-
-  private _stampProcessedEvent(chain: string, nowSeconds: number): void {
-    this.lastProcessedEvent.set(chain, nowSeconds);
-    listenerLastProcessedEventTimestampSeconds.set(
-      { chain, listener: this.listenerKindFor(chain) },
-      nowSeconds,
-    );
-  }
-
-  private _progressInput(chain: string, nowSeconds: number): ListenerProgressInput {
-    const ageFrom = (ts: number | undefined) =>
-      ts === undefined ? null : Math.max(0, nowSeconds - ts);
-    return {
-      isActive: this.activeState.get(chain) ?? true,
-      consecutiveFailures: this.consecutiveFailures.get(chain) ?? 0,
-      secondsSinceLastPoll: ageFrom(this.lastPollSuccess.get(chain)),
-      secondsSinceLastEvent: ageFrom(this.lastProcessedEvent.get(chain)),
-      secondsSinceStart: ageFrom(this.startedAt.get(chain)),
-      staleAfterSeconds: this.progressThresholdFor(chain),
-    };
-  }
-
-  /** Publish progress age, threshold and enum-style progress state for `chain`. */
-  private _publishProgress(chain: string, nowSeconds = Math.floor(Date.now() / 1000)): void {
-    const labels = { chain, listener: this.listenerKindFor(chain) };
-    const input = this._progressInput(chain, nowSeconds);
-    const state = classifyListenerProgress(input);
-    const age = computeProgressAgeSeconds(input);
-
-    listenerProgressStaleThresholdSeconds.set(labels, input.staleAfterSeconds);
-    if (age !== null) listenerProgressAgeSeconds.set(labels, age);
-    for (const candidate of LISTENER_PROGRESS_STATES) {
-      listenerProgressState.set({ ...labels, state: candidate }, candidate === state ? 1 : 0);
-    }
-  }
-
-  /** Publish health state as enum-style gauge and emit a transition counter if the state changed. */
-  private _publishHealthState(chain: string, newState: ListenerHealthState): void {
-    const prevState = this.prevHealthState.get(chain);
-
-    // Emit transition counter only on actual state change.
-    if (prevState !== undefined && prevState !== newState) {
-      listenerHealthTransitionsTotal.inc({ chain, from: prevState, to: newState });
-    }
-
-    this.prevHealthState.set(chain, newState);
-
-    // Set enum-style gauge: 1 for current state, 0 for all others.
-    for (const candidate of LISTENER_HEALTH_STATES) {
-      listenerHealthState.set({ chain, state: candidate }, candidate === newState ? 1 : 0);
-    }
-  }
-}
-
-// ── Global singleton monitor (shared across listeners) ────────────────────────
-
-/**
- * Process-level singleton `StalenessMonitor`.
- *
- * Listeners import this directly to record ticks and failures without needing
- * to thread the monitor through every call site. The telemetry collector reads
- * from it via `globalStalenessMonitor.snapshotChainData()`.
- */
-export const globalStalenessMonitor = new StalenessMonitor({
-  progressStaleAfterSeconds: progressThresholdsFromEnv(),
-});
-
-// Keep progress-age gauges current on every /metrics scrape.
-onProgressScrape(() => globalStalenessMonitor.refreshProgressGauges());
-
-// ── Metrics-backed collection ─────────────────────────────────────────────────
-
-export interface CollectTelemetryDeps {
-  supervisor: Supervisor;
-  /** Chains to report liveness for, e.g. ["ethereum", "soroban"]. */
-  chains: string[];
-  /** Defaults to 300s (5 minutes). */
-  staleAfterSeconds?: number;
-  /** Defaults to 3. */
-  degradedFailureThreshold?: number;
-  /**
-   * Optional staleness monitor override. Defaults to the global singleton.
-   * Pass an explicit instance in tests to isolate state.
-   */
-  stalenessMonitor?: StalenessMonitor;
-  /** Optional logger for state-transition log lines. */
-  log?: Pick<Logger, "info" | "warn" | "error">;
-}
-
-/**
- * Tracks cumulative counter totals across calls so `recentFailureCount` /
- * `recentRetryCount` reflect activity since the *last* collection rather
- * than an ever-growing total that would eventually trip "degraded"
- * permanently on any long-lived process.
- *
- * Also tracks state transitions and emits log lines on every change so
- * operators can see exactly when and why the resolver's liveness state
- * changed without having to correlate metrics dashboards.
- */
-export class ResolverTelemetryCollector {
-  private lastFailureTotal = 0;
-  private lastRetryTotal = 0;
-  private lastState: ResolverTelemetryState | null = null;
-
-  async collect(deps: CollectTelemetryDeps): Promise<ResolverTelemetrySnapshot> {
-    const staleAfterSeconds = deps.staleAfterSeconds ?? 300;
-    const degradedFailureThreshold = deps.degradedFailureThreshold ?? 3;
-    const monitor = deps.stalenessMonitor ?? globalStalenessMonitor;
-    const nowSeconds = Math.floor(Date.now() / 1000);
-
-    const [lastEventMetric, failuresMetric, retriesMetric, activeOpsMetric] = await Promise.all([
-      listenerLastEventTimestampSeconds.get(),
-      operationFailuresTotal.get(),
-      retryAttemptsTotal.get(),
-      activeOperations.get(),
-    ]);
-
-    const chainLastEventSeconds = deps.chains.map((chain) => {
-      const match = lastEventMetric.values.find((v) => v.labels.chain === chain);
-      return { chain, lastEventSeconds: match ? match.value : null };
-    });
-
-    const failureTotal = sumValues(failuresMetric.values);
-    const retryTotal = sumValues(retriesMetric.values);
-    const commandQueueDepth = sumValues(activeOpsMetric.values);
-
-    const recentFailureCount = Math.max(0, failureTotal - this.lastFailureTotal);
-    const recentRetryCount = Math.max(0, retryTotal - this.lastRetryTotal);
-    this.lastFailureTotal = failureTotal;
-    this.lastRetryTotal = retryTotal;
-
-    // Pull per-chain health data from the staleness monitor.
-    const chainHealthData = monitor.snapshotChainData();
-
-    // Update staleness gauges as a side-effect of collection.
-    monitor.updateStalenessGauges(staleAfterSeconds);
-
-    const snapshot = computeResolverTelemetry({
-      supervisorState: deps.supervisor.state,
-      restarts: deps.supervisor.restarts,
-      nowSeconds,
-      chainLastEventSeconds,
-      staleAfterSeconds,
-      recentFailureCount,
-      recentRetryCount,
-      commandQueueDepth,
-      degradedFailureThreshold,
-      chainHealthData,
-    });
-
-    publishResolverTelemetryMetric(snapshot.state);
-
-    // ── State-transition logging ──────────────────────────────────────────
-    if (snapshot.state !== this.lastState) {
-      if (deps.log) {
-        const level = stateLogLevel(snapshot.state);
-        deps.log[level](
-          {
-            previousState: this.lastState ?? "unknown",
-            newState: snapshot.state,
-            reason: snapshot.reason,
-            supervisorState: snapshot.supervisorState,
-            restarts: snapshot.restarts,
-            recentFailureCount: snapshot.recentFailureCount,
-            consecutiveRpcErrors: snapshot.consecutiveRpcErrors,
-            chains: snapshot.chains,
-          },
-          `resolver liveness state transition: ${this.lastState ?? "unknown"} → ${snapshot.state}`,
-        );
-      }
-      this.lastState = snapshot.state;
-    }
-
-    return snapshot;
-  }
-}
-
-// ── Helpers ───────────────────────────────────────────────────────────────────
-
-function sumValues(values: Array<{ value: number }>): number {
-  return values.reduce((sum, v) => sum + v.value, 0);
-}
-
-/** Set the `resolver_runtime_state_info` gauge so only the current state reads 1. */
-function publishResolverTelemetryMetric(state: ResolverTelemetryState): void {
-  for (const candidate of RESOLVER_TELEMETRY_STATES) {
-    resolverRuntimeStateInfo.set({ state: candidate }, candidate === state ? 1 : 0);
-  }
-}
-
-/**
- * Map a telemetry state to the appropriate log level.
- *
- * - CONNECTED  → info  (normal operation, worth noting on first transition)
- * - STALE      → warn  (chain has gone quiet; investigate but not urgent)
- * - DEGRADED   → warn  (active errors or restarts; needs attention)
- * - INACTIVE   → error (resolver has stopped entirely)
- */
-function stateLogLevel(state: ResolverTelemetryState): "info" | "warn" | "error" {
-  switch (state) {
-    case "connected":
-      return "info";
-    case "stale":
-      return "warn";
-    case "degraded":
-      return "warn";
-    case "inactive":
-      return "error";
-  }
-}
+    listenerConsecutiveFailures.set({ chain },

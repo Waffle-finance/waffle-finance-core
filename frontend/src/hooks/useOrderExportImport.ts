@@ -90,6 +90,179 @@ const STORAGE_WARN_BYTES = 5 * 1024 * 1024; // 5 MB
 /** Hard cap on the number of imported rows kept in localStorage. */
 const MAX_IMPORTED_ROWS = 1_000;
 
+// ─── Import hardening limits ────────────────────────────────────────────────
+//
+// Imported files are user-controlled input.  These limits are applied *before*
+// any expensive parsing/validation/rendering so oversized or structurally
+// abusive payloads are rejected cheaply.  Values are chosen to comfortably
+// accommodate valid current export payloads (see buildJsonFromTransactions /
+// buildCsvFromTransactions) while bounding memory and recursion depth.
+
+/** Maximum accepted import file size in bytes. */
+export const MAX_IMPORT_BYTES = 5 * 1024 * 1024; // 5 MB
+/** Maximum nesting depth for JSON import payloads. */
+export const MAX_IMPORT_DEPTH = 16;
+/** Maximum number of collection entries (array items / object keys) in a payload. */
+export const MAX_IMPORT_COLLECTION_ENTRIES = 10_000;
+/** Maximum length of any single string value in an import payload. */
+export const MAX_IMPORT_STRING_LENGTH = 4_096;
+/** Maximum number of rows accepted from a single import file. */
+export const MAX_IMPORT_ROWS = 5_000;
+
+/** Concise, user-facing error raised when an import violates a hard limit. */
+export class ImportLimitError extends Error {
+  constructor(message: string) {
+    super(message);
+    this.name = 'ImportLimitError';
+  }
+}
+
+/**
+ * Decode raw file bytes as strict UTF-8.  Malformed byte sequences are
+ * rejected rather than silently replaced with U+FFFD, which could otherwise
+ * produce confusing parser failures downstream.
+ */
+function decodeUtf8Strict(buffer: ArrayBuffer): string {
+  try {
+    return new TextDecoder('utf-8', { fatal: true }).decode(buffer);
+  } catch {
+    throw new ImportLimitError(
+      'File is not valid UTF-8 text. Please re-export the file and try again.',
+    );
+  }
+}
+
+/**
+ * Cheap structural scan of a JSON text payload performed *before* JSON.parse.
+ *
+ * Walks the raw characters tracking string state, nesting depth and the number
+ * of collection entries, and rejects payloads that exceed the configured
+ * limits.  This avoids allocating a huge object graph for abusive input.
+ */
+function assertJsonStructureWithinLimits(text: string): void {
+  let depth = 0;
+  let entries = 0;
+  let inString = false;
+  let escaped = false;
+  let stringLength = 0;
+
+  for (let i = 0; i < text.length; i++) {
+    const ch = text[i];
+
+    if (inString) {
+      if (escaped) {
+        escaped = false;
+      } else if (ch === '\\') {
+        escaped = true;
+      } else if (ch === '"') {
+        inString = false;
+        stringLength = 0;
+      } else {
+        stringLength++;
+        if (stringLength > MAX_IMPORT_STRING_LENGTH) {
+          throw new ImportLimitError(
+            `Import contains a string longer than ${MAX_IMPORT_STRING_LENGTH} characters.`,
+          );
+        }
+      }
+      continue;
+    }
+
+    if (ch === '"') {
+      inString = true;
+      stringLength = 0;
+    } else if (ch === '{' || ch === '[') {
+      depth++;
+      if (depth > MAX_IMPORT_DEPTH) {
+        throw new ImportLimitError(
+          `Import data is nested too deeply (limit: ${MAX_IMPORT_DEPTH} levels).`,
+        );
+      }
+    } else if (ch === '}' || ch === ']') {
+      depth = Math.max(0, depth - 1);
+    } else if (ch === ',' || ch === ':') {
+      entries++;
+      if (entries > MAX_IMPORT_COLLECTION_ENTRIES) {
+        throw new ImportLimitError(
+          `Import data contains too many entries (limit: ${MAX_IMPORT_COLLECTION_ENTRIES}).`,
+        );
+      }
+    }
+  }
+}
+
+/**
+ * Validate a parsed JSON value against depth / collection / string-length
+ * limits.  Complements the pre-parse text scan for values that only become
+ * visible after decoding (e.g. escaped sequences).
+ */
+function assertValueWithinLimits(value: unknown, depth = 0): void {
+  if (depth > MAX_IMPORT_DEPTH) {
+    throw new ImportLimitError(
+      `Import data is nested too deeply (limit: ${MAX_IMPORT_DEPTH} levels).`,
+    );
+  }
+  if (typeof value === 'string') {
+    if (value.length > MAX_IMPORT_STRING_LENGTH) {
+      throw new ImportLimitError(
+        `Import contains a string longer than ${MAX_IMPORT_STRING_LENGTH} characters.`,
+      );
+    }
+    return;
+  }
+  if (Array.isArray(value)) {
+    if (value.length > MAX_IMPORT_COLLECTION_ENTRIES) {
+      throw new ImportLimitError(
+        `Import data contains too many entries (limit: ${MAX_IMPORT_COLLECTION_ENTRIES}).`,
+      );
+    }
+    for (const item of value) assertValueWithinLimits(item, depth + 1);
+    return;
+  }
+  if (value !== null && typeof value === 'object') {
+    const keys = Object.keys(value as Record<string, unknown>);
+    if (keys.length > MAX_IMPORT_COLLECTION_ENTRIES) {
+      throw new ImportLimitError(
+        `Import data contains too many entries (limit: ${MAX_IMPORT_COLLECTION_ENTRIES}).`,
+      );
+    }
+    for (const key of keys) {
+      if (key.length > MAX_IMPORT_STRING_LENGTH) {
+        throw new ImportLimitError(
+          `Import contains a key longer than ${MAX_IMPORT_STRING_LENGTH} characters.`,
+        );
+      }
+      assertValueWithinLimits((value as Record<string, unknown>)[key], depth + 1);
+    }
+  }
+}
+
+/** Enforce row-count and per-cell length limits on parsed CSV/JSON rows. */
+function assertRowsWithinLimits(
+  rows: Array<Record<string, unknown>>,
+): void {
+  if (rows.length > MAX_IMPORT_ROWS) {
+    throw new ImportLimitError(
+      `Import contains too many rows (limit: ${MAX_IMPORT_ROWS}).`,
+    );
+  }
+  for (const row of rows) {
+    for (const key of Object.keys(row)) {
+      if (key.length > MAX_IMPORT_STRING_LENGTH) {
+        throw new ImportLimitError(
+          `Import contains a column name longer than ${MAX_IMPORT_STRING_LENGTH} characters.`,
+        );
+      }
+      const val = row[key];
+      if (typeof val === 'string' && val.length > MAX_IMPORT_STRING_LENGTH) {
+        throw new ImportLimitError(
+          `Import contains a value longer than ${MAX_IMPORT_STRING_LENGTH} characters.`,
+        );
+      }
+    }
+  }
+}
+
 // ─── Helpers ───────────────────────────────────────────────────────────────
 
 function escapeCsvCell(value: string): string {
@@ -282,6 +455,11 @@ export function validateImportRow(
  * Imported rows carry a visual indicator via `isImported: true` (tracked in
  * localStorage alongside the row, not on the Transaction type itself —
  * the Transaction type is owned by the cache hook and we must not modify it).
+ *
+ * Security note: imported labels/metadata (beneficiary, refundAddress, etc.)
+ * are display-only.  They are rendered as plain text by the history UI and are
+ * never used to construct or sign transactions — transaction parameters are
+ * always sourced from validated protocol fields.
  */
 function importRowToTransaction(row: ImportRow): Transaction {
   const isEthSrc = row.direction === 'eth-to-xlm';
@@ -311,14 +489,33 @@ function parseCsvText(text: string): Array<Record<string, string>> {
   const lines = text.split(/\r?\n/).filter((l) => l.trim() !== '');
   if (lines.length < 2) return []; // header only or empty
 
+  if (lines.length - 1 > MAX_IMPORT_ROWS) {
+    throw new ImportLimitError(
+      `Import contains too many rows (limit: ${MAX_IMPORT_ROWS}).`,
+    );
+  }
+
   const headers = parseCsvLine(lines[0]).map((h) => h.trim());
+  for (const header of headers) {
+    if (header.length > MAX_IMPORT_STRING_LENGTH) {
+      throw new ImportLimitError(
+        `Import contains a column name longer than ${MAX_IMPORT_STRING_LENGTH} characters.`,
+      );
+    }
+  }
   const rows: Array<Record<string, string>> = [];
 
   for (let i = 1; i < lines.length; i++) {
     const cells = parseCsvLine(lines[i]);
     const row: Record<string, string> = {};
     headers.forEach((header, j) => {
-      row[header] = cells[j] ?? '';
+      const cell = cells[j] ?? '';
+      if (cell.length > MAX_IMPORT_STRING_LENGTH) {
+        throw new ImportLimitError(
+          `Import contains a value longer than ${MAX_IMPORT_STRING_LENGTH} characters.`,
+        );
+      }
+      row[header] = cell;
     });
     rows.push(row);
   }
@@ -332,9 +529,23 @@ function parseCsvText(text: string): Array<Record<string, string>> {
  *  - The full export envelope { orders: [...] } produced by the coordinator
  */
 function parseJsonText(text: string): Array<Record<string, unknown>> {
-  const parsed: unknown = JSON.parse(text);
+  // Reject structurally abusive payloads before allocating the object graph.
+  assertJsonStructureWithinLimits(text);
 
-  if (Array.isArray(parsed)) return parsed as Array<Record<string, unknown>>;
+  let parsed: unknown;
+  try {
+    parsed = JSON.parse(text);
+  } catch {
+    throw new ImportLimitError('File is not valid JSON.');
+  }
+
+  assertValueWithinLimits(parsed);
+
+  if (Array.isArray(parsed)) {
+    const rows = parsed as Array<Record<string, unknown>>;
+    assertRowsWithinLimits(rows);
+    return rows;
+  }
 
   if (
     parsed !== null &&
@@ -343,16 +554,25 @@ function parseJsonText(text: string): Array<Record<string, unknown>> {
     Array.isArray((parsed as { orders: unknown }).orders)
   ) {
     const envelope = parsed as { orders: Array<Record<string, unknown>> };
+    if (envelope.orders.length > MAX_IMPORT_ROWS) {
+      throw new ImportLimitError(
+        `Import contains too many rows (limit: ${MAX_IMPORT_ROWS}).`,
+      );
+    }
     // Each element may have a nested `raw` field from the client-side exporter
-    return envelope.orders.map((entry) => {
+    const rows = envelope.orders.map((entry) => {
       if (entry['raw'] && typeof entry['raw'] === 'object') {
         return { ...entry, ...(entry['raw'] as Record<string, unknown>) };
       }
       return entry;
     });
+    assertRowsWithinLimits(rows);
+    return rows;
   }
 
-  throw new Error('Unrecognised JSON format. Expected an array or { orders: [...] } envelope.');
+  throw new ImportLimitError(
+    'Unrecognised JSON format. Expected an array or { orders: [...] } envelope.',
+  );
 }
 
 // ─── localStorage helpers ──────────────────────────────────────────────────
@@ -555,7 +775,23 @@ export function useOrderExportImport(): UseOrderExportImportReturn {
       setImportError(null);
       setIsImporting(true);
       try {
-        const text = await file.text();
+        // Enforce the byte-size limit before reading the file into memory.
+        if (file.size > MAX_IMPORT_BYTES) {
+          throw new ImportLimitError(
+            `File is too large (limit: ${Math.floor(MAX_IMPORT_BYTES / (1024 * 1024))} MB).`,
+          );
+        }
+
+        const buffer = await file.arrayBuffer();
+        if (buffer.byteLength > MAX_IMPORT_BYTES) {
+          throw new ImportLimitError(
+            `File is too large (limit: ${Math.floor(MAX_IMPORT_BYTES / (1024 * 1024))} MB).`,
+          );
+        }
+
+        // Strict UTF-8 decoding rejects malformed encodings up front.
+        const text = decodeUtf8Strict(buffer);
+
         let rawRows: Array<Record<string, string | number | null | undefined>>;
 
         const name = file.name.toLowerCase();
@@ -567,9 +803,17 @@ export function useOrderExportImport(): UseOrderExportImportReturn {
           // Best-effort: try JSON then CSV
           try {
             rawRows = parseJsonText(text) as Array<Record<string, string | number | null | undefined>>;
-          } catch {
+          } catch (jsonErr) {
+            // Only fall back to CSV for format errors, never for limit violations.
+            if (jsonErr instanceof ImportLimitError) throw jsonErr;
             rawRows = parseCsvText(text) as Array<Record<string, string>>;
           }
+        }
+
+        if (rawRows.length > MAX_IMPORT_ROWS) {
+          throw new ImportLimitError(
+            `Import contains too many rows (limit: ${MAX_IMPORT_ROWS}).`,
+          );
         }
 
         if (rawRows.length === 0) {
@@ -588,7 +832,11 @@ export function useOrderExportImport(): UseOrderExportImportReturn {
           totalRows: rawRows.length,
         };
       } catch (err) {
-        const msg = err instanceof Error ? err.message : 'Failed to parse file';
+        // Surface a concise message; never log or echo imported file content.
+        const msg =
+          err instanceof ImportLimitError
+            ? err.message
+            : 'Failed to parse file. Please check the file format and try again.';
         setImportError(msg);
         throw new Error(msg);
       } finally {

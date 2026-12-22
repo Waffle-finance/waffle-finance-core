@@ -441,6 +441,90 @@ export const orderEligibilityDecisionsTotal = new Counter({
   registers: [registry],
 });
 
+// ── Chain-client operation health (issue #1298) ───────────────────────────────
+
+/**
+ * Enum-style gauge describing the health of a single chain-client operation.
+ * Exactly one `state` series is 1 per (chain, operation); all others are 0.
+ *
+ * Operations:
+ *   connectivity — the RPC endpoint is reachable at all.
+ *   read         — required reads (order state, event history) succeed.
+ *   write        — optional write capability (simulation / submission) succeeds.
+ *
+ * States: ok, degraded, unavailable, skipped, unknown.
+ *
+ * `required` is "true" for operations whose failure blocks order processing
+ * (connectivity, read) and "false" for optional capabilities (write), so a
+ * failing optional capability never marks an unrelated chain unavailable.
+ */
+export const chainOperationHealth = new Gauge({
+  name: "resolver_chain_operation_health",
+  help: "Per-chain operation health (1 = current state). States: ok, degraded, unavailable, skipped, unknown.",
+  labelNames: ["chain", "operation", "required", "state"] as const,
+  registers: [registry],
+});
+
+/**
+ * Duration of the most recent health probe for a chain operation, in seconds.
+ * Lets operators compare probe latency against the configured timeout budget.
+ */
+export const chainOperationProbeDurationSeconds = new Gauge({
+  name: "resolver_chain_operation_probe_duration_seconds",
+  help: "Duration of the most recent health probe per chain operation, in seconds.",
+  labelNames: ["chain", "operation"] as const,
+  registers: [registry],
+});
+
+/**
+ * Configured timeout budget for a chain operation probe, in seconds. Exported
+ * so alerts compare against the deployed configuration.
+ */
+export const chainOperationProbeTimeoutSeconds = new Gauge({
+  name: "resolver_chain_operation_probe_timeout_seconds",
+  help: "Configured timeout budget for chain operation health probes, in seconds.",
+  labelNames: ["chain", "operation"] as const,
+  registers: [registry],
+});
+
+/**
+ * Enum-style gauge for the resolver's execution mode. Exactly one `mode`
+ * series is 1 at a time.
+ *
+ * Modes:
+ *   normal   — reads and writes enabled.
+ *   safe     — read-only: all on-chain writes are blocked (issue #1299).
+ *   dry_run  — decisions are evaluated but nothing is signed or broadcast (issue #1302).
+ */
+export const resolverMode = new Gauge({
+  name: "resolver_mode",
+  help: "Resolver execution mode (1 = current mode). Modes: normal, safe, dry_run.",
+  labelNames: ["mode"] as const,
+  registers: [registry],
+});
+
+/**
+ * Total on-chain writes refused by the resolver write policy (safe mode or
+ * dry-run), by chain and the action that was blocked.
+ */
+export const writesBlockedTotal = new Counter({
+  name: "resolver_writes_blocked_total",
+  help: "Total resolver-initiated on-chain writes blocked by the write policy, by chain, action and mode.",
+  labelNames: ["chain", "action", "mode"] as const,
+  registers: [registry],
+});
+
+/**
+ * Total dry-run candidate decisions, by chain, action and outcome
+ * (planned, rejected, unavailable). Dry-run decisions never settle orders.
+ */
+export const dryRunDecisionsTotal = new Counter({
+  name: "resolver_dry_run_decisions_total",
+  help: "Total dry-run candidate execution decisions, by chain, action and outcome (planned, rejected, unavailable).",
+  labelNames: ["chain", "action", "outcome"] as const,
+  registers: [registry],
+});
+
 // ── Signing key rotation (issue #1091) ────────────────────────────────────────
 
 export const signingKeys = new Gauge({
@@ -490,6 +574,13 @@ export const resolverMetrics = {
   workInFlight,
   workQueueDepth,
   orderEligibilityDecisionsTotal,
+  // chain-client operation health and execution mode (issues #1298, #1299, #1302)
+  chainOperationHealth,
+  chainOperationProbeDurationSeconds,
+  chainOperationProbeTimeoutSeconds,
+  resolverMode,
+  writesBlockedTotal,
+  dryRunDecisionsTotal,
   signingKeys,
   keyRotationEventsTotal,
 } as const;

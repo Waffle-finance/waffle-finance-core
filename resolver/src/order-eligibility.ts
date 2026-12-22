@@ -45,11 +45,36 @@ export type IneligibleReason =
   | "registry_unavailable"
   | "registry_stale"
   | "not_active"
-  | "not_accepted";
+  | "not_accepted"
+  | "safe_mode"
+  | "dry_run";
 
 export type Eligibility =
   | { eligible: true; basis: "registry_active" | "registry_not_configured" | "in_flight" }
   | { eligible: false; reason: IneligibleReason; state?: ResolverLifecycleState };
+
+/**
+ * Operational execution mode for the resolver.
+ *
+ * - `live`: normal operation; eligible work may be submitted on-chain.
+ * - `safe`: read-only observation.  No resolver-initiated on-chain write is
+ *   permitted; eligibility is still evaluated so candidate state is reported.
+ * - `dry_run`: decision logic runs and is reported, but nothing is signed or
+ *   broadcast.  Output is explicitly labelled as simulation.
+ */
+export type ResolverExecutionMode = "live" | "safe" | "dry_run";
+
+/** True when the mode forbids any resolver-initiated on-chain write. */
+export function isReadOnlyMode(mode: ResolverExecutionMode): boolean {
+  return mode === "safe" || mode === "dry_run";
+}
+
+/** The ineligibility reason that corresponds to a read-only execution mode. */
+export function readOnlyReason(mode: ResolverExecutionMode): "safe_mode" | "dry_run" | null {
+  if (mode === "safe") return "safe_mode";
+  if (mode === "dry_run") return "dry_run";
+  return null;
+}
 
 export type RecoveryAction = "claim" | "refund";
 
@@ -57,6 +82,8 @@ export interface OrderEligibilityGateOptions {
   monitor: RegistryStatusSource;
   log: Logger;
   now?: () => number;
+  /** Execution mode; defaults to `live`.  Read-only modes never accept work. */
+  mode?: ResolverExecutionMode;
 }
 
 /** Map a listener chain label onto a registry chain, or null if no registry exists for it. */
@@ -70,6 +97,7 @@ export class OrderEligibilityGate {
   private readonly monitor: RegistryStatusSource;
   private readonly log: Logger;
   private readonly now: () => number;
+  private readonly mode: ResolverExecutionMode;
   /** `${chain}:${orderId}` for every order this resolver accepted and has not settled. */
   private readonly accepted = new Set<string>();
 
@@ -77,10 +105,33 @@ export class OrderEligibilityGate {
     this.monitor = opts.monitor;
     this.log = opts.log.child({ component: "OrderEligibilityGate" });
     this.now = opts.now ?? Date.now;
+    this.mode = opts.mode ?? "live";
   }
 
-  /** Whether the resolver may take new work on `chain` right now. */
+  /** The execution mode this gate was configured with. */
+  getMode(): ResolverExecutionMode {
+    return this.mode;
+  }
+
+  /** True when this gate is running read-only (safe mode or dry-run). */
+  isReadOnly(): boolean {
+    return isReadOnlyMode(this.mode);
+  }
+
+  /**
+   * Whether the resolver may take new work on `chain` right now.
+   *
+   * In safe mode and dry-run this always reports ineligible with the
+   * corresponding reason, so callers can still observe candidate state
+   * without treating the order as accepted or settled.
+   */
   checkNewWork(chain: string): Eligibility {
+    const ro = readOnlyReason(this.mode);
+    if (ro !== null) {
+      const rc = toRegistryChain(chain);
+      const state = rc === null ? undefined : this.monitor.getState(rc);
+      return { eligible: false, reason: ro, state };
+    }
     const rc = toRegistryChain(chain);
     if (rc === null) return { eligible: true, basis: "registry_not_configured" };
 
@@ -104,7 +155,9 @@ export class OrderEligibilityGate {
     const key = `${chain}:${orderId}`;
     if (this.accepted.has(key)) return this.record(chain, "accept", orderId, { eligible: true, basis: "in_flight" });
     const decision = this.checkNewWork(chain);
-    if (decision.eligible) this.accepted.add(key);
+    // Never record acceptance in read-only modes: observation must not imply
+    // the order was accepted or settled.
+    if (decision.eligible && !this.isReadOnly()) this.accepted.add(key);
     return this.record(chain, "accept", orderId, decision);
   }
 
@@ -114,6 +167,13 @@ export class OrderEligibilityGate {
    * (claims) or is refused (refunds — nothing of ours to return).
    */
   checkRecovery(chain: string, orderId: string, action: RecoveryAction): Eligibility {
+    const ro = readOnlyReason(this.mode);
+    if (ro !== null) {
+      // Read-only modes report the decision without permitting execution.
+      const rc = toRegistryChain(chain);
+      const state = rc === null ? undefined : this.monitor.getState(rc);
+      return this.record(chain, action, orderId, { eligible: false, reason: ro, state });
+    }
     if (this.accepted.has(`${chain}:${orderId}`)) {
       return this.record(chain, action, orderId, { eligible: true, basis: "in_flight" });
     }
@@ -137,11 +197,33 @@ export class OrderEligibilityGate {
   }
 
   private record(chain: string, action: string, orderId: string, d: Eligibility): Eligibility {
-    orderEligibilityDecisionsTotal.inc({ chain, action, result: d.eligible ? "accepted" : d.reason });
+    const readOnly = this.isReadOnly();
+    // In read-only modes the metric result is labelled as observation/simulation
+    // so dashboards never count these as accepted or settled work.
+    const result = d.eligible
+      ? readOnly
+        ? "observed"
+        : "accepted"
+      : d.reason;
+    orderEligibilityDecisionsTotal.inc({ chain, action, result });
     if (!d.eligible && d.reason !== "not_accepted") {
+      const message =
+        d.reason === "safe_mode"
+          ? "resolver in safe mode — observation only, no on-chain write"
+          : d.reason === "dry_run"
+            ? "resolver in dry-run — simulated decision, no settlement occurred"
+            : "resolver not eligible for new work — skipping order";
       this.log.warn(
-        { chain, action, orderId, reason: d.reason, registryState: d.state ?? "unknown" },
-        "resolver not eligible for new work — skipping order"
+        {
+          chain,
+          action,
+          orderId,
+          reason: d.reason,
+          registryState: d.state ?? "unknown",
+          mode: this.mode,
+          simulated: readOnly,
+        },
+        message
       );
     }
     return d;

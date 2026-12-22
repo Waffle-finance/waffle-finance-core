@@ -60,24 +60,37 @@ jobs:
         run: forge build --sizes
 
       - name: Run unit + fuzz tests
-        run: forge test --match-path "test/foundry/HTLCEscrow.t.sol" -v --color
+        run: forge test --match-path "test/foundry/HTLCEscrow.t.sol" -v --color 2>&1 | tee forge-fuzz-output.txt
         env:
           FOUNDRY_FUZZ_RUNS: 1024
 
       - name: Run invariant tests (stateful fuzz campaign)
-        run: forge test --match-contract "InvariantHTLCEscrowTest" -v --color
+        run: forge test --match-contract "InvariantHTLCEscrowTest" -v --color 2>&1 | tee forge-invariant-output.txt
         env:
           FOUNDRY_INVARIANT_RUNS: 1024
           FOUNDRY_INVARIANT_DEPTH: 50
 
       - name: Run security tests
-        run: forge test --match-contract "HTLCEscrowSecurityTest" -v --color
+        run: forge test --match-contract "HTLCEscrowSecurityTest" -v --color 2>&1 | tee forge-security-output.txt
 
       - name: Run gas profiling benchmarks
         run: forge test --match-contract "InvariantHTLCEscrowTest" --match-test "testGas" -v --color
 
       - name: Show gas snapshot
         run: forge snapshot --match-contract "InvariantHTLCEscrowTest" --match-test "testGas" || true
+
+      # Upload fuzz/invariant output as an artifact so seeds are retrievable on failure.
+      # To replay a failure: FOUNDRY_FUZZ_SEED=0x<seed> forge test --match-test <name>
+      - name: Upload Foundry test output (seed archive)
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: foundry-test-output
+          path: |
+            contracts/forge-fuzz-output.txt
+            contracts/forge-invariant-output.txt
+            contracts/forge-security-output.txt
+          if-no-files-found: ignore
 
       # On any test failure, print the failing sequence and invariant details.
       - name: Print failure details on error
@@ -141,3 +154,27 @@ jobs:
           name: slither-report
           path: contracts/slither-report.json
           if-no-files-found: ignore
+
+  # ── CI summary (informational only) ───────────────────────────────────────
+  # Runs only after every check result above is known. Cannot mask a failing
+  # required check (Forge tests, invariant campaign, security tests, gas
+  # profiling, or Slither still fail this run); it renders one row per check
+  # with a logs link and explicit skip notes.
+  ci-summary:
+    name: CI summary (package-level results)
+    runs-on: ubuntu-latest
+    needs: [foundry, slither]
+    if: always()
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22
+
+      - name: Publish CI summary
+        env:
+          CI_SUMMARY_JOBS: ${{ toJSON(needs) }}
+          CI_SUMMARY_WORKFLOW: Foundry Contracts
+          CI_SUMMARY_RUN_URL: ${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }}
+        run: node scripts/ci-summary.mjs

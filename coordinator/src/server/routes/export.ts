@@ -16,6 +16,7 @@ import { Router, type ErrorRequestHandler } from "express";
 import { z } from "zod";
 import type { Logger } from "pino";
 import { OrderExportService, UnsupportedExportFilterError, type OrderLifecycleExport } from "../../services/order-export.js";
+import { assertExportPayloadClean } from "../../services/export-allowlist.js";
 import { validationError, notFoundError, orderValidationError } from "../errors.js";
 import { setOrderId } from "../../request-context.js";
 import { loadOperatorKeys, requireRole } from "../middleware/auth.js";
@@ -260,6 +261,10 @@ export function exportRoutes(exportService: OrderExportService, log?: Logger): R
         return;
       }
 
+      // Allowlist check: reject the response before it leaves the process
+      // when any denied or unrecognised field is present in the export.
+      assertExportPayloadClean(lifecycle);
+
       log?.info({ orderId }, "Order lifecycle export generated");
       res.json(lifecycle);
     } catch (err) {
@@ -285,6 +290,11 @@ export function exportRoutes(exportService: OrderExportService, log?: Logger): R
       const filters = exportFiltersSchema.parse(req.body);
 
       const result = await exportService.exportOrders(filters);
+
+      // Allowlist check: scan every lifecycle in the bulk result.
+      for (const lifecycle of result.orders) {
+        assertExportPayloadClean(lifecycle);
+      }
 
       log?.info(
         { count: result.orders.length, filters },
@@ -339,6 +349,11 @@ export function exportRoutes(exportService: OrderExportService, log?: Logger): R
       };
 
       const result = await exportService.exportOrders(filters);
+
+      // Allowlist check before the payload leaves the process.
+      for (const lifecycle of result.orders) {
+        assertExportPayloadClean(lifecycle);
+      }
 
       // Build a timestamped filename: orders-2026-08-16.csv / .json
       const dateTag = new Date().toISOString().slice(0, 10);

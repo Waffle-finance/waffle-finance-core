@@ -9,6 +9,15 @@ import { useState } from 'react';
 import { Upload, AlertCircle, CheckCircle, Trash2, Loader2, FileText } from 'lucide-react';
 import type { ImportRow, RowValidationError } from '../hooks/useOrderExportImport';
 
+// ─── Display-only metadata note ───────────────────────────────────────────────
+// Every value rendered in this file (orderId, direction, chains, amounts, status,
+// beneficiary, refundAddress, fileName, validation messages) originates from an
+// imported file and is treated as untrusted, display-only metadata. It is always
+// rendered as React text children — never via dangerouslySetInnerHTML, markdown,
+// or as an attribute/URL — so script-like strings and event-handler payloads are
+// inert. Imported metadata is never used to construct transaction parameters;
+// those come exclusively from validated protocol fields.
+
 // ─── DropZone ─────────────────────────────────────────────────────────────────
 
 const ACCEPTED_TYPES = '.csv,.json,text/csv,application/json';
@@ -120,6 +129,8 @@ function PreviewRow({ row }: { row: ImportRow }) {
     row.orderId.length > 14
       ? `${row.orderId.slice(0, 6)}…${row.orderId.slice(-6)}`
       : row.orderId;
+  // All imported fields below are rendered strictly as text children.
+  // No HTML, markdown, or URL/attribute sinks are used.
   return (
     <tr className="hover:bg-white/[0.025]">
       <td className="px-3 py-2 font-mono text-slate-300">{shortId}</td>
@@ -194,6 +205,7 @@ export function ParsedPhase({
       <div className="flex items-center justify-between gap-2 rounded-xl border border-white/[0.07] bg-white/[0.03] px-3 py-2">
         <div className="flex items-center gap-2 text-xs">
           <FileText className="h-3.5 w-3.5 text-slate-400" />
+          {/* fileName is untrusted imported metadata; rendered as text only. */}
           <span className="font-mono text-slate-300 truncate max-w-[12rem]">{fileName}</span>
         </div>
         <div className="flex items-center gap-2 text-xs text-slate-400">
@@ -251,6 +263,7 @@ export function SuccessPhase({ importedCount, overQuota, onImportAnother, onClea
           </p>
           <p className="mt-0.5 text-xs text-emerald-300/70">
             Imported orders are stored locally and marked as &quot;imported&quot; in your history.
+            Imported labels and metadata are display-only and never used to build transactions.
           </p>
           {overQuota && (
             <p className="mt-1 text-xs text-amber-300">

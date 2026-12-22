@@ -7,6 +7,31 @@ use soroban_sdk::{Address, Bytes, BytesN, Env};
 use soroban_sdk::token::{StellarAssetClient, TokenClient};
 use std::vec::Vec;
 
+// ── Seed reporting ────────────────────────────────────────────────────────────
+//
+// proptest prints the failing seed automatically in its failure output under the
+// "PROPTEST_RNGALGORITHM" and "PROPTEST_SEED" environment variable names.
+// When a failure is printed, replay the exact case with:
+//
+//   PROPTEST_SEED=<hex-seed> cargo test conservation_of_tokens
+//
+// You can also lower the number of test cases for faster iteration:
+//
+//   PROPTEST_CASES=1 PROPTEST_SEED=<hex-seed> cargo test conservation_of_tokens
+//
+// The minimised (shrunk) counterexample is printed inline in the failure
+// message; proptest shrinks automatically before reporting.
+//
+// To pin a specific seed for regression coverage, set it in ProptestConfig:
+//
+//   ProptestConfig { cases: 256, failure_persistence: None, ..Default::default() }
+//
+// CI note: `cargo test` output is captured by default; pass `-- --nocapture`
+// to see proptest's seed line during a local run:
+//
+//   cargo test conservation_of_tokens -- --nocapture
+// ─────────────────────────────────────────────────────────────────────────────
+
 // Simple action set for sequences
 #[derive(Clone, Debug)]
 enum Action {
@@ -29,6 +54,14 @@ fn actions_strategy() -> impl Strategy<Value = Vec<Action>> {
 }
 
 proptest! {
+    // ProptestConfig: failing seeds are persisted to .proptest-regressions/
+    // (proptest's default failure persistence) so reruns replay them.
+    // Replay a failure: PROPTEST_SEED=<hex> cargo test conservation_of_tokens
+    #![proptest_config(ProptestConfig {
+        cases: 256,
+        ..ProptestConfig::default()
+    })]
+
     #[test]
     fn conservation_of_tokens(seq in actions_strategy()) {
         let env = Env::default();
@@ -119,3 +152,23 @@ proptest! {
         prop_assert_eq!(final_total, initial_total);
     }
 }
+
+// ── Minimised regression fixtures ────────────────────────────────────────────
+//
+// When proptest finds and shrinks a counterexample it writes the minimised
+// case to the .proptest-regressions/ directory adjacent to this file.
+// Copy the failing case here as a named #[test] so it is always re-executed
+// and cannot be re-introduced silently.
+//
+// Template — replace the action sequence with the minimised output from
+// proptest's failure message:
+//
+//   #[test]
+//   fn regression_conservation_of_tokens_<short_description>() {
+//       let env = Env::default();
+//       env.mock_all_auths();
+//       // ... (paste the minimised setup from proptest output)
+//       assert_eq!(final_total, initial_total);
+//   }
+//
+// (No counterexamples recorded as of initial implementation.)
