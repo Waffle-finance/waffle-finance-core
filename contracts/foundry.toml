@@ -13,9 +13,30 @@ remappings = [
   "forge-std/=lib/forge-std/src/",
 ]
 
+# ── Fuzz configuration ────────────────────────────────────────────────────────
+# Seed reporting and reproduction:
+#
+#   Single-function fuzz (PreimageFuzz.t.sol and similar):
+#     FOUNDRY_FUZZ_SEED=<seed> forge test --match-test <testName>
+#
+#   Stateful invariant (InvariantHTLCEscrow.t.sol):
+#     FOUNDRY_FUZZ_SEED=<seed> forge test --match-contract InvariantHTLCEscrowTest
+#
+# The seed is printed to stdout on failure. Example failure line:
+#   [FAIL: ...] Counterexample: calldata=... args=...
+#   Seed: 0x<seed>
+#
+# The InvariantHTLCEscrow setUp() also pins FUZZ_SEED=0x5eed via vm.setEnv
+# so both local runs and CI explore the same sequence space by default.
+# CI artifacts: seeds are captured in the forge test output log.
+# ─────────────────────────────────────────────────────────────────────────────
+
 [fuzz]
-runs = 256
+runs = 1024
+seed = "0x5eed"
 
 [invariant]
-runs   = 100
-depth  = 20
+runs   = 1024
+depth  = 50
+seed = "0x5eed"
+fail_on_revert = false

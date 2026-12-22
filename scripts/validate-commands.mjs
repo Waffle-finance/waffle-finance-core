@@ -56,11 +56,21 @@ const CONTRACT = {
     lint: 'eslint',
     clean: '',
   },
+  // test-utils is a source-only shared helper package: no build/test/lint
+  // scripts — it is consumed as TypeScript source by the service test
+  // suites (see docs/COMMANDS.md).
+  '@wafflefinance/test-utils': {
+    typecheck: 'tsc',
+  },
   '@wafflefinance/config': {
     build: 'tsc',
     test: 'vitest run',
     'test:watch': 'vitest',
     clean: '',
+  },
+  '@wafflefinance/test-utils': {
+    typecheck: 'tsc',
+    test: 'vitest run',
   },
   '@wafflefinance/frontend': {
     build: 'vite build',
@@ -73,6 +83,8 @@ const CONTRACT = {
   // e2e is test-only: it intentionally has no build script (see docs/COMMANDS.md).
   '@wafflefinance/e2e': {
     test: 'vitest run',
+    'test:smoke': 'vitest run',
+    'test:recovery': 'vitest run',
     'test:watch': 'vitest',
     lint: 'eslint',
   },
@@ -91,6 +103,11 @@ const ROOT_REQUIRED = {
   'validate:commands': 'validate-commands.mjs',
   'validate:manifests': 'validate-workspace.mjs',
   'validate:deployments': 'validate-deployments.mjs',
+  'validate:release-notes': 'check-release-notes.mjs',
+  'validate:sdk-release-notes': 'check-sdk-release-notes.mjs',
+  'validate:release-checks': 'validate-release-checks.mjs',
+  'test:recovery': '@wafflefinance/e2e',
+  'test:scripts': 'node --test scripts/test/',
 };
 
 function loadJson(p) {
@@ -191,6 +208,67 @@ function validateCommands() {
         errors.push(
           `root script "${script}": targets "${target}" script "${targetScript}", which does not exist.`
         );
+      }
+    }
+  }
+
+  // 6. The release-check manifest must stay in sync with the command contract:
+  //    every command it references must exist, and the local release
+  //    verification entry points must be wired into the root pipeline.
+  //    The manifest lives at scripts/release-checks.json (the location docs
+  //    link to); its command encoding is "root:<script>" or
+  //    "package:<package-name>:<script>" — script names may themselves
+  //    contain colons (e.g. root:validate:release-notes).
+  const releaseChecksPath = 'scripts/release-checks.json';
+  if (!fs.existsSync(releaseChecksPath)) {
+    errors.push(
+      `missing ${releaseChecksPath}; it is the single source of truth for release gates ` +
+        `(see scripts/validate-release-checks.mjs and docs/COMMANDS.md).`
+    );
+  } else {
+    let manifest;
+    try {
+      manifest = loadJson(releaseChecksPath);
+    } catch (err) {
+      errors.push(`${releaseChecksPath} is not valid JSON: ${err.message}`);
+    }
+    if (manifest) {
+      for (const check of manifest.checks || []) {
+        if (!check.command) {
+          errors.push(`${releaseChecksPath}: check "${check.id}" has no command.`);
+          continue;
+        }
+        const parts = String(check.command).split(':');
+        const scope = parts[0];
+        if (scope === 'root') {
+          const script = parts.slice(1).join(':');
+          if (!rootScripts[script]) {
+            errors.push(
+              `${releaseChecksPath}: check "${check.id}" references root script ` +
+                `"${script}", which does not exist.`
+            );
+          }
+        } else if (scope === 'package') {
+          const pkgName = parts[1] ?? check.package;
+          const script = parts.slice(2).join(':');
+          const pkg = pkgsByName.get(pkgName);
+          if (!pkg) {
+            errors.push(
+              `${releaseChecksPath}: check "${check.id}" references unknown package ` +
+                `"${pkgName}".`
+            );
+          } else if (!(pkg.scripts || {})[script]) {
+            errors.push(
+              `${releaseChecksPath}: check "${check.id}" references "${pkgName}" ` +
+                `script "${script}", which does not exist.`
+            );
+          }
+        } else {
+          errors.push(
+            `${releaseChecksPath}: check "${check.id}" has unrecognized command scope ` +
+              `"${scope}" (expected "root" or "package").`
+          );
+        }
       }
     }
   }

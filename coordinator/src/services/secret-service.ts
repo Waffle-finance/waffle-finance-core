@@ -2,8 +2,11 @@ import { createHash } from "node:crypto";
 import type { Logger } from "pino";
 import { keccak256, toHex } from "viem";
 import { OrderValidationError, type OrderService } from "./order-service.js";
+import { setOrderId } from "../request-context.js";
 
 export interface SecretStorageKeyConfig {
+  /** Stable identifier written into new ciphertext for rotation tracking. */
+  currentKeyId?: string;
   current?: string;
   primary?: string;
   previous?: string | string[];
@@ -38,6 +41,21 @@ function keccak256Hex(buf: Buffer): string {
 }
 
 /**
+ * Environment-aware storage encryption policy.
+ *
+ * Local development and unit tests may use plaintext for compatibility with
+ * existing fixtures. Any production deployment (`network=mainnet` or
+ * `NODE_ENV=production`, including a production testnet coordinator) must
+ * have an encryption key configured — there is no plaintext fallback.
+ */
+export function requiresEncryptedStorage(
+  network: "testnet" | "mainnet",
+  nodeEnv: string = process.env.NODE_ENV ?? "development"
+): boolean {
+  return network === "mainnet" || nodeEnv.trim().toLowerCase() === "production";
+}
+
+/**
  * Coordinates secret reveal between the two chains.
  *
  * The coordinator never holds funds, so revealing a secret to it cannot
@@ -65,20 +83,38 @@ export class SecretService {
   /** Ordered key ring used for decryption and writes. */
   private readonly encKeys: Buffer[];
   private readonly writeKey: Buffer | undefined;
+  private readonly writeKeyId: string | undefined;
 
   constructor(
     private readonly orders: OrderService,
     private readonly log: Logger,
-    secretStorageKey?: SecretStorageKeyInput
+    secretStorageKey?: SecretStorageKeyInput,
+    /**
+     * Runtime network mode, taken from the coordinator's existing
+     * `network` config (`"testnet" | "mainnet"`). `"mainnet"` is treated
+     * as production: plaintext preimage storage is not permitted there.
+     * Defaults to `"testnet"` so existing local/dev callers and test
+     * fixtures that omit this argument keep working unchanged.
+     */
+    private readonly network: "testnet" | "mainnet" = "testnet",
+    private readonly nodeEnv: string = process.env.NODE_ENV ?? "development"
   ) {
     const configuredKeys = SecretService.normalizeKeys(secretStorageKey);
+    const keyId =
+      typeof secretStorageKey === "string"
+        ? undefined
+        : secretStorageKey?.currentKeyId?.trim();
+    if (keyId && (keyId.length === 0 || Buffer.byteLength(keyId) > 64)) {
+      throw new Error("SecretService: currentKeyId must be 1-64 bytes");
+    }
+    this.writeKeyId = keyId || undefined;
 
     if (configuredKeys.length > 0) {
       try {
         this.encKeys = configuredKeys.map((value) => deriveKey(value));
         this.writeKey = this.encKeys[0];
         this.log.info(
-          { keyCount: this.encKeys.length },
+          { keyCount: this.encKeys.length, network: this.network },
           "SecretService: preimage encryption at rest ENABLED (AES-256-GCM)"
         );
       } catch (err) {
@@ -89,9 +125,23 @@ export class SecretService {
         );
       }
     } else {
+      if (requiresEncryptedStorage(this.network, this.nodeEnv)) {
+        // Fail closed: production/testnet-in-production must never persist
+        // preimages in plaintext. No key material is included in this message.
+        throw new Error(
+          "SecretService: SECRET_STORAGE_KEY is required when network=mainnet (or in production: " +
+          `network=${this.network}, NODE_ENV=${this.nodeEnv}). ` +
+          "Refusing to start in plaintext mode. Generate a key with " +
+          "`pnpm --filter @wafflefinance/coordinator generate-key`, store it in " +
+          "your secrets manager, and set SECRET_STORAGE_KEY in the coordinator " +
+          "environment. Never log or commit the key."
+        );
+      }
+
       this.encKeys = [];
       this.writeKey = undefined;
       this.log.warn(
+        { network: this.network },
         "SecretService: SECRET_STORAGE_KEY is not set. " +
         "Preimages will be stored as PLAINTEXT. " +
         "Set SECRET_STORAGE_KEY to enable encryption at rest."
@@ -145,6 +195,7 @@ export class SecretService {
    * {@link ./secret-errors.ts} for the full failure model.
    */
   async reveal(publicId: string, preimage: string, txHash: string): Promise<{ ok: true }> {
+    setOrderId(publicId);
     const order = await this.orders.get(publicId);
     if (!order) {
       throw new UnknownOrderError(`unknown order ${publicId}`);
@@ -155,18 +206,20 @@ export class SecretService {
     const kekHash = keccak256Hex(buf);
 
     if (shaHash !== order.hashlock && kekHash !== order.hashlock) {
-      // NOTE: log the hashes (not secret) for debugging, but never include
-      // them in the thrown error message returned to the client.
+      // NOTE: log only the order id and the fact of the mismatch. Neither the
+      // submitted preimage, its derived hashes, nor the expected hashlock are
+      // logged or echoed to the client, so a denied request cannot be used to
+      // probe whether a guessed secret value is correct.
       this.log.warn(
-        { publicId, expected: order.hashlock, sha: shaHash, kek: kekHash },
-        "rejected preimage with mismatching hash"
+        { publicId },
+        "rejected preimage with mismatching hashlock"
       );
       throw new InvalidPreimageError("preimage does not match order hashlock");
     }
 
     // Encrypt before persistence if a key is configured.
     const valueToStore = this.writeKey
-      ? encryptSecret(preimage, this.writeKey)
+      ? encryptSecret(preimage, this.writeKey, this.writeKeyId)
       : preimage;
 
     // encVersion=1 means AES-256-GCM; null means plaintext.
@@ -227,6 +280,7 @@ export class SecretService {
    * and re-thrown so callers receive a clear signal rather than corrupt data.
    */
   async get(publicId: string): Promise<string | null> {
+    setOrderId(publicId);
     const order = await this.orders.get(publicId);
     if (!order?.preimage) {
       return null;
@@ -269,12 +323,14 @@ export class SecretService {
       }
     }
 
+    // Log the failure without the underlying error message: cipher/decrypt
+    // errors can embed fragments of the stored blob or key material.
     this.log.error(
-      { publicId, err: lastError },
+      { publicId, errName: (lastError as Error | undefined)?.name },
       "SecretService: failed to decrypt stored preimage"
     );
     throw new Error(
-      `failed to decrypt preimage for order ${publicId}: ${(lastError as Error).message}`
+      `failed to decrypt preimage for order ${publicId}`
     );
   }
 
@@ -289,7 +345,7 @@ export class SecretService {
     }
 
     try {
-      const reencrypted = encryptSecret(plaintext, this.writeKey);
+      const reencrypted = encryptSecret(plaintext, this.writeKey, this.writeKeyId);
       await this.orders.recordSecret(
         publicId,
         reencrypted,
@@ -298,7 +354,7 @@ export class SecretService {
       );
     } catch (err) {
       this.log.warn(
-        { publicId, err },
+        { publicId, errName: (err as Error | undefined)?.name },
         "SecretService: opportunistic key rotation re-encryption skipped"
       );
     }

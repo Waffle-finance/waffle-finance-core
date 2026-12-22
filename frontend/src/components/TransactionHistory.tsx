@@ -5,6 +5,7 @@ import RefundDialog from '../features/refund/RefundDialog';
 import { useTransactionHistoryCache, type Transaction } from '../hooks/useTransactionHistoryCache';
 import { useTransactionHistoryQuery } from '../hooks/useTransactionHistoryQuery';
 import { presentOrderStatus } from '../lib/orderStatusPresentation';
+import { buildExplorerTxUrl, isSafeExplorerUrl } from '../lib/explorerUrlPolicy';
 import type { Address } from 'viem';
 import OrderExport from './OrderExport';
 import OrderImport from './OrderImport';
@@ -62,14 +63,16 @@ export default function TransactionHistory({ ethAddress, stellarAddress }: Trans
 
   const isHistoryBusy = isLoading || isRefreshing;
 
-  const getEtherscanUrl = (txHash: string): string => {
+  // Explorer links are built only from validated protocol hashes and the
+  // canonical explorer hosts. Imported metadata is never used to build URLs.
+  const getEtherscanUrl = (txHash: string): string | null => {
     const base = isTestnet() ? 'https://sepolia.etherscan.io' : 'https://etherscan.io';
-    return `${base}/tx/${txHash}`;
+    return buildExplorerTxUrl(base, txHash);
   };
 
-  const getStellarExplorerUrl = (txHash: string): string => {
+  const getStellarExplorerUrl = (txHash: string): string | null => {
     const network = isTestnet() ? 'testnet' : 'public';
-    return `https://stellar.expert/explorer/${network}/tx/${txHash}`;
+    return buildExplorerTxUrl(`https://stellar.expert/explorer/${network}`, txHash);
   };
 
   /**
@@ -85,8 +88,8 @@ export default function TransactionHistory({ ethAddress, stellarAddress }: Trans
     return 'stellar';
   };
 
-  const getRefundExplorerUrl = (tx: Transaction): string => {
-    if (!tx.refundTxHash) return '#';
+  const getRefundExplorerUrl = (tx: Transaction): string | null => {
+    if (!tx.refundTxHash) return null;
     return getRefundNetwork(tx) === 'ethereum'
       ? getEtherscanUrl(tx.refundTxHash)
       : getStellarExplorerUrl(tx.refundTxHash);
@@ -221,6 +224,7 @@ export default function TransactionHistory({ ethAddress, stellarAddress }: Trans
         <button
           onClick={refreshFromCoordinator}
           disabled={isHistoryBusy}
+          aria-label="Refresh transaction history"
           className="button-hover-scale flex items-center justify-center gap-2 rounded-full border border-cyan-200/30 bg-cyan-200/[0.12] px-4 py-2 text-sm font-semibold text-cyan-50 shadow-[0_12px_34px_rgba(0,226,255,0.12)] transition hover:border-cyan-100/45 hover:bg-cyan-200/[0.18] disabled:opacity-60"
         >
           <RefreshCw className={`h-4 w-4 ${isHistoryBusy ? 'animate-spin' : ''}`} />
@@ -244,6 +248,8 @@ export default function TransactionHistory({ ethAddress, stellarAddress }: Trans
           <button
             key={key}
             onClick={() => setQuery({ status: key === 'all' ? undefined : (key as Transaction['status']) })}
+            aria-label={`Filter transactions by ${key === 'all' ? 'all statuses' : key}`}
+            aria-pressed={(options.query.status || 'all') === key}
             className={`whitespace-nowrap rounded-full px-4 py-2 text-sm font-semibold transition-colors ${
               (options.query.status || 'all') === key
                 ? 'brand-cta'
@@ -284,32 +290,38 @@ export default function TransactionHistory({ ethAddress, stellarAddress }: Trans
                 </div>
 
                 <div className="flex flex-wrap items-center gap-1.5">
-                  {tx.ethTxHash && (
-                    <a
-                      href={getEtherscanUrl(tx.ethTxHash)}
-                      target="_blank"
-                      rel="noopener noreferrer"
-                      className="flex items-center gap-1 rounded-full border border-white/10 bg-white/[0.045] px-2.5 py-1 text-[11px] font-semibold text-slate-300 transition hover:bg-white/[0.08] hover:text-white"
-                      title="View on Etherscan"
-                    >
-                      <img src="/images/eth.png" alt="ETH" className="h-3.5 w-3.5" />
-                      <span>Etherscan</span>
-                      <ExternalLink className="h-3 w-3 opacity-70" />
-                    </a>
-                  )}
-                  {tx.stellarTxHash && (
-                    <a
-                      href={getStellarExplorerUrl(tx.stellarTxHash)}
-                      target="_blank"
-                      rel="noopener noreferrer"
-                      className="flex items-center gap-1 rounded-full border border-white/10 bg-white/[0.045] px-2.5 py-1 text-[11px] font-semibold text-slate-300 transition hover:bg-white/[0.08] hover:text-white"
-                      title="View on Stellar Expert"
-                    >
-                      <img src="/images/xlm.png" alt="XLM" className="h-3.5 w-3.5" />
-                      <span>Stellar Expert</span>
-                      <ExternalLink className="h-3 w-3 opacity-70" />
-                    </a>
-                  )}
+                  {(() => {
+                    const ethUrl = tx.ethTxHash ? getEtherscanUrl(tx.ethTxHash) : null;
+                    return ethUrl && isSafeExplorerUrl(ethUrl) ? (
+                      <a
+                        href={ethUrl}
+                        target="_blank"
+                        rel="noopener noreferrer"
+                        className="flex items-center gap-1 rounded-full border border-white/10 bg-white/[0.045] px-2.5 py-1 text-[11px] font-semibold text-slate-300 transition hover:bg-white/[0.08] hover:text-white"
+                        title="View on Etherscan"
+                      >
+                        <img src="/images/eth.png" alt="ETH" className="h-3.5 w-3.5" />
+                        <span>Etherscan</span>
+                        <ExternalLink className="h-3 w-3 opacity-70" />
+                      </a>
+                    ) : null;
+                  })()}
+                  {(() => {
+                    const stellarUrl = tx.stellarTxHash ? getStellarExplorerUrl(tx.stellarTxHash) : null;
+                    return stellarUrl && isSafeExplorerUrl(stellarUrl) ? (
+                      <a
+                        href={stellarUrl}
+                        target="_blank"
+                        rel="noopener noreferrer"
+                        className="flex items-center gap-1 rounded-full border border-white/10 bg-white/[0.045] px-2.5 py-1 text-[11px] font-semibold text-slate-300 transition hover:bg-white/[0.08] hover:text-white"
+                        title="View on Stellar Expert"
+                      >
+                        <img src="/images/xlm.png" alt="XLM" className="h-3.5 w-3.5" />
+                        <span>Stellar Expert</span>
+                        <ExternalLink className="h-3 w-3 opacity-70" />
+                      </a>
+                    ) : null;
+                  })()}
                 </div>
               </div>
 
@@ -345,29 +357,33 @@ export default function TransactionHistory({ ethAddress, stellarAddress }: Trans
                   </span>
                 </div>
                 <div className="flex items-center gap-2">
-                  {tx.refundTxHash && (
-                    <a
-                      href={getRefundExplorerUrl(tx)}
-                      target="_blank"
-                      rel="noopener noreferrer"
-                      className="flex items-center gap-1.5 rounded-full border border-emerald-400/30 bg-emerald-500/15 px-3 py-1.5 text-xs font-semibold text-emerald-300 transition-colors hover:bg-emerald-500/25"
-                      title={`Refund settled on ${getRefundNetworkLabel(tx)}. Click to view the refund transaction.`}
-                    >
-                      <Undo2 className="h-3.5 w-3.5" />
-                      <span>Refunded · view on</span>
-                      <img
-                        src={getRefundNetwork(tx) === 'ethereum' ? '/images/eth.png' : '/images/xlm.png'}
-                        alt={getRefundNetworkLabel(tx)}
-                        className="h-3.5 w-3.5"
-                      />
-                      <span>{getRefundNetworkLabel(tx)}</span>
-                    </a>
-                  )}
+                  {(() => {
+                    const refundUrl = tx.refundTxHash ? getRefundExplorerUrl(tx) : null;
+                    return refundUrl && isSafeExplorerUrl(refundUrl) ? (
+                      <a
+                        href={refundUrl}
+                        target="_blank"
+                        rel="noopener noreferrer"
+                        className="flex items-center gap-1.5 rounded-full border border-emerald-400/30 bg-emerald-500/15 px-3 py-1.5 text-xs font-semibold text-emerald-300 transition-colors hover:bg-emerald-500/25"
+                        title={`Refund settled on ${getRefundNetworkLabel(tx)}. Click to view the refund transaction.`}
+                      >
+                        <Undo2 className="h-3.5 w-3.5" />
+                        <span>Refunded · view on</span>
+                        <img
+                          src={getRefundNetwork(tx) === 'ethereum' ? '/images/eth.png' : '/images/xlm.png'}
+                          alt={getRefundNetworkLabel(tx)}
+                          className="h-3.5 w-3.5"
+                        />
+                        <span>{getRefundNetworkLabel(tx)}</span>
+                      </a>
+                    ) : null;
+                  })()}
                   {canRefund(tx) && (
                     <button
                       onClick={() => setRefundTarget(tx)}
                       className="flex items-center gap-1.5 rounded-full border border-indigo-300/30 bg-indigo-400/15 px-3 py-1.5 text-xs font-semibold text-indigo-200 transition-colors hover:bg-indigo-400/25"
                       title="Refund your locked ETH from the HTLC contract once the timelock expires"
+                      aria-label={`Refund ETH for order ${String(tx.id)}`}
                     >
                       <Undo2 className="h-3.5 w-3.5" />
                       Refund ETH
@@ -379,6 +395,7 @@ export default function TransactionHistory({ ethAddress, stellarAddress }: Trans
                       disabled={manualRefundingIds.has(tx.id)}
                       className="flex items-center gap-1.5 rounded-full border border-cyan-400/30 bg-cyan-500/15 px-3 py-1.5 text-xs font-semibold text-cyan-200 transition-colors hover:bg-cyan-500/25 disabled:cursor-not-allowed disabled:opacity-60"
                       title="Ask the relayer to refund your original XLM payment"
+                      aria-label={`Refund XLM for order ${String(tx.id)}`}
                     >
                       <Undo2 className={`h-3.5 w-3.5 ${manualRefundingIds.has(tx.id) ? 'animate-spin' : ''}`} />
                       {manualRefundingIds.has(tx.id) ? 'Refunding...' : 'Refund XLM'}

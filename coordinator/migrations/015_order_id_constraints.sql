@@ -1,0 +1,16 @@
+-- #1264: canonical order ID constraints — enforce wf_0x<64 hex> at the schema layer.
+--
+-- Adds CHECK constraints on orders.public_id (wf_0x<64 lowercase hex>) and
+-- orders.hashlock (0x<64 hex>) so a bad merge or a caller bug can never insert
+-- a malformed order identifier.
+--
+-- SQLite cannot ALTER TABLE to add a CHECK constraint without rebuilding the
+-- table.  Fresh SQLite databases get these constraints from schema.sql
+-- directly.  Existing deployments must rebuild the coordinator DB (it is a
+-- rebuildable cache of on-chain reality — see schema.sql header).
+--
+-- Postgres can add CHECK constraints in-place via ALTER TABLE ADD CONSTRAINT.
+
+-- SQLite: no ALTER TABLE CHECK support — constraints are enforced via
+-- schema.sql for fresh databases.  This file is a no-op on SQLite but is
+-- registered in the migration history so the registry stays aligned.

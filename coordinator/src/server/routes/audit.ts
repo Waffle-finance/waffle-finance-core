@@ -26,23 +26,94 @@
  */
 
 import { Router, type Request, type Response } from "express";
+import { setOrderId } from "../../request-context.js";
+import { Writable } from "node:stream";
 import type { Logger } from "pino";
 import type { AuditRepository } from "../../audit/audit-repo.js";
 import type { AuditExporter } from "../../audit/audit-exporter.js";
-import type { AuditEventType } from "../../audit/audit-log.js";
+import { createExportManifest } from "../../audit/audit-exporter.js";
+import { loadOperatorKeys, requireRole } from "../middleware/auth.js";
+import type { OrdersRepository } from "../../persistence/orders-repo.js";
+import { AUDIT_EVENT_TYPES, type AuditEventType } from "../../audit/audit-log.js";
+import { validationError } from "../errors.js";
+import { loadOperatorKeys, requireRole } from "../middleware/auth.js";
 
 // ─── Helpers ──────────────────────────────────────────────────────────────────
 
-function parseIntParam(val: unknown, defaultVal: number, max?: number): number {
-  const n = val !== undefined ? parseInt(String(val), 10) : defaultVal;
-  const safe = isNaN(n) ? defaultVal : n;
-  return max !== undefined ? Math.min(safe, max) : safe;
+/** Thrown when a query param is present but not a valid integer (or, for
+ *  `limit`, not a positive one). Routes catch this and translate it into the
+ *  existing `bad_request` client-facing validation response. */
+class InvalidQueryParamError extends Error {
+  constructor(public readonly param: string, public readonly value: string) {
+    super(`invalid value for query param "${param}": ${value}`);
+  }
 }
 
-function parseEventTypes(val: unknown): AuditEventType[] | undefined {
+const INTEGER_PATTERN = /^-?\d+$/;
+
+/**
+ * Parse a query param as an integer, requiring the *entire* string to
+ * represent one — unlike `parseInt`, which silently accepts a numeric
+ * prefix (e.g. "12junk" -> 12). Absent values fall back to `defaultVal`
+ * unchanged. Throws {@link InvalidQueryParamError} for a present-but-malformed
+ * value.
+ */
+function parseIntParam(val: unknown, paramName: string, defaultVal: number, max?: number): number {
+  if (val === undefined) return defaultVal;
+
+  const str = String(val);
+  if (!INTEGER_PATTERN.test(str)) {
+    throw new InvalidQueryParamError(paramName, str);
+  }
+
+  const n = Number(str);
+  if (!Number.isFinite(n)) {
+    throw new InvalidQueryParamError(paramName, str);
+  }
+
+  return max !== undefined ? Math.min(n, max) : n;
+}
+
+/**
+ * Parse a query param as a strictly positive integer (used for `limit`,
+ * where zero or negative values must never reach the repository layer).
+ * Delegates format validation to {@link parseIntParam} and additionally
+ * rejects nonpositive results.
+ */
+function parsePositiveIntParam(val: unknown, paramName: string, defaultVal: number, max?: number): number {
+  const n = parseIntParam(val, paramName, defaultVal, max);
+  if (n <= 0) {
+    throw new InvalidQueryParamError(paramName, String(val ?? n));
+  }
+  return n;
+}
+
+/**
+ * Parse a nonnegative integer query param (cursors, timestamps). Returns
+ * `null` if the value is present but negative, so the caller can respond
+ * with a 400 rather than silently passing it through to the repository.
+ */
+function parseNonNegativeIntParam(val: unknown, defaultVal: number): number | null {
+  const n = parseIntParam(val, defaultVal);
+  return n < 0 ? null : n;
+}
+
+/** Set of all known audit event types, used to validate untrusted query input at runtime. */
+const AUDIT_EVENT_TYPE_SET = new Set<string>(AUDIT_EVENT_TYPES);
+
+/**
+ * Parse a comma-separated `eventTypes` query param, validating each entry
+ * against the known event taxonomy. Returns `null` if any entry is not a
+ * recognized event type, so the caller can respond with a 400.
+ */
+function parseEventTypes(val: unknown): AuditEventType[] | undefined | null {
   if (!val || typeof val !== 'string') return undefined;
   const parts = val.split(',').map((s) => s.trim()).filter(Boolean);
-  return parts.length > 0 ? (parts as AuditEventType[]) : undefined;
+  if (parts.length === 0) return undefined;
+  for (const part of parts) {
+    if (!AUDIT_EVENT_TYPE_SET.has(part)) return null;
+  }
+  return parts as AuditEventType[];
 }
 
 // ─── Route factory ────────────────────────────────────────────────────────────
@@ -51,8 +122,23 @@ export function auditRoutes(
   repo: AuditRepository,
   exporter: AuditExporter,
   log: Logger,
+  ordersRepo?: OrdersRepository,
 ): Router {
   const router = Router();
+
+  router.param("orderId", (_req, res, next, orderId) => {
+    if (typeof orderId === "string" && orderId) {
+      setOrderId(orderId);
+      res.locals["orderId"] = orderId;
+    }
+    next();
+  });
+  // The streaming audit export contains the full, unredacted event payloads;
+  // only operators may access it. Other audit reads are redacted views.
+  router.use(
+    "/audit/export",
+    requireRole("operator", { operatorKeys: loadOperatorKeys(), log })
+  );
 
   /**
    * GET /api/audit
@@ -60,20 +146,44 @@ export function auditRoutes(
    */
   router.get('/audit', async (req: Request, res: Response): Promise<void> => {
     try {
-      const limit = parseIntParam(req.query['limit'], 100, 1000);
+      const limit = parsePositiveIntParam(req.query['limit'], 'limit', 100, 1000);
       const afterId = req.query['afterId'] !== undefined
-        ? parseIntParam(req.query['afterId'], 0)
+        ? parseIntParam(req.query['afterId'], 'afterId', 0)
         : undefined;
       const since = req.query['since'] !== undefined
-        ? parseIntParam(req.query['since'], 0)
+        ? parseIntParam(req.query['since'], 'since', 0)
         : undefined;
       const until = req.query['until'] !== undefined
-        ? parseIntParam(req.query['until'], 0)
+        ? parseIntParam(req.query['until'], 'until', 0)
         : undefined;
+
+      if (afterId === null || since === null || until === null) {
+        res.status(400).json(validationError(
+          [{ message: 'afterId, since, and until must be nonnegative' }],
+          'Cursor and timestamp parameters must be nonnegative',
+        ));
+        return;
+      }
+
+      if (since !== undefined && until !== undefined && since > until) {
+        res.status(400).json(validationError(
+          [{ message: 'since must not be later than until' }],
+          'Invalid time range: since must not be later than until',
+        ));
+        return;
+      }
+
       const orderId = typeof req.query['orderId'] === 'string'
         ? req.query['orderId']
         : undefined;
       const eventTypes = parseEventTypes(req.query['eventTypes']);
+      if (eventTypes === null) {
+        res.status(400).json(validationError(
+          [{ message: 'eventTypes contains an unrecognized event type' }],
+          'Unknown event type in eventTypes filter',
+        ));
+        return;
+      }
       const includeCount = req.query['count'] === 'true';
 
       const page = await repo.query({
@@ -92,6 +202,10 @@ export function auditRoutes(
         totalCount: page.totalCount,
       });
     } catch (err) {
+      if (err instanceof InvalidQueryParamError) {
+        res.status(400).json({ error: 'bad_request', message: err.message });
+        return;
+      }
       log.error({ err }, 'audit query failed');
       res.status(500).json({ error: 'internal_error', message: 'audit query failed' });
     }
@@ -116,6 +230,66 @@ export function auditRoutes(
         entries,
         count: entries.length,
       });
+    } catch (err) {
+      log.error({ err }, 'audit timeline query failed');
+      res.status(500).json({ error: 'internal_error', message: 'audit timeline query failed' });
+    }
+  });
+
+  /**
+   * GET /api/audit/orders/:orderId/timeline
+   *
+   * Unified mutation timeline for a specific order, merging both the
+   * high-level `audit_log` entries (service-level, one per state transition)
+   * and the lower-level `order_events` rows (repository-level, includes
+   * no-op records and actor identity).
+   *
+   * The result is sorted oldest-first by timestamp so operators can read
+   * through the exact sequence of events that led to the current state.
+   *
+   * Each entry carries a `source` field:
+   *   "audit"  — from audit_log (carries requestId, actor from detail field)
+   *   "event"  — from order_events (carries actor, outcome, txHash, blockNumber)
+   *
+   * Response 200:
+   *   { orderId, count, entries: [{ source, eventType, createdAt, payload }] }
+   */
+  router.get('/audit/orders/:orderId/timeline', async (req: Request, res: Response): Promise<void> => {
+    try {
+      const { orderId } = req.params;
+      if (!orderId || typeof orderId !== 'string') {
+        res.status(400).json({ error: 'bad_request', message: 'orderId is required' });
+        return;
+      }
+
+      // Fetch from both sources in parallel.
+      const [auditEntries, repoEvents] = await Promise.all([
+        repo.forOrder(orderId),
+        ordersRepo ? ordersRepo.findTransitionEvents(orderId) : Promise.resolve([]),
+      ]);
+
+      // Normalise into a common shape and sort oldest-first.
+      const auditRows = auditEntries.map(e => ({
+        source: 'audit' as const,
+        eventType: e.eventType,
+        createdAt: e.createdAt,
+        payload: JSON.parse(e.payloadJson) as Record<string, unknown>,
+        requestId: e.requestId,
+      }));
+
+      const eventRows = repoEvents.map(e => ({
+        source: 'event' as const,
+        eventType: e.eventType,
+        createdAt: e.createdAt,
+        payload: e.payload,
+        requestId: null,
+      }));
+
+      const merged = [...auditRows, ...eventRows].sort(
+        (a, b) => a.createdAt - b.createdAt
+      );
+
+      res.json({ orderId, count: merged.length, entries: merged });
     } catch (err) {
       log.error({ err }, 'audit timeline query failed');
       res.status(500).json({ error: 'internal_error', message: 'audit timeline query failed' });
@@ -155,12 +329,41 @@ export function auditRoutes(
    */
   router.get('/audit/tail', async (req: Request, res: Response): Promise<void> => {
     try {
-      const n = parseIntParam(req.query['n'], 50, 500);
+      const n = parsePositiveIntParam(req.query['n'], 'n', 50, 500);
       const entries = await repo.tail(n);
       res.json({ entries, count: entries.length });
     } catch (err) {
+      if (err instanceof InvalidQueryParamError) {
+        res.status(400).json({ error: 'bad_request', message: err.message });
+        return;
+      }
       log.error({ err }, 'audit tail query failed');
       res.status(500).json({ error: 'internal_error', message: 'audit tail query failed' });
+    }
+  });
+
+  /**
+   * GET /api/audit/export/manifest — operator-only integrity manifest for a
+   * full export. Requires an operator bearer token; the manifest contains
+   * only the record range, generation time and a digest of canonical records.
+   */
+  router.get('/audit/export/manifest', requireRole('operator', {
+    operatorKeys: loadOperatorKeys(),
+    log,
+  }), async (_req: Request, res: Response): Promise<void> => {
+    try {
+      let ndjson = '';
+      const sink = new Writable({
+        write(chunk, _encoding, cb) { ndjson += chunk.toString(); cb(); },
+      });
+      await exporter.exportNdjson(sink, { pageSize: 500 });
+      const records = ndjson.split('\n').filter(Boolean).map((line) => JSON.parse(line));
+      const manifest = createExportManifest(records, { authorized: true });
+      res.json(manifest);
+      log.info({ recordRange: manifest.recordRange }, 'audit export manifest generated');
+    } catch (err) {
+      log.error({ err }, 'audit export manifest failed');
+      if (!res.headersSent) res.status(500).json({ error: 'internal_error', message: 'audit export manifest failed' });
     }
   });
 
@@ -181,19 +384,36 @@ export function auditRoutes(
   router.get('/audit/export', async (req: Request, res: Response): Promise<void> => {
     try {
       const afterId = req.query['afterId'] !== undefined
-        ? parseIntParam(req.query['afterId'], 0)
+        ? parseIntParam(req.query['afterId'], 'afterId', 0)
         : undefined;
       const since = req.query['since'] !== undefined
-        ? parseIntParam(req.query['since'], 0)
+        ? parseIntParam(req.query['since'], 'since', 0)
         : undefined;
       const until = req.query['until'] !== undefined
-        ? parseIntParam(req.query['until'], 0)
+        ? parseIntParam(req.query['until'], 'until', 0)
         : undefined;
+
+      if (afterId === null || since === null || until === null) {
+        res.status(400).json(validationError(
+          [{ message: 'afterId, since, and until must be nonnegative' }],
+          'Cursor and timestamp parameters must be nonnegative',
+        ));
+        return;
+      }
+
+      if (since !== undefined && until !== undefined && since > until) {
+        res.status(400).json(validationError(
+          [{ message: 'since must not be later than until' }],
+          'Invalid time range: since must not be later than until',
+        ));
+        return;
+      }
+
       const orderId = typeof req.query['orderId'] === 'string'
         ? req.query['orderId']
         : undefined;
       const eventTypes = parseEventTypes(req.query['eventTypes']);
-      const pageSize = parseIntParam(req.query['pageSize'], 500, 2000);
+      const pageSize = parsePositiveIntParam(req.query['pageSize'], 'pageSize', 500, 2000);
 
       res.setHeader('Content-Type', 'application/x-ndjson');
       res.setHeader('Transfer-Encoding', 'chunked');
@@ -225,6 +445,10 @@ export function auditRoutes(
         'audit export completed',
       );
     } catch (err) {
+      if (err instanceof InvalidQueryParamError && !res.headersSent) {
+        res.status(400).json({ error: 'bad_request', message: err.message });
+        return;
+      }
       log.error({ err }, 'audit export failed');
       // If headers already sent (partial stream), we can only close the conn.
       if (!res.headersSent) {

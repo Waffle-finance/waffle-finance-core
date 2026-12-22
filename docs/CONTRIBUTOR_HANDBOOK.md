@@ -20,11 +20,45 @@ then use those two as reference while you work.
 ## Table of contents
 
 - [The one rule](#the-one-rule)
+- [Package ownership map](#package-ownership-map)
 - [Package boundaries](#package-boundaries)
 - [Where do I make this change?](#where-do-i-make-this-change)
 - [Per-package validation checklist](#per-package-validation-checklist)
 - [Cross-package coupling you can't see from one package](#cross-package-coupling-you-cant-see-from-one-package)
 - [Before you open a PR](#before-you-open-a-pr)
+
+---
+
+## Package ownership map
+
+Use this table as the fastest route from a behavior to the package that owns
+it, its primary responsibility, and the first command to run after a change.
+Every active workspace package is listed once; commands that exist only in
+`docs/COMMANDS.md` are cross-referenced, not duplicated.
+
+| Package | Directory | Primary responsibility | Focused test command | Guide |
+|---|---|---|---|---|
+| `@wafflefinance/contracts` | `contracts/` | Solidity HTLCEscrow + ResolverRegistry (EVM settlement source of truth) | `pnpm --filter @wafflefinance/contracts test` | [contracts/README.md](../contracts/README.md) |
+| Soroban contracts | `soroban/` | Rust HTLC + ResolverRegistry (Stellar settlement source of truth). **Not a pnpm package.** | `cd soroban && cargo test` | [soroban/README.md](../soroban/README.md) |
+| `@wafflefinance/sdk` | `packages/sdk/` | Chain-agnostic client surface (IHTLCClient adapters, state machine, asset resolution, coordinator REST client). Build before running any service that imports it. | `pnpm --filter @wafflefinance/sdk build && pnpm --filter @wafflefinance/sdk test` | — |
+| `@wafflefinance/config` | `packages/config/` | Shared env-var validation and typed config for all TS packages | `pnpm --filter @wafflefinance/config build` | — |
+| `@wafflefinance/coordinator` | `coordinator/` | Order book service — REST API, order state machine, per-chain event listeners, reconciliation/replay, stale-order cleanup | `pnpm --filter @wafflefinance/coordinator test` | [coordinator/README.md](../coordinator/README.md) |
+| `@wafflefinance/relayer` | `relayer/` | Bridge relay — creates/processes swap orders, refund watchdog, gas tracking, mainnet Stellar signing | `pnpm --filter @wafflefinance/relayer test` | [relayer/README.md](../relayer/README.md) |
+| `@wafflefinance/resolver` | `resolver/` | Open-source resolver runner — pure listener + relay, no order store, supervises its own listener lifecycle | `pnpm --filter @wafflefinance/resolver test` | [resolver/README.md](../resolver/README.md) |
+| `@wafflefinance/frontend` | `frontend/` | React + Vite dApp — wallet connection, bridge form, client-side order polling | `pnpm --filter @wafflefinance/frontend test` | [frontend/README.md](../frontend/README.md) |
+| `@wafflefinance/e2e` | `e2e/` | In-memory cross-chain differential test harness (no real RPCs or running services) | `pnpm test:e2e` (or `pnpm --filter @wafflefinance/e2e test`) | [e2e/RECOVERY_EXERCISE.md](../e2e/RECOVERY_EXERCISE.md) |
+| `@wafflefinance/dashboard` | `packages/dashboard/` | Aggregates `/health`, `/healthz`, `/readyz` across services | `pnpm --filter @wafflefinance/dashboard build` | — |
+
+**Notes:**
+- All `pnpm --filter` commands above match the script names in
+  [`docs/COMMANDS.md`](./COMMANDS.md); `pnpm validate:commands` enforces
+  they remain accurate.
+- "Focused" means the smallest meaningful check for that package — it does
+  not replace the full suite or cross-package verification. See the
+  [Per-package validation checklist](#per-package-validation-checklist)
+  below for what each green run proves and does not prove.
+- Soroban is a Cargo workspace outside the pnpm workspace; no `pnpm` command
+  reaches it. All commands for Soroban run from the `soroban/` directory.
 
 ---
 
@@ -103,6 +137,7 @@ of those three.
 | Change settlement/claim/refund rules on Stellar | [`soroban/contracts/htlc/src/lib.rs`](../soroban/contracts/htlc/src/lib.rs) | `packages/sdk/src/soroban/htlc-bindings` (regenerate via `stellar contract bindings typescript`, see `soroban/README.md`), `docs/HTLC_IDL.md` |
 | Add a field to an order / change order state transitions | `packages/sdk/src/state-machine/` **and** `coordinator/src/state-machine/order-machine.ts` — these are two independent implementations of the same lifecycle, not one shared module | `coordinator/src/persistence/schema.sql` + a new migration, `coordinator/src/persistence/orders-repo.ts`, `docs/ORDER_IDS.md` if the ID format changes |
 | Add or change a chain listener (new event, new chain) | `coordinator/src/listeners/` (owns order state) and/or `resolver/src/listeners/` (owns event relay) — these are separate listener implementations per service, not shared | `coordinator/src/reconciliation/reconciler.ts` (replay logic must also cover the new event), retry/timeout conventions in `coordinator/src/retry.ts` |
+| **Add support for a new chain (contracts → SDK adapters → listeners → relayer/resolver → frontend → deployment → operations)** | [`docs/NEW_CHAIN_CHECKLIST.md`](./NEW_CHAIN_CHECKLIST.md) — the end-to-end obligation list linking every entry to its current source area and validation command | The listener row above plus every package-specific row that checklist marks affected; record intentionally unsupported components in its boundary register |
 | Change health/readiness reporting | The specific service's own module — `coordinator/src/readiness.ts`, `relayer/src/routes/health.ts`, or `resolver/src/health.ts` (each is independently implemented, no shared package) | [`docs/HEALTH_DASHBOARD.md`](./HEALTH_DASHBOARD.md), `packages/dashboard` if the aggregation contract changes |
 | Add a coordinator REST endpoint | `coordinator/src/server/routes/` | `packages/sdk/src/coordinator/client.ts` (the SDK's typed client for that endpoint), `packages/sdk/test/coordinator-client.test.ts` |
 | Change wallet connection / bridge form UX | `frontend/src/features/bridge/` and `frontend/src/hooks/` | `packages/sdk` client used under `frontend/src/lib/sdk-context.ts` — the frontend imports SDK source directly, so a broken SDK type breaks the frontend build immediately |
@@ -207,10 +242,15 @@ to a UI smoke test.
 
 ```bash
 pnpm test:e2e
+pnpm test:recovery
 ```
 
 Covers: cross-chain hashlock/preimage semantics and stuck-order refund
-sequencing, purely in-process against SDK logic and chain simulators.
+sequencing, purely in-process against SDK logic and chain simulators. The
+recovery exercise covers the failed-destination-leg → permissionless
+source-refund path end to end with fixed inputs — see
+[`e2e/RECOVERY_EXERCISE.md`](../e2e/RECOVERY_EXERCISE.md) for the step table
+and troubleshooting output.
 Does not cover: anything involving a real RPC endpoint, a running
 coordinator, or timing/network behavior — see the RPC-degradation test
 matrix (`*/test/rpc-degradation.test.ts` per service) for that.
@@ -264,6 +304,59 @@ package's own test suite:
   whatever `.env` values the coordinator/relayer read — `pnpm
   validate:deployments` checks the first two are consistent, but doesn't run
   in CI today (see [`docs/QUALITY_GATE.md`](./QUALITY_GATE.md)).
+
+---
+
+## CI vs local — what a green PR actually proves
+
+CI runs only a subset of the repo's checks. Before opening a PR, understand
+which checks are automated and which are local-only.
+
+**Runs on every push and every PR (no path filter):**
+
+| Check | Command |
+|---|---|
+| Command contract | `pnpm validate:commands` → [`command-contract.yml`](../.github/workflows/command-contract.yml) |
+| Repository contract validators | `pnpm validate` → [`validate.yml`](../.github/workflows/validate.yml) → `validate` |
+| E2E recovery exercise (permissionless refund) | `pnpm test:recovery` → [`validate.yml`](../.github/workflows/validate.yml) → `recovery-exercise` |
+
+Each workflow also runs an informational `ci-summary` job after every check
+result is known — one row per check with its result, a link to the failing
+logs, and explicit skip reasons. It cannot turn a failed required check into
+a green workflow run.
+
+**Runs only when the matching paths are touched:**
+
+| Check | Trigger paths | Command |
+|---|---|---|
+| Foundry fuzz + invariant tests + Slither analysis | `contracts/**` | `cd contracts && forge test` → [`foundry-contracts.yml`](../.github/workflows/foundry-contracts.yml) |
+| Soroban cargo test | `soroban/**` | `cd soroban && cargo test` → [`soroban-contracts.yml`](../.github/workflows/soroban-contracts.yml) |
+| Frontend Vitest + type-check + lint | `frontend/**`, `packages/sdk/**`, `packages/config/**` | `pnpm --filter @wafflefinance/frontend test` → [`frontend.yml`](../.github/workflows/frontend.yml) |
+| Dependency CVE + licence scan | `pnpm-lock.yaml`, any `package.json` | GitHub action → [`dep-review.yml`](../.github/workflows/dep-review.yml) |
+| Cross-package dep-version alignment | same as above | `pnpm validate:deps` → [`dep-review.yml`](../.github/workflows/dep-review.yml) |
+
+**Local only — no CI job, must run manually before opening a PR:**
+
+| Check | Command |
+|---|---|
+| Coordinator tests | `pnpm --filter @wafflefinance/coordinator test` |
+| Relayer tests | `pnpm --filter @wafflefinance/relayer test` |
+| Resolver tests | `pnpm --filter @wafflefinance/resolver test` |
+| SDK build + tests | `pnpm --filter @wafflefinance/sdk build && pnpm --filter @wafflefinance/sdk test` |
+| Hardhat contract tests (Node driver) | `pnpm --filter @wafflefinance/contracts test` |
+| Deployment manifest validation | `pnpm validate:deployments` |
+| Doc-drift + stale links | `pnpm validate:docs` |
+| Release verification | `scripts/verify-release-locally.sh` |
+| SDK release-notes gate (release prep only) | `pnpm validate:sdk-release-notes` |
+| Release-check manifest wiring | `pnpm validate:release-checks` |
+| E2E cross-chain suite | `pnpm test:e2e` |
+
+A PR that only touches `coordinator/` or `relayer/` will receive **no
+automatic test coverage** — those packages have no dedicated CI job. Always
+run their test suites locally before opening the PR.
+
+See [`docs/COMMANDS.md`](./COMMANDS.md) for the full command reference and
+the canonical CI vs local table.
 
 ---
 

@@ -484,3 +484,108 @@ groups:
           description: |
             Coordinator is unreachable or not responding to health checks.
             **Action**: Restart and verify network connectivity.
+
+  - name: coordinator_event_freshness
+    interval: 30s
+    rules:
+      - alert: EventToApiFreshnessSLO
+        expr: |
+          histogram_quantile(0.95, sum by (le, chain) (rate(coordinator_event_to_api_freshness_seconds_bucket[5m]))) > 60
+        for: 10m
+        labels:
+          severity: warning
+          service: coordinator
+          component: api
+        annotations:
+          summary: "Event-to-API freshness SLO miss on {{ $labels.chain }}"
+          description: |
+            p95 freshness for finalized {{ $labels.chain }} events has exceeded
+            60 seconds for 10 minutes. Compare coordinator_listener_lag_blocks
+            to distinguish chain finality delay from coordinator processing
+            delay. See docs/EVENT_TO_API_FRESHNESS_SLO.md.
+
+  # Host-level disk pressure (issue #1320). Expressions evaluate node_exporter
+  # metrics scraped by the "wafflefinance-host" job defined in
+  # coordinator/ops/prometheus.yml. Point relayer and resolver hosts' Prometheus
+  # rule_files at this same file: the rules are mount-scoped, not
+  # coordinator-scoped. Response procedure, safe cleanup boundaries, and the
+  # prohibited-shortcut list live in docs/DISK_PRESSURE_RUNBOOK.md — none of
+  # these alerts authorize deleting live order state, recovery jobs, cursors,
+  # SQLite WAL siblings, secrets, or deployment artifacts.
+  - name: host_disk_pressure
+    interval: 30s
+    rules:
+      - alert: HostDiskSpaceWarning
+        expr: |
+          (
+            node_filesystem_avail_bytes{fstype!~"tmpfs|overlay|squashfs|nsfs"}
+            / node_filesystem_size_bytes{fstype!~"tmpfs|overlay|squashfs|nsfs"}
+          ) < 0.20
+        for: 15m
+        labels:
+          severity: warning
+          service: host
+          component: disk
+        annotations:
+          summary: "Less than 20% free on {{ $labels.mountpoint }} ({{ $value | humanizePercentage }} free)"
+          description: |
+            Headroom on {{ $labels.mountpoint }} is shrinking. Run
+            `bash scripts/disk-pressure-audit.sh` (read-only) and follow the
+            response order in docs/DISK_PRESSURE_RUNBOOK.md. Prefer reclaiming
+            derived space (build outputs, container logs, Prometheus retention)
+            over touching any service state.
+
+      - alert: HostDiskSpaceCritical
+        expr: |
+          (
+            node_filesystem_avail_bytes{fstype!~"tmpfs|overlay|squashfs|nsfs"}
+            / node_filesystem_size_bytes{fstype!~"tmpfs|overlay|squashfs|nsfs"}
+          ) < 0.10
+        for: 5m
+        labels:
+          severity: critical
+          service: host
+          component: disk
+        annotations:
+          summary: "CRITICAL: less than 10% free on {{ $labels.mountpoint }}"
+          description: |
+            Coordinator SQLite WAL growth or a relayer durable-store write can
+            fail at any moment. Start the disk-pressure runbook immediately:
+            pause optional exports/builds, apply only the whitelisted safe
+            reclamation steps, then expand capacity. Do not delete live orders,
+            recovery jobs, cursors, or encryption keys.
+
+      - alert: HostDiskFillingFast
+        expr: |
+          predict_linear(
+            node_filesystem_avail_bytes{fstype!~"tmpfs|overlay|squashfs|nsfs"}[1h],
+            4 * 3600
+          ) < 0
+        for: 30m
+        labels:
+          severity: warning
+          service: host
+          component: disk
+        annotations:
+          summary: "{{ $labels.mountpoint }} will be exhausted within ~4h at the current rate"
+          description: |
+            Growth rate on {{ $labels.mountpoint }} exhausts free space within
+            roughly four hours. Identify the writer with the audit script's
+            large-file and store-size report before the critical alert fires.
+            See docs/DISK_PRESSURE_RUNBOOK.md.
+
+      - alert: HostDiskInodesExhausting
+        expr: |
+          node_filesystem_files_free{fstype!~"tmpfs|overlay|squashfs|nsfs"} < 10000
+        for: 10m
+        labels:
+          severity: warning
+          service: host
+          component: disk
+        annotations:
+          summary: "Fewer than 10,000 free inodes on {{ $labels.mountpoint }}"
+          description: |
+            Inode exhaustion fails small atomic writes (store `.tmp` files,
+            SQLite WAL segments) even while free bytes remain. Treat with the
+            same response order as byte exhaustion; archive-class directories
+            with many small files are the usual cause.

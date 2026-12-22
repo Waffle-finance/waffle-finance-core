@@ -65,6 +65,47 @@ function classifySolanaError(err: unknown): HTLCError {
     });
   }
 
+  if (
+    lc.includes("user rejected") ||
+    lc.includes("rejected the request") ||
+    lc.includes("wallet rejected") ||
+    lc.includes("declined")
+  ) {
+    return new HTLCError({
+      code: "user_rejected",
+      message: "Solana wallet rejected the transaction: " + msg,
+      retryable: false,
+      cause: err,
+    });
+  }
+
+  if (lc.includes("blockhash not found") || lc.includes("blockhash expired")) {
+    return new HTLCError({
+      code: "blockhash_expired",
+      message: "Solana blockhash expired before the transaction was confirmed: " + msg,
+      retryable: false,
+      cause: err,
+    });
+  }
+
+  if (
+    lc.includes("already been processed") ||
+    lc.includes("already processed") ||
+    lc.includes("transaction already") ||
+    lc.includes("confirmation timed out") ||
+    lc.includes("not confirmed")
+  ) {
+    return new HTLCError({
+      code: "tx_unconfirmed",
+      message:
+        "Solana transaction was submitted but its outcome is unconfirmed — look up the signature status before retrying: " +
+        msg,
+      retryable: false,
+      cause: err,
+    });
+  }
+=======
+
   if (lc.includes("invalid preimage") || lc.includes("hashlock")) {
     return new HTLCError({
       code: "invalid_preimage",
@@ -87,10 +128,28 @@ function classifySolanaError(err: unknown): HTLCError {
     });
   }
 
+  if (lc.includes("timeout") || lc.includes("timed out")) {
+    return new HTLCError({
+      code: "rpc_timeout",
+      message: "Solana RPC request timed out: " + msg,
+      retryable: true,
+      cause: err,
+    });
+  }
+
+  if (lc.includes("network") || lc.includes("fetch failed") || lc.includes("econnreset")) {
+    return new HTLCError({
+      code: "network_error",
+      message: "Solana network error: " + msg,
+      retryable: true,
+      cause: err,
+    });
+  }
+
   return new HTLCError({
     code: "chain_error",
     message: "Solana chain error: " + msg,
-    retryable: lc.includes("timeout") || lc.includes("network") || lc.includes("blockhash"),
+    retryable: false,
     cause: err,
   });
 }

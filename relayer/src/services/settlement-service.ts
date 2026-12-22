@@ -70,17 +70,63 @@ import {
   type FaultClassifier,
   type FaultClass,
 } from '../utils/retry-engine.js';
+import { IdempotencyManager } from '../idempotency.js';
 import {
   settlementAttemptsTotal,
   settlementFailuresTotal,
   settlementRecoveryTotal,
   settlementStateGauge,
   settlementDurationSeconds,
+  settlementSuccessTotal,
 } from '../metrics.js';
 
 // ---------------------------------------------------------------------------
 // Types
 // ---------------------------------------------------------------------------
+
+/**
+ * Structured outcome of a Solana transaction confirmation attempt.
+ *
+ * - `pending`   — broadcast succeeded but the transaction has not yet reached
+ *                 the configured commitment level (e.g. still `confirmed`).
+ *                 Retryable; the known signature must be reused.
+ * - `finalized` — the transaction reached the configured finalized commitment
+ *                 level.  This is the only outcome that authorizes irreversible
+ *                 cross-chain processing.
+ * - `expired`   — the transaction's blockhash expired before confirmation.
+ *                 Retryable with a *new* transaction (new signature).
+ * - `failed`    — definitive on-chain failure.  Not retryable.
+ */
+export type SolanaOutcomeStatus = 'pending' | 'finalized' | 'expired' | 'failed';
+
+export interface SolanaOutcome {
+  status: SolanaOutcomeStatus;
+  /** Signature of the transaction this outcome refers to. */
+  signature: string;
+  /** Commitment level observed (e.g. 'confirmed' | 'finalized'). */
+  commitment?: string;
+  /** Optional human-readable detail. */
+  detail?: string;
+}
+
+/**
+ * Thrown by a settlement action to signal a structured Solana outcome that
+ * should be handled by the retry engine rather than treated as a generic
+ * failure.
+ */
+export class SolanaOutcomeError extends Error {
+  readonly outcome: SolanaOutcome;
+
+  constructor(outcome: SolanaOutcome) {
+    super(
+      `[solana] signature=${outcome.signature} status=${outcome.status}` +
+        (outcome.commitment ? ` commitment=${outcome.commitment}` : '') +
+        (outcome.detail ? ` detail=${outcome.detail}` : ''),
+    );
+    this.name = 'SolanaOutcomeError';
+    this.outcome = outcome;
+  }
+}
 
 export interface SettleOptions {
   /** Stable order identifier. */
@@ -94,20 +140,55 @@ export interface SettleOptions {
   /**
    * The actual settlement action.  Must return the chain transaction hash
    * string on success, or throw on failure.
+   *
+   * For Solana flows the action may throw a `SolanaOutcomeError` to report a
+   * structured `pending` / `expired` / `failed` outcome.  Only a `finalized`
+   * outcome (or a plain string return) authorizes irreversible settlement.
    */
-  action: () => Promise<string>;
+  action: (ctx: { knownSignature?: string }) => Promise<string>;
   /**
    * Called as soon as a txHash is available (before waiting for receipt).
    * Use this to call `txStateStore.ackSubmission()` so the hash is persisted
    * even if the process crashes before confirmation.
    */
   onTxHash?: (txHash: string) => void;
+  /**
+   * Called when a structured Solana outcome is observed.  Useful for tests
+   * and for surfacing pending/expired/failed states to operators.
+   */
+  onOutcome?: (outcome: SolanaOutcome) => void;
+  /**
+   * Commitment level that must be observed before the settlement is treated
+   * as finalized.  Defaults to 'finalized'.  A `confirmed`-only observation
+   * never authorizes irreversible processing.
+   */
+  requiredCommitment?: 'confirmed' | 'finalized';
   /** Override the default fault classifier for this action. */
   classifier?: FaultClassifier;
   /** Override max attempts (default: engine default = 5). */
   maxAttempts?: number;
   /** Override base delay ms. */
   baseDelayMs?: number;
+  /**
+   * Optional Soroban-specific deduplication key, typically
+   * `"<ledger>:<txHash>"` or `"<contractId>:<orderId>"`.
+   *
+   * When provided, `settle()` checks this key against an in-process index
+   * before creating a new TxStateRecord.  If a matching record already has a
+   * txHash (submitted or complete), that hash is returned immediately without
+   * calling `action` again.
+   *
+   * This prevents a second Soroban contract submission when the same
+   * coordinator event triggers `settle()` twice within the same process
+   * lifetime — e.g. during a bounded replay pass or when a live event and a
+   * recovery event for the same order arrive within the same poll window.
+   *
+   * Note: this guard is in-process only.  Cross-restart replay protection
+   * relies on the TxStateStore's durable `ackSubmission` record and on the
+   * coordinator's `decideDispatch` policy (which checks the DB for
+   * already-applied transitions before notifying the relayer).
+   */
+  contractKey?: string;
 }
 
 export interface SettleResult {
@@ -117,6 +198,8 @@ export interface SettleResult {
   attempts: number;
   /** Fault class of the last error before success (undefined on first-try success). */
   lastFaultClass?: FaultClass;
+  /** Structured Solana outcome, when the action reported one. */
+  outcome?: SolanaOutcome;
 }
 
 export interface SettlementServiceOptions {
@@ -124,6 +207,8 @@ export interface SettlementServiceOptions {
   txStateStore?: TxStateStore;
   /** Injected RetryEngine — create isolated instance in tests. */
   retryEngine?: RetryEngine;
+  /** Injected IdempotencyManager — for deduplication across restarts. */
+  idempotencyManager?: IdempotencyManager;
   /**
    * Maximum retry attempts per settlement action.
    * Defaults to 5. Override per-call via SettleOptions.maxAttempts.
@@ -145,10 +230,21 @@ export class SettlementService {
   private readonly defaultMaxAttempts: number;
   private readonly defaultBaseDelayMs: number;
   private readonly defaultMaxDelayMs: number;
+  private readonly idempotencyManager: IdempotencyManager;
+
+  /**
+   * In-process index from Soroban `contractKey` → `orderId`.
+   *
+   * Populated by `settle()` when a caller supplies a `contractKey`.  Used to
+   * short-circuit duplicate contract submissions within the same process
+   * lifetime without requiring a second TxStateStore lookup by contractKey.
+   */
+  private readonly contractKeyIndex = new Map<string, string>();
 
   constructor(options: SettlementServiceOptions = {}) {
     this.store = options.txStateStore ?? new TxStateStore();
     this.engine = options.retryEngine ?? new RetryEngine();
+    this.idempotencyManager = options.idempotencyManager ?? new IdempotencyManager();
     this.defaultMaxAttempts = options.defaultMaxAttempts ?? 5;
     this.defaultBaseDelayMs = options.defaultBaseDelayMs ?? 1_000;
     this.defaultMaxDelayMs = options.defaultMaxDelayMs ?? 30_000;
@@ -177,12 +273,29 @@ export class SettlementService {
       route = direction,
       action,
       onTxHash,
+      onOutcome,
+      requiredCommitment = 'finalized',
       classifier,
       maxAttempts = this.defaultMaxAttempts,
       baseDelayMs = this.defaultBaseDelayMs,
     } = opts;
 
     const startedAt = Date.now();
+
+    // ── Soroban contractKey dedup (in-process, within session) ────────────
+    // When a Soroban-specific key is provided, check if this exact contract
+    // invocation was already initiated in this session.  Prevents a second
+    // Soroban contract call when a bounded replay or a live+recovery event
+    // pair triggers settle() for the same on-chain action twice.
+    if (opts.contractKey) {
+      const knownOrderId = this.contractKeyIndex.get(opts.contractKey);
+      if (knownOrderId) {
+        const keyRecord = this.store.get(knownOrderId);
+        if (keyRecord?.txHash) {
+          return { txHash: keyRecord.txHash, attempts: 0 };
+        }
+      }
+    }
 
     // ── Idempotency: if a record already exists, check its state. ──────────
     const existing = this.store.get(orderId);
@@ -225,6 +338,11 @@ export class SettlementService {
 
     let lastFaultClass: FaultClass = 'transient';
     let attempts = 0;
+    let knownSignature: string | undefined;
+    let lastOutcome: SolanaOutcome | undefined;
+    // Tracks whether the settlement was definitively finalized.  Only a
+    // finalized outcome (or a plain string return) authorizes completion.
+    let finalized = false;
 
     try {
       const txHash = await this.engine.run(
@@ -232,7 +350,48 @@ export class SettlementService {
         async () => {
           attempts++;
           settlementAttemptsTotal.inc({ direction, failure_category: 'none' });
-          const hash = await action();
+          let hash: string;
+          try {
+            hash = await action({ knownSignature });
+          } catch (err) {
+            if (err instanceof SolanaOutcomeError) {
+              lastOutcome = err.outcome;
+              if (onOutcome) onOutcome(err.outcome);
+              // Reuse the known signature across retries when the transaction
+              // was broadcast but not yet finalized/expired.
+              if (err.outcome.signature) {
+                knownSignature = err.outcome.signature;
+              }
+              // Persist the signature so a restart can reconcile it.
+              if (knownSignature) {
+                try {
+                  this.store.ackSubmission(orderId, knownSignature);
+                } catch {
+                  // Record may have been advanced by concurrent reconciliation.
+                }
+                if (onTxHash) onTxHash(knownSignature);
+              }
+              // A confirmed-only observation never authorizes irreversible
+              // processing: treat it as pending until finalized.
+              if (
+                err.outcome.status === 'pending' &&
+                err.outcome.commitment === 'confirmed' &&
+                requiredCommitment === 'finalized'
+              ) {
+                throw new SolanaOutcomeError({
+                  ...err.outcome,
+                  status: 'pending',
+                  detail: err.outcome.detail ?? 'confirmed-only observation; awaiting finalized',
+                });
+              }
+              throw err;
+            }
+            throw err;
+          }
+
+          // Plain string return: treat as finalized success.
+          finalized = true;
+          knownSignature = hash;
           // Persist the tx hash as soon as it is available.
           try {
             this.store.ackSubmission(orderId, hash);
@@ -244,6 +403,22 @@ export class SettlementService {
         },
         {
           classifier: (err) => {
+            // Structured Solana outcomes take precedence over generic
+            // classification: pending/expired are retryable, failed is
+            // terminal.
+            if (err instanceof SolanaOutcomeError) {
+              const cls: FaultClass =
+                err.outcome.status === 'failed'
+                  ? 'terminal'
+                  : err.outcome.status === 'pending'
+                    ? 'confirmation_delay'
+                    : 'transient';
+              lastFaultClass = cls;
+              if (cls !== 'terminal') {
+                settlementAttemptsTotal.inc({ direction, failure_category: cls });
+              }
+              return cls;
+            }
             const cls = classifier ? (classifier(err) ?? defaultClassifier(err)) : defaultClassifier(err);
             lastFaultClass = cls;
             if (cls !== 'terminal') {
@@ -258,6 +433,16 @@ export class SettlementService {
         },
       );
 
+      // Guard: only a finalized outcome authorizes irreversible completion.
+      if (!finalized) {
+        throw new SettlementError(
+          orderId,
+          'settlement did not reach finalized commitment',
+          'confirmation_delay',
+          attempts,
+        );
+      }
+
       const finalRecord = this.store.get(orderId);
       if (finalRecord && finalRecord.state === 'pending_submission') {
         // Engine succeeded but ackSubmission wasn't called (shouldn't happen,
@@ -269,9 +454,19 @@ export class SettlementService {
         { direction, outcome: 'success' },
         (Date.now() - startedAt) / 1000,
       );
+      settlementSuccessTotal.inc({ direction });
       this._updateStateGauge();
 
-      return { txHash, attempts, lastFaultClass: attempts > 1 ? lastFaultClass : undefined };
+      if (opts.contractKey) {
+        this.contractKeyIndex.set(opts.contractKey, orderId);
+      }
+
+      return {
+        txHash,
+        attempts,
+        lastFaultClass: attempts > 1 ? lastFaultClass : undefined,
+        outcome: lastOutcome,
+      };
     } catch (err) {
       // Classify the final error to label the failure metric.
       let failureCategory: FaultClass = 'unknown' as FaultClass;
@@ -279,13 +474,28 @@ export class SettlementService {
         failureCategory = err.faultClass;
       } else if (err instanceof CircuitOpenError) {
         failureCategory = 'transient';
+      } else if (err instanceof SolanaOutcomeError) {
+        failureCategory =
+          err.outcome.status === 'failed'
+            ? 'terminal'
+            : err.outcome.status === 'pending'
+              ? 'confirmation_delay'
+              : 'transient';
+      } else if (err instanceof SettlementError) {
+        failureCategory = err.faultCategory;
       } else {
         failureCategory = defaultClassifier(err);
       }
 
-      // Mark record terminal unless it already moved on (e.g. concurrent reconcile).
+      // A timeout / pending / expired outcome must never silently become a
+      // definitive terminal failure.  Only mark the record terminal when the
+      // failure is genuinely terminal (or retries were exhausted on a
+      // non-retryable classification).
       const current = this.store.get(orderId);
-      if (current && !isTerminalState(current.state)) {
+      const isRetryableOutcome =
+        lastOutcome !== undefined &&
+        (lastOutcome.status === 'pending' || lastOutcome.status === 'expired');
+      if (current && !isTerminalState(current.state) && !isRetryableOutcome) {
         try {
           this.store.markFailed(
             orderId,
@@ -346,8 +556,22 @@ export class SettlementService {
 
   /**
    * Mark a settlement as complete (terminal success).
+   *
+   * When a structured Solana outcome is supplied, completion is only allowed
+   * once the outcome is `finalized`.  A `confirmed`-only or `pending` outcome
+   * is rejected so irreversible cross-chain processing cannot be authorized
+   * by a provisional observation.
    */
-  markComplete(orderId: string): void {
+  markComplete(orderId: string, outcome?: SolanaOutcome): void {
+    if (outcome && outcome.status !== 'finalized') {
+      throw new SettlementError(
+        orderId,
+        `cannot mark complete: outcome status=${outcome.status}` +
+          (outcome.commitment ? ` commitment=${outcome.commitment}` : ''),
+        outcome.status === 'failed' ? 'terminal' : 'confirmation_delay',
+        0,
+      );
+    }
     try {
       this.store.markComplete(orderId);
       this._updateStateGauge();
@@ -361,6 +585,16 @@ export class SettlementService {
    */
   getStatus(orderId: string): TxStateRecord | undefined {
     return this.store.get(orderId);
+  }
+
+  /**
+   * Check if an action is safe to attempt based on idempotency.
+   * Returns true if the action can proceed, false if it was already completed.
+   */
+  canAttempt(orderId: string, actionType: 'claim' | 'refund'): boolean {
+    const existing = this.idempotencyManager.get(orderId, actionType);
+    if (!existing) return true;
+    return existing.state !== 'completed' && existing.state !== 'failed';
   }
 
   /**

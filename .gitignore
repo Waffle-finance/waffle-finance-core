@@ -51,16 +51,19 @@ coverage/
 *.lcov
 
 # Solidity
+*.lcov
+.nyc_output
+
+# Solidity / Hardhat / Foundry
 artifacts/
 cache/
 forge-cache/
 typechain-types/
-
-# Hardhat
 artifacts-zk/
 cache-zk/
 
 # Frontend
+# Vite / Frontend
 .vite/
 .eslintcache
 .next/
@@ -94,6 +97,32 @@ junit.xml
 html-report/
 blob-reports/
 .vitest-cache/
+# Package manager lockfiles (keep only pnpm)
+package-lock.json
+yarn.lock
+
+# TypeScript build info
+*.tsbuildinfo
+
+# Test snapshots and artifacts
+**/__snapshots__/
+**/*.snap
+*.snap.new
+**/snapshots/
+**/test-snapshots/
+**/test_snapshots/
+
+# Vitest / Jest cache and reports
+.vitest-cache/
+.jest-cache/
+html-report/
+blob-reports/
+junit.xml
+testsnapshot*
+testsnapshots/
+
+# Playwright / Cypress / E2E artifacts
+e2e-results/
 playwright-report/
 cypress/videos/
 cypress/screenshots/
@@ -133,3 +162,66 @@ docker-compose.override.yml
 *.bak
 *.orig
 AGENTS.md
+# Cursor stores (runtime state — not source)
+.cursor/
+.soroban-cursor/
+
+# Relayer durable runtime stores (state — never commit; see
+# docs/DISK_PRESSURE_RUNBOOK.md before removing any of them on disk)
+.idempotency-store/
+.tx-state-store/
+.settlement-failures/
+.refund-ledger/
+.stellar-proof-ledger/
+event-history/
+
+# Kiro agent workspace (local tooling state)
+.kilo/
+
+# Rust
+target/
+*.wasm
+soroban/target/
+
+# Docker
+docker-compose.override.yml
+
+# Turbo
+.turbo/
+
+# Misc build/tool caches
+.cache/
+.parcel-cache/
+.next/
+.nuxt/
+.vercel/
+.netlify/
+tmp/
+temp/
+
+# Editor directories and files
+.vscode/*
+!.vscode/extensions.json
+!.vscode/settings.json
+!.vscode/tasks.json
+!.vscode/launch.json
+
+# Test snapshots
+**/__snapshots__/
+**/*.snap
+**/test-snapshots/
+
+# Local config files
+*.local
+# Test snapshots and artifacts
+**/__snapshots__/
+**/*.snap
+proptest-regressions/
+
+# Miscellaneous
+AGENTS.md
+.kilocode/
+ 
+
+# Local change-summary notes
+RECOVERY_CHANGES_1283_1284_1285_1286.md

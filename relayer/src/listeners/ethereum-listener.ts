@@ -7,22 +7,76 @@ import { ethers, Contract, EventLog } from 'ethers';
 import { RELAYER_CONFIG } from '../index.js';
 import { startAdaptivePoll, type AdaptivePollHandle } from '../utils/adaptive-poll.js';
 import { sanitizeForLog } from '../utils/sanitize-for-log.js';
+import { getLogger } from '../logger.js';
 import {
   createEthOrderCreatedEvent,
   createEthOrderClaimedEvent,
   createEthOrderRefundedEvent,
   type NormalizedRelayEvent,
 } from '../events/relay-event.js';
-import { getLogger } from '../logger.js';
+import { HTLC_BRIDGE_ABI, HTLC_EVENT_TOPICS } from '../events/htlc-event-schema.js';
+
+/**
+ * Narrow read-only view of the Ethereum JSON-RPC provider used by the
+ * listener. Keeping this chain-specific (rather than a generic
+ * cross-chain provider) lets tests inject a controlled fake without
+ * hiding ethers semantics that callers genuinely rely on.
+ */
+export interface EthereumReadClient {
+  getBlockNumber(): Promise<number>;
+  getNetwork(): Promise<{ name: string; chainId: bigint }>;
+  getCode(address: string): Promise<string>;
+}
+
+/**
+ * Narrow event-query view of the HTLCBridge contract. Only the
+ * `queryFilter` surface the listener actually calls is required.
+ */
+export interface EthereumEventClient {
+  queryFilter(
+    filter: { address: string; topics: (string | null)[] },
+    fromBlock: number,
+    toBlock: number,
+  ): Promise<Array<EventLog | { args?: unknown; data: string; topics: string[]; blockNumber: number; transactionHash: string }>>;
+  interface: {
+    decodeEventLog(eventName: string, data: string, topics: string[]): Record<string, unknown>;
+  };
+}
+
+/**
+ * Per-chain RPC client factory for the Ethereum listener. Production
+ * defaults construct a real `ethers.JsonRpcProvider` and `Contract`
+ * using the current `RELAYER_CONFIG` options.
+ */
+export interface EthereumListenerClientFactory {
+  createReadClient(): EthereumReadClient;
+  createEventClient(readClient: EthereumReadClient): EthereumEventClient;
+}
+
+/**
+ * Default production factory preserving current provider/contract
+ * construction options and commitment settings.
+ */
+export const defaultEthereumListenerClientFactory: EthereumListenerClientFactory = {
+  createReadClient(): EthereumReadClient {
+    return new ethers.JsonRpcProvider(RELAYER_CONFIG.ethereum.rpcUrl);
+  },
+  createEventClient(readClient: EthereumReadClient): EthereumEventClient {
+    return new Contract(
+      RELAYER_CONFIG.ethereum.contractAddress,
+      HTLC_BRIDGE_ABI,
+      readClient as unknown as ethers.Provider,
+    ) as unknown as EthereumEventClient;
+  },
+};
+
+/** Options accepted by the Ethereum listener constructor. */
+export interface EthereumEventListenerOptions {
+  /** Optional factory for injecting controlled RPC clients (tests). */
+  clientFactory?: EthereumListenerClientFactory;
+}
 
 const logger = getLogger().child({ component: 'ethereum-listener' });
-
-// HTLCBridge contract ABI (focusing on OrderCreated event)
-const HTLC_BRIDGE_ABI = [
-  "event OrderCreated(uint256 indexed orderId, address indexed sender, address indexed token, uint256 amount, bytes32 hashLock, uint256 timelock, uint256 feeRate, bool partialFillEnabled)",
-  "event OrderClaimed(uint256 indexed orderId, address indexed claimer, uint256 amount, uint256 totalFilled, bytes32 preimage)",
-  "event OrderRefunded(uint256 indexed orderId, address indexed sender, uint256 refundAmount)"
-];
 
 /** Relay event handler registered via `setRelayEventHandler`. */
 export type RelayEventHandler = (event: NormalizedRelayEvent) => void | Promise<void>;
@@ -55,8 +109,9 @@ interface OrderCreatedEvent {
 const MAX_BLOCK_WINDOW = 500;
 
 export class EthereumEventListener {
-  private provider?: ethers.JsonRpcProvider;
-  private contract?: Contract;
+  private provider?: EthereumReadClient;
+  private contract?: EthereumEventClient;
+  private readonly clientFactory: EthereumListenerClientFactory;
   private isListening: boolean = false;
   /**
    * Cursor for the block-polling loop. We never re-scan blocks at or
@@ -72,8 +127,9 @@ export class EthereumEventListener {
   /** Downstream handler for normalized relay events. */
   private relayEventHandler: RelayEventHandler | null = null;
 
-  constructor() {
+  constructor(options: EthereumEventListenerOptions = {}) {
     // Lazy initialization - will be done in startListening()
+    this.clientFactory = options.clientFactory ?? defaultEthereumListenerClientFactory;
   }
 
   /** Register a handler that receives every normalized relay event this listener emits. */
@@ -114,15 +170,11 @@ export class EthereumEventListener {
       return;
     }
 
-    // Initialize Ethereum provider
-    this.provider = new ethers.JsonRpcProvider(RELAYER_CONFIG.ethereum.rpcUrl);
-    
-    // Initialize contract
-    this.contract = new Contract(
-      RELAYER_CONFIG.ethereum.contractAddress,
-      HTLC_BRIDGE_ABI,
-      this.provider
-    );
+    // Initialize Ethereum provider via the injected (or default) factory
+    this.provider = this.clientFactory.createReadClient();
+
+    // Initialize contract via the injected (or default) factory
+    this.contract = this.clientFactory.createEventClient(this.provider);
 
     logger.debug('Stellar client initialization placeholder');
   }
@@ -132,27 +184,22 @@ export class EthereumEventListener {
    */
   async startListening(): Promise<void> {
     if (this.isListening) {
-      console.log('⚠️  Event listener is already running');
+      getLogger().warn('[eth-listener] event listener is already running');
       return;
     }
 
     try {
-      // Initialize components first
       this.initializeComponents();
 
       logger.info('Starting Ethereum event listener');
       logger.info({ contractAddress: RELAYER_CONFIG.ethereum.contractAddress }, 'Contract address');
       logger.info({ network: RELAYER_CONFIG.ethereum.network }, 'Network');
 
-      // Validate configuration
       await this.validateConfiguration();
 
-      // Set up event listener for OrderCreated events
       if (RELAYER_CONFIG.enableMockMode) {
         logger.info('Mock mode: Simulating event listener (no real blockchain connection)');
       } else {
-        // Start from the current head — we only care about NEW orders,
-        // not history. Historical orders are surfaced via /api/orders.
         this.lastProcessedBlock = await this.provider!.getBlockNumber();
         logger.info(
           { fromBlock: this.lastProcessedBlock, activeIntervalMs: RELAYER_CONFIG.activePollIntervalMs, idleIntervalMs: RELAYER_CONFIG.idlePollIntervalMs },
@@ -216,7 +263,14 @@ export class EthereumEventListener {
       const fromBlock = this.lastProcessedBlock + 1;
       const toBlock = Math.min(head, fromBlock + MAX_BLOCK_WINDOW - 1);
 
-      const filter = this.contract.filters.OrderCreated();
+      // Use the canonical topic0 from the shared event schema so a
+      // signature drift between the deployed contract and this listener
+      // is caught by the compatibility tests rather than silently
+      // producing zero events.
+      const filter = {
+        address: RELAYER_CONFIG.ethereum.contractAddress,
+        topics: [HTLC_EVENT_TOPICS.OrderCreated],
+      };
       const events = await this.contract.queryFilter(filter, fromBlock, toBlock);
 
       for (const ev of events) {
@@ -226,11 +280,23 @@ export class EthereumEventListener {
         // on raw logs (e.g. from a contract that emits a colliding
         // anonymous event).
         if (!('args' in ev) || !ev.args) continue;
-        const args = ev.args as unknown as [
-          bigint, string, string, bigint, string, bigint, bigint, boolean
-        ];
+        // Decode by name rather than positional index so an indexed-field
+        // layout change surfaces as a missing/mismatched arg instead of
+        // silently shifting values into the wrong lifecycle field.
+        const decoded = this.contract.interface.decodeEventLog(
+          'OrderCreated',
+          ev.data,
+          ev.topics,
+        );
         await this.handleOrderCreatedEvent(
-          args[0], args[1], args[2], args[3], args[4], args[5], args[6], args[7],
+          decoded.orderId as bigint,
+          decoded.sender as string,
+          decoded.token as string,
+          decoded.amount as bigint,
+          decoded.hashLock as string,
+          decoded.timelock as bigint,
+          decoded.feeRate as bigint,
+          decoded.partialFillEnabled as boolean,
           ev as EventLog
         );
       }
@@ -280,8 +346,6 @@ export class EthereumEventListener {
       });
 
       this.dispatchRelayEvent(normalizedEvent);
-
-      // v1 Stellar HTLC path is disabled — see processCrossChainOrder comment.
       this.processCrossChainOrder({ orderId: orderIdStr, hashLock });
 
     } catch (error) {
@@ -320,17 +384,14 @@ export class EthereumEventListener {
       return;
     }
 
-    // Check if RPC URL is valid
     if (RELAYER_CONFIG.ethereum.rpcUrl.includes('YOUR_')) {
       throw new Error('Ethereum RPC URL contains placeholder values');
     }
 
     try {
-      // Test provider connection
       const network = await this.provider!.getNetwork();
       logger.info({ networkName: network.name, chainId: network.chainId.toString() }, 'Connected to Ethereum network');
 
-      // Test contract deployment
       const code = await this.provider!.getCode(RELAYER_CONFIG.ethereum.contractAddress);
       if (code === '0x') {
         throw new Error(`No contract deployed at address: ${RELAYER_CONFIG.ethereum.contractAddress}`);
@@ -365,4 +426,4 @@ export class EthereumEventListener {
 }
 
 // Export singleton instance
-export const ethereumListener = new EthereumEventListener(); 
+export const ethereumListener = new EthereumEventListener();

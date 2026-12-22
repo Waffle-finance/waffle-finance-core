@@ -637,6 +637,98 @@ export const settlementServiceMetrics = {
 } as const;
 
 // ---------------------------------------------------------------------------
+// Settlement success counter (#756)
+// ---------------------------------------------------------------------------
+
+/**
+ * Total settlement actions that reached terminal success (txHash confirmed
+ * on the destination chain). Complements settlementAttemptsTotal — success
+ * is identifiable directly without a negative filter on failure_category.
+ */
+export const settlementSuccessTotal = new Counter({
+  name: 'relayer_settlement_success_total',
+  help: 'Total settlement actions that reached terminal success (txHash confirmed)',
+  labelNames: ['direction'] as const,
+  registers: [registry],
+});
+
+// ---------------------------------------------------------------------------
+// Refund latency histogram (#756)
+// ---------------------------------------------------------------------------
+
+/**
+ * Time in seconds from when the watchdog first detects a stale order to when
+ * the XLM refund is confirmed on Stellar.
+ */
+export const refundLatencySeconds = new Histogram({
+  name: 'relayer_refund_latency_seconds',
+  help: 'Time in seconds from stale-order detection to refund confirmation',
+  labelNames: ['chain', 'network_mode'] as const,
+  buckets: [1, 5, 15, 30, 60, 120, 300, 600, 1800],
+  registers: [registry],
+});
+
+// ---------------------------------------------------------------------------
+// Recovery time histogram (#756)
+// ---------------------------------------------------------------------------
+
+/**
+ * Wall-clock time in seconds for a full recovery operation from initiation to
+ * completion (success or failure). Labels distinguish recovery type and outcome.
+ */
+export const recoveryTimeSeconds = new Histogram({
+  name: 'relayer_recovery_time_seconds',
+  help: 'Wall-clock time in seconds for a full recovery operation (initiation to completion)',
+  labelNames: ['recovery_type', 'outcome'] as const,
+  buckets: [0.5, 1, 2, 5, 10, 30, 60, 120, 300],
+  registers: [registry],
+});
+
+// ---------------------------------------------------------------------------
+// RPC error counter (#756)
+// ---------------------------------------------------------------------------
+
+/**
+ * Total RPC call errors by chain and error type. Provides a chain-dimensioned
+ * view of RPC errors that complements the RetryEngine's fault_class label.
+ *
+ * error_type values:
+ *   rpc_timeout       — the RPC call exceeded its timeout budget
+ *   rpc_error         — the RPC returned an error response
+ *   connection_error  — network-level connection failure
+ */
+export const rpcErrorsTotal = new Counter({
+  name: 'relayer_rpc_errors_total',
+  help: 'Total RPC call errors by chain and error type',
+  labelNames: ['chain', 'error_type'] as const,
+  registers: [registry],
+});
+
+// ---------------------------------------------------------------------------
+// Order queue depth by direction gauge (#756)
+// ---------------------------------------------------------------------------
+
+/**
+ * Current number of in-memory active orders broken down by direction.
+ * Enables alerting on a direction-specific backlog (e.g. Stellar-only stall)
+ * without requiring a filter on the aggregate orderQueueDepth gauge.
+ */
+export const orderQueueDepthByDirection = new Gauge({
+  name: 'relayer_order_queue_depth_by_direction',
+  help: 'Current number of in-memory active orders, by direction',
+  labelNames: ['direction'] as const,
+  registers: [registry],
+});
+
+/** Refund + recovery + rpc metrics bundle — useful for test assertions. */
+export const refundAndRecoveryMetrics = {
+  refundLatency: refundLatencySeconds,
+  recoveryTime: recoveryTimeSeconds,
+  rpcErrors: rpcErrorsTotal,
+  queueDepthByDirection: orderQueueDepthByDirection,
+} as const;
+
+// ---------------------------------------------------------------------------
 // Pipeline metrics (order ingestion, relay decisions, latency)
 // ---------------------------------------------------------------------------
 
@@ -717,3 +809,106 @@ export const pipelineMetrics = {
   droppedOrders:     droppedOrdersTotal,
   chainDelay:        chainDelayGauge,
 } as const;
+
+// ---------------------------------------------------------------------------
+// Coordinator state client metrics (#754)
+// ---------------------------------------------------------------------------
+
+/**
+ * Total coordinator health fetches, by result (success|failure|timeout).
+ * Lets operators detect a relayer that cannot reach its coordinator.
+ */
+export const coordinatorStateFetchTotal = new Counter({
+  name: 'relayer_coordinator_state_fetch_total',
+  help: 'Total coordinator health fetches, by result (success|failure|timeout)',
+  labelNames: ['result'] as const,
+  registers: [registry],
+});
+
+/**
+ * Age in seconds of the last successfully fetched coordinator health check.
+ * An increasing value indicates the coordinator is unreachable.
+ */
+export const coordinatorStalenessSeconds = new Gauge({
+  name: 'relayer_coordinator_staleness_seconds',
+  help: 'Age in seconds of the last successfully fetched coordinator health check',
+  registers: [registry],
+});
+
+/**
+ * Total settlement actions skipped because the coordinator state was stale or
+ * unavailable. Each increment represents a refused on-chain write.
+ */
+export const coordinatorFallbacksTotal = new Counter({
+  name: 'relayer_coordinator_fallbacks_total',
+  help: 'Total settlement actions skipped because coordinator state was stale or unavailable',
+  labelNames: ['reason'] as const,
+  registers: [registry],
+});
+
+// ---------------------------------------------------------------------------
+// Price feed / safety-deposit pricing metrics (#1080, #1081)
+// ---------------------------------------------------------------------------
+
+/**
+ * Upstream price provider calls, by provider name and result
+ * (success|error|timeout|invalid). A rising error/timeout rate on the
+ * primary provider is the earliest signal of an outage.
+ */
+export const priceProviderRequestsTotal = new Counter({
+  name: 'relayer_price_provider_requests_total',
+  help: 'Upstream price provider requests, by provider and result (success|error|timeout|invalid)',
+  labelNames: ['provider', 'result'] as const,
+  registers: [registry],
+});
+
+/**
+ * Price resolutions that could not use a live market quote, by fallback mode:
+ *   last_known       — served the last trusted observation (within max stale age)
+ *   static           — served the hardcoded fallback (no observation yet, within max stale age)
+ *   static_outage    — served the hardcoded fallback beyond max stale age (PRICE_OUTAGE_POLICY=static_fallback)
+ *   rejected         — refused to price beyond max stale age (PRICE_OUTAGE_POLICY=reject)
+ *   divergence       — providers disagreed beyond PRICE_MAX_DIVERGENCE_BPS
+ */
+export const priceFallbackTotal = new Counter({
+  name: 'relayer_price_fallback_total',
+  help: 'Price resolutions that fell back from a live market quote, by mode',
+  labelNames: ['mode'] as const,
+  registers: [registry],
+});
+
+/** 1 while the current price snapshot is a fallback (not a live market quote), else 0. */
+export const priceFallbackActive = new Gauge({
+  name: 'relayer_price_fallback_active',
+  help: '1 while the current price snapshot is a fallback rather than a live market quote',
+  registers: [registry],
+});
+
+/**
+ * Age in seconds of the market observation behind the current price snapshot.
+ * Set to -1 when the snapshot is synthetic (hardcoded fallback, no observation).
+ */
+export const priceObservationAgeSeconds = new Gauge({
+  name: 'relayer_price_observation_age_seconds',
+  help: 'Age in seconds of the market observation behind the current price (-1 when synthetic)',
+  registers: [registry],
+});
+
+/** Last measured divergence between primary and secondary providers, in basis points. */
+export const priceProviderDivergenceBps = new Gauge({
+  name: 'relayer_price_provider_divergence_bps',
+  help: 'Last measured divergence between primary and secondary price providers (basis points)',
+  registers: [registry],
+});
+
+/**
+ * Safety-deposit calculations (and price lookups for quotes) refused because
+ * no trustworthy price could be established, by reason
+ * (outage_threshold_exceeded|provider_divergence).
+ */
+export const safetyDepositPriceRejectionsTotal = new Counter({
+  name: 'relayer_safety_deposit_price_rejections_total',
+  help: 'Safety-deposit / quote pricing refused because no trustworthy price was available, by reason',
+  labelNames: ['reason'] as const,
+  registers: [registry],
+});

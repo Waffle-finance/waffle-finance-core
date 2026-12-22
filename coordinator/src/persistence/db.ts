@@ -1,4 +1,4 @@
-import { readFileSync } from "node:fs";
+import { readFileSync, readdirSync } from "node:fs";
 import { dirname, resolve } from "node:path";
 import { fileURLToPath } from "node:url";
 import { createRequire } from "node:module";
@@ -6,6 +6,11 @@ import type { Pool } from "pg";
 import { FatalStartupError } from "../retry.js";
 import { utcNowSeconds } from "./utc-now.js";
 import { validateEnumRegistry, checkEnumConsumers } from "./enum-checker.js";
+// ── Kysely re-exports (issue #479) ────────────────────────────────────────────
+export type { CoordinatorDatabase, KyselyCoordinatorDb } from "./schema-types.js";
+export { createKyselyDb, KyselyMigrationRunner } from "./kysely-db.js";
+export type { PersistenceCapabilities };
+export { detectCapabilities } from "./transaction-contract.js";
 
 const __filename = fileURLToPath(import.meta.url);
 const __dirname = dirname(__filename);
@@ -46,6 +51,7 @@ export class MigrationValidationError extends Error {
       | "OUT_OF_ORDER"
       | "VERSION_MISMATCH"
       | "ENUM_MISMATCH",
+      | "REGISTRY_DRIFT",
     public readonly detail?: {
       expected?: readonly string[];
       applied?: string[];
@@ -104,14 +110,64 @@ export class PostgresDatabase {
   getPool(): Pool {
     return this.pool;
   }
+
+  /**
+   * Run `fn` inside a real `BEGIN` … `COMMIT` block on a single pooled
+   * connection, rolling back on any throw.
+   *
+   * The callback is handed a `PostgresDatabase` whose statements are bound to
+   * that one client, so every statement it issues joins the same transaction.
+   * This is what makes a multi-statement repository write atomic; without it a
+   * crash between an `orders` UPDATE and its `order_events` INSERT leaves the
+   * order advanced with no history row.
+   */
+  async transaction<T>(fn: (db: PostgresDatabase) => Promise<T>): Promise<T> {
+    const client = await this.pool.connect();
+    const scoped = new PostgresDatabase(client as unknown as Pool);
+    try {
+      await client.query("BEGIN");
+      const result = await fn(scoped);
+      await client.query("COMMIT");
+      return result;
+    } catch (err) {
+      try {
+        await client.query("ROLLBACK");
+      } catch {
+        // The connection is already broken; the pool will discard it. Surface
+        // the original failure rather than the rollback failure.
+      }
+      throw err;
+    } finally {
+      client.release();
+    }
+  }
 }
 
 /**
  * PostgreSQL statement wrapper that provides a SQLite-like interface.
+ *
+ * Accepts either a `Pool` (statements run on whichever connection the pool
+ * hands out) or a checked-out `PoolClient` (statements join that client's
+ * current transaction).  Only `.query()` is used, which both satisfy.
  */
 export class PostgresStatement {
-  constructor(private pool: Pool, private sql: string) {}
+  constructor(
+    private executor: Pick<Pool, "query">,
+    private sql: string
+  ) {}
 
+  /**
+   * @deprecated  (TD-040 / issue #479)
+   *
+   * This method is the fragile hand-rolled SQLite→PostgreSQL translation that
+   * issue #479 was created to eliminate.  All NEW queries must be written
+   * using the Kysely query builder (`createKyselyDb()`) which handles dialect
+   * differences automatically and type-safely.
+   *
+   * This method will be removed once all raw-SQL queries in orders-repo.ts,
+   * reconciler.ts, order-export.ts, and audit-repo.ts have been migrated to
+   * Kysely.  Do NOT add new raw-SQL that relies on this translation.
+   */
   private convertSqliteToPostgres(sql: string, params: any[]): { sql: string; params: any[] } {
     // Convert strftime expressions first.
     let converted = sql.replace(
@@ -180,19 +236,19 @@ export class PostgresStatement {
 
   async runAsync(...params: any[]): Promise<{ changes: number; lastInsertRowid: number }> {
     const { sql, params: convertedParams } = this.convertSqliteToPostgres(this.sql, params);
-    const result = await this.pool.query(sql, convertedParams);
+    const result = await this.executor.query(sql, convertedParams);
     return { changes: result.rowCount ?? 0, lastInsertRowid: 0 };
   }
 
   async getAsync(...params: any[]): Promise<any> {
     const { sql, params: convertedParams } = this.convertSqliteToPostgres(this.sql, params);
-    const result = await this.pool.query(sql, convertedParams);
+    const result = await this.executor.query(sql, convertedParams);
     return result.rows[0] ?? null;
   }
 
   async allAsync(...params: any[]): Promise<any[]> {
     const { sql, params: convertedParams } = this.convertSqliteToPostgres(this.sql, params);
-    const result = await this.pool.query(sql, convertedParams);
+    const result = await this.executor.query(sql, convertedParams);
     return result.rows;
   }
 }
@@ -220,6 +276,11 @@ export class PostgresStatement {
  * migration against this constant and aborts if they differ.
  */
 export const CURRENT_SCHEMA_VERSION = "012_chain_cursor_source.sql";
+export const CURRENT_SCHEMA_VERSION = "016_retention_indexes.sql";
+
+// NOTE: When a new migration is added to the migrations/ directory it must
+// also be appended here (and to POSTGRES_MIGRATION_FILES) before the
+// validateMigrationRegistry guard will allow the database to open.
 
 /**
  * Canonical SQLite migration sequence, in application order.
@@ -244,7 +305,19 @@ export const SQLITE_MIGRATIONS = [
   "010_soroban_checkpoints.sql",
   "011_order_ledger_cursors.sql",
   "012_chain_cursor_source.sql",
+  "012_order_cancellation.sql",
+  "013_backlog_indexes.sql",
+  "013_replay_safety.sql",
+  "014_event_provenance.sql",
+  "015_order_id_constraints.sql",
+  "016_retention_indexes.sql",
 ] as const;
+
+// Keep logical history names stable while selecting dialect-correct SQL.
+export const SQLITE_MIGRATION_OVERRIDES: Readonly<Record<string, string>> = {
+  "001_initial.sql": "001_initial_sqlite.sql",
+  "003_secret_encryption.sql": "003_secret_encryption_sqlite.sql",
+};
 
 /**
  * Canonical Postgres migration sequence, in application order.
@@ -268,6 +341,12 @@ export const POSTGRES_MIGRATION_FILES = [
   "010_soroban_checkpoints_postgres.sql",
   "011_order_ledger_cursors_postgres.sql",
   "012_chain_cursor_source_postgres.sql",
+  "012_order_cancellation_postgres.sql",
+  "013_backlog_indexes_postgres.sql",
+  "013_replay_safety_postgres.sql",
+  "014_event_provenance_postgres.sql",
+  "015_order_id_constraints_postgres.sql",
+  "016_retention_indexes_postgres.sql",
 ] as const;
 
 // ── Public helpers ────────────────────────────────────────────────────────────
@@ -462,6 +541,11 @@ export async function validateSchemaVersion(db: Database): Promise<void> {
  *         which the caller may safely retry with backoff.
  */
 export async function openDatabase(url: string): Promise<Database> {
+  // Fail fast on registry/code drift BEFORE touching the database: if the
+  // migration registry or its files are inconsistent, no connection will fix
+  // it and it must be caught before deployment, not after.
+  validateMigrationRegistry();
+
   const db =
     url.startsWith("postgres://") || url.startsWith("postgresql://")
       ? await openPostgresDatabase(url)
@@ -484,6 +568,20 @@ function openSqliteDatabase(url: string): Database {
   // It already includes the DDL for all migrations in SQLITE_MIGRATIONS.
   const schema = readFileSync(resolve(__dirname, "schema.sql"), "utf8");
   db.exec(schema);
+
+  // Verify that WAL mode was successfully activated.  PRAGMA journal_mode=WAL
+  // is a no-op on network filesystems (NFS, some Docker volume mounts) and
+  // returns the fallback mode instead.  We fail fast here so the operator
+  // sees a clear error rather than silent read/write lock contention (#747).
+  const walCheck = db.prepare("PRAGMA journal_mode").get() as { journal_mode: string } | undefined;
+  if (walCheck && walCheck.journal_mode !== "wal") {
+    throw new FatalStartupError(
+      `SQLite WAL mode could not be activated — journal_mode is "${walCheck.journal_mode}". ` +
+      `WAL mode is required for concurrent read/write access. ` +
+      `Ensure the database file is on a local filesystem that supports WAL (not NFS or some Docker volume types). ` +
+      `See coordinator/docs/database-durability.md for details.`
+    );
+  }
 
   // Apply incremental column additions for pre-existing databases.
   // schema.sql only creates tables IF NOT EXISTS, so new columns must be
@@ -581,11 +679,33 @@ async function openPostgresDatabase(url: string): Promise<PostgresDatabase> {
       "INSERT INTO schema_migrations (migration, applied_at, duration_ms) VALUES ($1, $2, $3) ON CONFLICT DO NOTHING",
       [file, utcNowSeconds(), durationMs]
     );
+    await applyPostgresMigration(pool, file, sql);
   }
 
   return new PostgresDatabase(pool);
 }
 
+/** Apply DDL and its registry entry atomically on one checked-out connection. */
+export async function applyPostgresMigration(pool: Pool, file: string, sql: string): Promise<void> {
+  const client = await pool.connect();
+  const startedAt = Date.now();
+  try {
+    await client.query("BEGIN");
+    try {
+      await client.query(sql);
+      await client.query(
+        "INSERT INTO schema_migrations (migration, applied_at, duration_ms) VALUES ($1, $2, $3)",
+        [file, Math.floor(Date.now() / 1000), Date.now() - startedAt]
+      );
+      await client.query("COMMIT");
+    } catch (err) {
+      await client.query("ROLLBACK");
+      throw new Error(`Migration ${file} failed`, { cause: err });
+    }
+  } finally {
+    client.release();
+  }
+}
 // ── Migration file loader ─────────────────────────────────────────────────────
 
 /**
@@ -615,4 +735,235 @@ function loadMigrationFile(migrationsDir: string, file: string): string {
         `Ensure the file exists under coordinator/migrations/.`
     );
   }
+}
+
+// ── Migration registry drift validation ───────────────────────────────────────
+//
+// `validateSchemaVersion` (above) checks the *database's recorded history*
+// against the expected list.  That catches a deployment whose DB is ahead of /
+// behind the binary, but it cannot catch a registry that has silently drifted
+// from the migration files on disk — e.g. a new `013_*.sql` added to
+// coordinator/migrations/ without being added to SQLITE_MIGRATIONS /
+// POSTGRES_MIGRATION_FILES / CURRENT_SCHEMA_VERSION (or the reverse).  Such a
+// drift would produce an incompatible schema on a fresh install while every
+// existing database still validates green.
+//
+// `validateMigrationRegistry` closes that gap by running BEFORE any per-DB
+// check: it validates that the registry itself is internally consistent and
+// matches the files on disk.  It is pure/static — no DB connection required —
+// so drift is caught before it ever reaches production.
+
+/**
+ * Parse the canonical numeric prefix out of a migration file name.
+ * Returns `NaN` for names that do not start with `^\d+_`.
+ */
+export function migrationNumber(name: string): number {
+  const m = /^(\d+)_/.exec(name);
+  return m ? Number(m[1]) : Number.NaN;
+}
+
+/** True when `name` is a plausible migration file name (`^\d+_.*\.sql$`). */
+export function isMigrationFileName(name: string): boolean {
+  return /^\d+_.*\.sql$/.test(name);
+}
+
+/**
+ * Validate that a migration-name list has *non-decreasing* numeric prefixes and
+ * every entry is well-formed.
+ *
+ * Duplicate numbers are permitted ONLY when they are consecutive in the list —
+ * the repository already uses this convention for "patch" migrations that share
+ * a base number (e.g. `005_cursor_pagination.sql` then `005_schema_migrations.sql`).
+ * A number that reappears after a number it precedes (i.e. the sequence ever
+ * decreases, such as `005, 006, 005`) is a misordered registry and rejected.
+ *
+ * @throws MigrationValidationError with code REGISTRY_DRIFT.
+ */
+export function validateMigrationSequence(
+  files: readonly string[],
+  listName: string
+): void {
+  let previous = -1;
+  for (const file of files) {
+    if (!isMigrationFileName(file)) {
+      throw new MigrationValidationError(
+        `Schema validation failed: ${listName} entry '${file}' is not a valid ` +
+          `migration file name (expected ^\\d+_.*\\.sql$).`,
+        "REGISTRY_DRIFT",
+        { expected: [...files] }
+      );
+    }
+    const n = migrationNumber(file);
+    if (n < previous) {
+      throw new MigrationValidationError(
+        `Schema validation failed: ${listName} migrations are not in numeric-prefix ` +
+          `order — '${file}' number ${n} follows a higher number (${previous}). ` +
+          `Found: [${files.join(" → ")}].`,
+        "REGISTRY_DRIFT",
+        { expected: [...files] }
+      );
+    }
+    previous = n;
+  }
+
+  // Sanity backstop: the same file listed twice is always a registry bug.
+  const seen = new Set<string>();
+  for (const file of files) {
+    if (seen.has(file)) {
+      throw new MigrationValidationError(
+        `Schema validation failed: ${listName} lists '${file}' more than once.`,
+        "REGISTRY_DRIFT",
+        { expected: [...files] }
+      );
+    }
+    seen.add(file);
+  }
+}
+
+/**
+ * Absolute path to the coordinator's `migrations/` directory.
+ */
+export function getMigrationsDir(): string {
+  return resolve(__dirname, "..", "..", "migrations");
+}
+
+/**
+ * A structured report of the registry-vs-disk conformance checks.
+ * Drift surfaces as named fields so both operator scripts and tests can
+ * consume it deterministically.
+ */
+export interface MigrationDriftReport {
+  sqliteSequenceValid: boolean;
+  postgresSequenceValid: boolean;
+  versionAligned: boolean;
+  registeredFilesMissingOnDisk: string[];
+  unregisteredFilesOnDisk: string[];
+  currentSchemaVersion: string;
+  sqliteLatest: string;
+  postgresLatest: string;
+}
+
+/**
+ * Validate the in-code migration registry against itself and against the
+ * migration files on disk.  This is the "drift" guard for issue #48:
+ * a misordered migration, or a schema change that was not wired through the
+ * registry, is caught before deployment rather than at runtime on an existing
+ * database.
+ *
+ * Checks performed:
+ *   1. SQLite and Postgres sequences are well-formed + strictly ordered.
+ *   2. `CURRENT_SCHEMA_VERSION` matches the latest entry of BOTH lists.
+ *   3. Every registered migration file exists on disk (Postgres entries fall
+ *      back to their generic `*_postgres.sql → *.sql` counterpart, matching
+ *      `loadMigrationFile`).
+ *   4. Every numbered `*.sql` file present on disk is registered in at least
+ *      one of the two lists (catches "forgot to register").
+ *
+ * @throws MigrationValidationError with code REGISTRY_DRIFT (wrapped in
+ *         FatalStartupError) when the registry is inconsistent.
+ * @returns The conformance report on success.
+ */
+export function validateMigrationRegistry(
+  migrationsDir: string = getMigrationsDir()
+): MigrationDriftReport {
+  const errors: string[] = [];
+  const detail: { expected?: readonly string[] } = {};
+
+  // 1. Sequence validity.
+  try {
+    validateMigrationSequence([...SQLITE_MIGRATIONS], "SQLITE_MIGRATIONS");
+  } catch (err) {
+    errors.push(err instanceof Error ? err.message : String(err));
+  }
+  try {
+    validateMigrationSequence([...POSTGRES_MIGRATION_FILES], "POSTGRES_MIGRATION_FILES");
+  } catch (err) {
+    errors.push(err instanceof Error ? err.message : String(err));
+  }
+
+  const sqliteLatest = [...SQLITE_MIGRATIONS].at(-1) ?? "";
+  const postgresLatest = [...POSTGRES_MIGRATION_FILES].at(-1) ?? "";
+  // Postgres lists use the `*_postgres.sql` name for their final variant; a
+  // version is "aligned" when it names the same logical migration, so compare
+  // against the _postgres-stripped canonical form.
+  const postgresLatestCanonical = postgresLatest.replace("_postgres.sql", ".sql");
+  const versionAligned =
+    CURRENT_SCHEMA_VERSION === sqliteLatest &&
+    CURRENT_SCHEMA_VERSION === postgresLatestCanonical;
+  if (!versionAligned) {
+    errors.push(
+      `CURRENT_SCHEMA_VERSION ('${CURRENT_SCHEMA_VERSION}') does not match the ` +
+        `latest registered migration (sqlite: '${sqliteLatest}', postgres: '${postgresLatest}').`
+    );
+  }
+  detail.expected = [...SQLITE_MIGRATIONS];
+
+  // 3. Every registered name is loadable from disk (with the Postgres fallback).
+  const registeredMissing: string[] = [];
+  for (const file of Object.values(SQLITE_MIGRATION_OVERRIDES)) {
+    if (!fileExists(resolve(migrationsDir, file))) registeredMissing.push(file);
+  }
+  for (const file of [...SQLITE_MIGRATIONS, ...POSTGRES_MIGRATION_FILES]) {
+    const genericName = file.replace("_postgres.sql", ".sql");
+    const primaryExists = fileExists(resolve(migrationsDir, file));
+    const fallbackExists =
+      genericName !== file && fileExists(resolve(migrationsDir, genericName));
+    if (!primaryExists && !fallbackExists) registeredMissing.push(file);
+  }
+  if (registeredMissing.length > 0) {
+    errors.push(
+      `Registered migration files missing on disk: [${registeredMissing.join(", ")}].`
+    );
+  }
+
+  // 4. Every numbered .sql file on disk is registered in at least one list.
+  const registered = new Set<string>([
+    ...SQLITE_MIGRATIONS, ...POSTGRES_MIGRATION_FILES,
+    ...Object.values(SQLITE_MIGRATION_OVERRIDES),
+  ]);
+  const unregistered = listMigrationFiles(migrationsDir).filter((f) => !registered.has(f));
+  if (unregistered.length > 0) {
+    errors.push(
+      `Migration file(s) on disk not present in SQLITE_MIGRATIONS / ` +
+        `POSTGRES_MIGRATION_FILES: [${unregistered.join(", ")}]. ` +
+        `Register them and bump CURRENT_SCHEMA_VERSION before deploying.`
+    );
+  }
+
+  if (errors.length > 0) {
+    const inner = new MigrationValidationError(
+      `Schema validation failed: ${errors.join(" ")}`,
+      "REGISTRY_DRIFT",
+      detail
+    );
+    throw new FatalStartupError(inner.message, inner);
+  }
+
+  return {
+    sqliteSequenceValid: true,
+    postgresSequenceValid: true,
+    versionAligned,
+    registeredFilesMissingOnDisk: registeredMissing,
+    unregisteredFilesOnDisk: unregistered,
+    currentSchemaVersion: CURRENT_SCHEMA_VERSION,
+    sqliteLatest,
+    postgresLatest,
+  };
+}
+
+/** True when `path` exists on disk and is a regular file / symlink. */
+function fileExists(path: string): boolean {
+  try {
+    readFileSync(path);
+    return true;
+  } catch {
+    return false;
+  }
+}
+
+/** List `*.sql` migration files under `dir`, sorted by name. */
+export function listMigrationFiles(dir: string): string[] {
+  return readdirSync(dir)
+    .filter((f) => isMigrationFileName(f))
+    .sort();
 }

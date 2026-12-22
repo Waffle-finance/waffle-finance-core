@@ -6,6 +6,7 @@ import {
   type OrderSubmissionCode,
   type OrderSubmissionFailure,
 } from '../lib/orderSubmissionFallback';
+import { isUnsupportedAssetError } from '../lib/assetResolution';
 
 export type BridgeErrorCategory =
   | 'quote_failure'
@@ -60,18 +61,38 @@ function classifyReconciliationError(err: unknown): BridgeError {
   };
 }
 
+function classifyUnsupportedAssetError(err: unknown): BridgeError {
+  const message = err instanceof Error ? err.message : 'Unsupported asset';
+  return {
+    category: 'submission_failure',
+    code: 'unsupported_asset',
+    message: `This asset or route is not supported: ${message}. Select a supported asset before retrying.`,
+    retryable: false,
+    recoverableActions: ['select_supported_asset'],
+    cause: err,
+  };
+}
+
 export function classifyBridgeError(context: 'quote' | 'submission' | 'network' | 'reconciliation', err: unknown): BridgeError {
+  if (isUnsupportedAssetError(err)) return classifyUnsupportedAssetError(err);
   if (context === 'quote') return classifyQuoteError(err);
   if (context === 'network') return classifyNetworkError(err);
   if (context === 'reconciliation') return classifyReconciliationError(err);
   if (context === 'submission') {
     const failure = classifyProviderError(err);
+    // Ambiguous submission outcomes must never be marked retry-safe without a
+    // status lookup, regardless of what the provider classifier reports.
+    const requiresStatusLookup = failure.code === 'tx_unconfirmed' || failure.code === 'receipt_timeout';
+    const retryable = requiresStatusLookup ? false : failure.retryable;
+    const recoverableActions = requiresStatusLookup
+      ? Array.from(new Set([...failure.recoverableActions, 'check_transaction_status']))
+      : failure.recoverableActions;
     return {
       category: 'submission_failure',
       code: failure.code,
       message: failure.message,
-      retryable: failure.retryable,
-      recoverableActions: failure.recoverableActions,
+      retryable,
+      recoverableActions,
       httpStatus: failure.httpStatus,
       cause: failure.cause,
     };

@@ -7,15 +7,20 @@
  *  - Incident responders investigating failures
  *  - Operators analyzing completion rates and failure modes
  *
- * Security: these routes should be gated behind authentication in production.
+ * Security: all export routes require an operator bearer token (401 if absent,
+ * 403 if invalid). API rate-limit keys do not grant operator permissions.
  * Exported data includes sensitive order details (addresses, amounts, etc.).
  */
 
-import { Router } from "express";
+import { Router, type ErrorRequestHandler } from "express";
 import { z } from "zod";
 import type { Logger } from "pino";
-import type { OrderExportService, OrderLifecycleExport } from "../../services/order-export.js";
-import { validationError, notFoundError } from "../errors.js";
+import { OrderExportService, UnsupportedExportFilterError, type OrderLifecycleExport } from "../../services/order-export.js";
+import { assertExportPayloadClean } from "../../services/export-allowlist.js";
+import { validationError, notFoundError, orderValidationError } from "../errors.js";
+import { setOrderId } from "../../request-context.js";
+import { loadOperatorKeys, requireRole } from "../middleware/auth.js";
+import { classifiedExpensiveRouteLimiter } from "../middleware/expensive-route-limits.js";
 
 /** Supported download formats for the user-facing export endpoint. */
 export type ExportFormat = "json" | "csv";
@@ -121,7 +126,7 @@ const exportOrderSchema = z.object({
 
 /** Validation schema for bulk export filter requests. */
 const exportFiltersSchema = z.object({
-  orderIds: z.array(z.string()).optional(),
+  orderIds: z.array(z.string().trim().min(1)).min(1).optional(),
   status: z.enum([
     "announced",
     "src_locked",
@@ -140,7 +145,13 @@ const exportFiltersSchema = z.object({
   updatedBefore: z.coerce.number().int().nonnegative().optional(),
   includeArchived: z.coerce.boolean().optional(),
   limit: z.coerce.number().int().positive().max(1000).optional(),
-});
+}).refine(
+  (data) => data.createdAfter === undefined || data.createdBefore === undefined || data.createdAfter <= data.createdBefore,
+  {
+    message: "createdAfter must not be later than createdBefore",
+    path: ["createdBefore"],
+  }
+);
 
 /**
  * Validation schema for the user-facing download endpoint.
@@ -156,18 +167,26 @@ const downloadQuerySchema = z.object({
   startDate: z
     .string()
     .optional()
-    .transform((v) => {
+    .transform((v, ctx) => {
       if (!v || v === "all") return undefined;
       const ts = Number.isFinite(Number(v)) ? Number(v) : Math.floor(new Date(v).getTime() / 1000);
-      return Number.isNaN(ts) ? undefined : ts;
+      if (!Number.isFinite(ts)) {
+        ctx.addIssue({ code: z.ZodIssueCode.custom, message: `Invalid startDate: "${v}" is not a valid date or unix timestamp` });
+        return z.NEVER;
+      }
+      return ts;
     }),
   endDate: z
     .string()
     .optional()
-    .transform((v) => {
+    .transform((v, ctx) => {
       if (!v || v === "all") return undefined;
       const ts = Number.isFinite(Number(v)) ? Number(v) : Math.floor(new Date(v).getTime() / 1000);
-      return Number.isNaN(ts) ? undefined : ts;
+      if (!Number.isFinite(ts)) {
+        ctx.addIssue({ code: z.ZodIssueCode.custom, message: `Invalid endDate: "${v}" is not a valid date or unix timestamp` });
+        return z.NEVER;
+      }
+      return ts;
     }),
   status: z
     .enum([
@@ -192,7 +211,13 @@ const downloadQuerySchema = z.object({
   limit: z.coerce.number().int().positive().max(1000).optional(),
   /** Optional address to scope the download to a specific wallet */
   address: z.string().optional(),
-});
+}).refine(
+  (data) => data.startDate === undefined || data.endDate === undefined || data.startDate <= data.endDate,
+  {
+    message: "startDate must not be later than endDate",
+    path: ["endDate"],
+  }
+);
 
 /**
  * Create the export router with the given export service.
@@ -203,6 +228,19 @@ const downloadQuerySchema = z.object({
  */
 export function exportRoutes(exportService: OrderExportService, log?: Logger): Router {
   const router = Router();
+
+  router.param("orderId", (_req, res, next, orderId) => {
+    if (typeof orderId === "string" && orderId) {
+      setOrderId(orderId);
+      res.locals["orderId"] = orderId;
+    }
+    next();
+  });
+  const authorize = requireRole("operator", { operatorKeys: loadOperatorKeys(), log });
+  router.use(["/export/orders", "/orders/export"], authorize);
+  // Export builds complete order lifecycles: separate anonymous/authenticated
+  // policies with an audited bypass for configured identities.
+  router.use(["/export/orders", "/orders/export"], classifiedExpensiveRouteLimiter("export", { log }));
 
   /**
    * GET /export/orders/:orderId
@@ -222,6 +260,10 @@ export function exportRoutes(exportService: OrderExportService, log?: Logger): R
         res.status(404).json(notFoundError(`Order ${orderId} not found`));
         return;
       }
+
+      // Allowlist check: reject the response before it leaves the process
+      // when any denied or unrecognised field is present in the export.
+      assertExportPayloadClean(lifecycle);
 
       log?.info({ orderId }, "Order lifecycle export generated");
       res.json(lifecycle);
@@ -249,6 +291,11 @@ export function exportRoutes(exportService: OrderExportService, log?: Logger): R
 
       const result = await exportService.exportOrders(filters);
 
+      // Allowlist check: scan every lifecycle in the bulk result.
+      for (const lifecycle of result.orders) {
+        assertExportPayloadClean(lifecycle);
+      }
+
       log?.info(
         { count: result.orders.length, filters },
         "Bulk order export generated"
@@ -257,6 +304,10 @@ export function exportRoutes(exportService: OrderExportService, log?: Logger): R
     } catch (err) {
       if (err instanceof z.ZodError) {
         res.status(400).json(validationError(err.errors));
+        return;
+      }
+      if (err instanceof UnsupportedExportFilterError) {
+        res.status(400).json(orderValidationError(err.message));
         return;
       }
       next(err);
@@ -299,6 +350,11 @@ export function exportRoutes(exportService: OrderExportService, log?: Logger): R
 
       const result = await exportService.exportOrders(filters);
 
+      // Allowlist check before the payload leaves the process.
+      for (const lifecycle of result.orders) {
+        assertExportPayloadClean(lifecycle);
+      }
+
       // Build a timestamped filename: orders-2026-08-16.csv / .json
       const dateTag = new Date().toISOString().slice(0, 10);
       const filename = `orders-${dateTag}.${format}`;
@@ -333,9 +389,18 @@ export function exportRoutes(exportService: OrderExportService, log?: Logger): R
         res.status(400).json(validationError(err.errors));
         return;
       }
+      if (err instanceof UnsupportedExportFilterError) {
+        res.status(400).json(orderValidationError(err.message));
+        return;
+      }
       next(err);
     }
   });
 
+  const exportErrorHandler: ErrorRequestHandler = (err, _req, res, _next) => {
+    log?.error({ err }, "Order export failed");
+    res.status(500).json({ error: "internal_error", message: "Order export failed" });
+  };
+  router.use(exportErrorHandler);
   return router;
 }

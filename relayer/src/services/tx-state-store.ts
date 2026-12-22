@@ -81,6 +81,7 @@ import {
   txStateReconciliationDurationSeconds,
 } from '../metrics.js';
 import { correlationLog } from '../correlation/correlation-context.js';
+import { getLogger } from '../logger.js';
 
 // ---------------------------------------------------------------------------
 // State machine
@@ -119,6 +120,47 @@ export function isTerminalState(state: TxState): boolean {
 
 export function isTransitionAllowed(from: TxState, to: TxState): boolean {
   return ALLOWED_TRANSITIONS.get(from)?.has(to) ?? false;
+}
+
+// ---------------------------------------------------------------------------
+// Solana outcome model (#1043)
+// ---------------------------------------------------------------------------
+
+/**
+ * Structured outcome for a Solana relay transaction.
+ *
+ *   pending   — broadcast (or awaiting broadcast) but not yet confirmed; the
+ *               signature is still tracked and may finalize later. A client
+ *               confirmation timeout must NEVER be reported as `failed`.
+ *   finalized — confirmed on-chain (success).
+ *   expired   — the transaction's blockhash is no longer valid
+ *               (current block height > lastValidBlockHeight) and it was
+ *               never confirmed; a new transaction may be built.
+ *   failed    — definitive on-chain failure (e.g. reverted / simulation
+ *               failure) or a permanent submission error.
+ */
+export type SolanaOutcome = 'pending' | 'finalized' | 'expired' | 'failed';
+
+/** Map a Solana outcome onto the generic lifecycle state machine. */
+export function solanaOutcomeToTxState(outcome: SolanaOutcome): TxState {
+  switch (outcome) {
+    case 'pending':   return 'submission_acked';
+    case 'finalized': return 'chain_mined';
+    case 'expired':   return 'terminal_failure';
+    case 'failed':    return 'terminal_failure';
+  }
+}
+
+/** Map a generic lifecycle state onto the closest Solana outcome. */
+export function txStateToSolanaOutcome(state: TxState): SolanaOutcome {
+  switch (state) {
+    case 'pending_submission':   return 'pending';
+    case 'submission_acked':     return 'pending';
+    case 'chain_mined':          return 'finalized';
+    case 'coordinator_recorded': return 'finalized';
+    case 'complete':             return 'finalized';
+    case 'terminal_failure':     return 'failed';
+  }
 }
 
 // ---------------------------------------------------------------------------
@@ -173,6 +215,40 @@ export interface TxStateRecord {
 
   /** Number of reconciliation recovery attempts made for this record. */
   recoveryAttempts: number;
+
+  // ── Solana-specific tracking (#1043) ──────────────────────────────────────
+
+  /**
+   * Solana transaction signature (base58). Tracked across confirmation
+   * timeouts so retries can reuse the known signature instead of blindly
+   * broadcasting a second settlement transaction.
+   */
+  solanaSignature?: string;
+
+  /**
+   * Recent blockhash the Solana transaction was built against. Required to
+   * determine whether the transaction can still land on-chain.
+   */
+  solanaBlockhash?: string;
+
+  /**
+   * Last block height at which `solanaBlockhash` remains valid. Once the
+   * chain's block height exceeds this value the transaction can never
+   * confirm and is considered `expired`.
+   */
+  solanaLastValidBlockHeight?: number;
+
+  /**
+   * Structured Solana outcome. Distinguishes a timed-out-but-still-pending
+   * transaction from a definitive failure.
+   */
+  solanaOutcome?: SolanaOutcome;
+
+  /** Unix timestamp (ms) when the last confirmation poll timed out. */
+  lastConfirmationTimeoutAt?: number;
+
+  /** Number of confirmation timeouts observed for this record. */
+  confirmationTimeouts?: number;
 }
 
 /** Slim on-disk format (same fields, just makes intent explicit). */
@@ -283,6 +359,175 @@ export class TxStateStore {
    */
   ackSubmission(orderId: string, txHash: string): TxStateRecord {
     return this._transition(orderId, 'submission_acked', { txHash }, 'tx broadcast');
+  }
+
+  /**
+   * Record a Solana broadcast: stores the signature plus the blockhash and
+   * lastValidBlockHeight the transaction was built against, and marks the
+   * outcome as `pending`. Idempotent for the same signature so a retry that
+   * reuses the known signature does not create a second record.
+   */
+  ackSolanaSubmission(
+    orderId: string,
+    opts: {
+      signature: string;
+      blockhash?: string;
+      lastValidBlockHeight?: number;
+    },
+  ): TxStateRecord {
+    const record = this._getOrThrow(orderId);
+
+    // Reusing the known signature is safe and must not create duplicate work.
+    if (
+      record.state === 'submission_acked' &&
+      record.solanaSignature === opts.signature
+    ) {
+      if (opts.blockhash !== undefined) record.solanaBlockhash = opts.blockhash;
+      if (opts.lastValidBlockHeight !== undefined) {
+        record.solanaLastValidBlockHeight = opts.lastValidBlockHeight;
+      }
+      record.solanaOutcome = 'pending';
+      record.updatedAt = Date.now();
+      this._persist(record);
+      return record;
+    }
+
+    const updated = this._transition(
+      orderId,
+      'submission_acked',
+      {
+        txHash: opts.signature,
+        solanaSignature: opts.signature,
+        solanaBlockhash: opts.blockhash,
+        solanaLastValidBlockHeight: opts.lastValidBlockHeight,
+        solanaOutcome: 'pending',
+      },
+      `solana broadcast signature=${opts.signature}`,
+    );
+    return updated;
+  }
+
+  /**
+   * Record a Solana confirmation timeout. The transaction stays `pending`
+   * with its signature intact — a timeout is never a definitive failure.
+   */
+  recordSolanaConfirmationTimeout(orderId: string): TxStateRecord {
+    const record = this._getOrThrow(orderId);
+    if (isTerminalState(record.state)) return record;
+
+    record.lastConfirmationTimeoutAt = Date.now();
+    record.confirmationTimeouts = (record.confirmationTimeouts ?? 0) + 1;
+    record.solanaOutcome = 'pending';
+    record.updatedAt = record.lastConfirmationTimeoutAt;
+    this._persist(record);
+    this._log('warn', '[tx-state] solana confirmation timeout — keeping signature pending', record, {
+      solanaSignature: record.solanaSignature,
+      confirmationTimeouts: record.confirmationTimeouts,
+    });
+    return record;
+  }
+
+  /**
+   * Mark a Solana transaction as `expired` once its blockhash is no longer
+   * valid. Only legal from a non-terminal state; a new transaction may then
+   * be built.
+   */
+  markSolanaExpired(orderId: string, reason?: string): TxStateRecord {
+    const record = this._getOrThrow(orderId);
+    if (record.state === 'terminal_failure' && record.solanaOutcome === 'expired') {
+      return record;
+    }
+    const updated = this._transition(
+      orderId,
+      'terminal_failure',
+      {
+        solanaOutcome: 'expired',
+        failureReason: reason ?? 'solana blockhash expired (lastValidBlockHeight passed)',
+      },
+      reason ?? 'solana blockhash expired',
+    );
+    return updated;
+  }
+
+  /**
+   * Mark a Solana transaction as definitively `failed` (e.g. reverted or
+   * permanent submission error). Distinct from `expired`.
+   */
+  markSolanaFailed(orderId: string, reason: string): TxStateRecord {
+    const record = this._getOrThrow(orderId);
+    if (record.state === 'terminal_failure' && record.solanaOutcome === 'failed') {
+      return record;
+    }
+    return this._transition(
+      orderId,
+      'terminal_failure',
+      { solanaOutcome: 'failed', failureReason: reason },
+      reason,
+    );
+  }
+
+  /**
+   * Record a Solana finalization (confirmed on-chain). Idempotent: a delayed
+   * finalization for an already-finalized record returns `accepted: false`
+   * and never produces a second settlement record.
+   */
+  recordSolanaFinalized(
+    orderId: string,
+    opts: {
+      signature: string;
+      blockNumber?: number;
+      confirmations?: number;
+    },
+  ): { record: TxStateRecord; accepted: boolean } {
+    const record = this._getOrThrow(orderId);
+
+    if (
+      record.solanaOutcome === 'finalized' ||
+      record.state === 'chain_mined' ||
+      record.state === 'coordinator_recorded' ||
+      record.state === 'complete'
+    ) {
+      if (record.solanaSignature === opts.signature || record.txHash === opts.signature) {
+        txStateDuplicateReceiptsTotal.inc();
+        this._log('warn', 'duplicate solana finalization ignored', record, {
+          signature: opts.signature,
+        });
+        return { record, accepted: false };
+      }
+      throw new TxStateError(
+        `[tx-state] Cannot record solana finalization for orderId=${orderId} in state=${record.state}`,
+        'INVALID_TRANSITION',
+      );
+    }
+
+    if (!isTransitionAllowed(record.state, 'chain_mined')) {
+      throw new TxStateError(
+        `[tx-state] Cannot record solana finalization for orderId=${orderId} in state=${record.state}`,
+        'INVALID_TRANSITION',
+      );
+    }
+
+    const updated = this._transition(
+      orderId,
+      'chain_mined',
+      {
+        txHash: opts.signature,
+        solanaSignature: opts.signature,
+        solanaOutcome: 'finalized',
+        minedBlock: opts.blockNumber,
+        minedAt: Date.now(),
+        confirmations: opts.confirmations ?? 0,
+      },
+      `solana finalized signature=${opts.signature}`,
+    );
+    return { record: updated, accepted: true };
+  }
+
+  /** Structured Solana outcome for a record (derived if not yet set). */
+  solanaOutcomeOf(orderId: string): SolanaOutcome | undefined {
+    const record = this.records.get(orderId);
+    if (!record) return undefined;
+    return record.solanaOutcome ?? txStateToSolanaOutcome(record.state);
   }
 
   /**
@@ -483,14 +728,45 @@ export class TxStateStore {
       }
 
       case 'submission_acked': {
-        if (!record.txHash || !provider) return 'skipped';
-        const receipt = await provider.getTransactionReceipt(record.txHash);
-        if (!receipt) return 'skipped'; // not yet mined
+        const txHash = record.txHash ?? record.solanaSignature;
+        if (!txHash || !provider) return 'skipped';
+        const receipt = await provider.getTransactionReceipt(txHash);
+        if (!receipt) {
+          // Not yet mined. For Solana transactions, check whether the
+          // blockhash is still valid. A missing receipt is NOT a failure:
+          // the signature stays tracked and the outcome remains `pending`
+          // until the blockhash explicitly expires.
+          if (record.solanaSignature) {
+            const expired = await this._isSolanaBlockhashExpired(record, provider);
+            if (expired) {
+              this.markSolanaExpired(record.orderId);
+              txStateRecoveredTotal.inc({ recovered_to_state: 'terminal_failure' });
+              return 'failed';
+            }
+            record.solanaOutcome = 'pending';
+            this._persist(record);
+          }
+          return 'skipped'; // still pending — reuse known signature on retry
+        }
 
         if (receipt.status === 0) {
-          this.markFailed(record.orderId, `tx reverted on-chain: ${record.txHash}`);
+          if (record.solanaSignature) {
+            this.markSolanaFailed(record.orderId, `solana tx failed on-chain: ${txHash}`);
+          } else {
+            this.markFailed(record.orderId, `tx reverted on-chain: ${txHash}`);
+          }
           txStateRecoveredTotal.inc({ recovered_to_state: 'terminal_failure' });
           return 'failed';
+        }
+
+        if (record.solanaSignature) {
+          const { record: updated, accepted } = this.recordSolanaFinalized(record.orderId, {
+            signature: record.solanaSignature,
+            blockNumber: receipt.blockNumber,
+            confirmations: receipt.confirmations,
+          });
+          if (accepted) txStateRecoveredTotal.inc({ recovered_to_state: updated.state });
+          return accepted ? 'advanced' : 'skipped';
         }
 
         const { record: updated } = this.recordReceipt(record.orderId, receipt);
@@ -547,12 +823,45 @@ export class TxStateStore {
     if (patch.confirmations !== undefined) record.confirmations = patch.confirmations;
     if (patch.coordinatorRef !== undefined) record.coordinatorRef = patch.coordinatorRef;
     if (patch.failureReason !== undefined) record.failureReason = patch.failureReason;
+    if (patch.solanaSignature !== undefined) record.solanaSignature = patch.solanaSignature;
+    if (patch.solanaBlockhash !== undefined) record.solanaBlockhash = patch.solanaBlockhash;
+    if (patch.solanaLastValidBlockHeight !== undefined) {
+      record.solanaLastValidBlockHeight = patch.solanaLastValidBlockHeight;
+    }
+    if (patch.solanaOutcome !== undefined) record.solanaOutcome = patch.solanaOutcome;
+    if (patch.lastConfirmationTimeoutAt !== undefined) {
+      record.lastConfirmationTimeoutAt = patch.lastConfirmationTimeoutAt;
+    }
+    if (patch.confirmationTimeouts !== undefined) {
+      record.confirmationTimeouts = patch.confirmationTimeouts;
+    }
 
     txStateTransitionsTotal.inc({ from_state: from, to_state: to });
     this._persist(record);
     this._log('info', `[tx-state] ${from} → ${to}`, record, { note });
 
     return record;
+  }
+
+  /**
+   * Returns true only when the Solana blockhash is definitively no longer
+   * usable (current block height > lastValidBlockHeight). If the provider
+   * cannot report a height, or the height is still within range, returns
+   * false so the transaction stays `pending`.
+   */
+  private async _isSolanaBlockhashExpired(
+    record: TxStateRecord,
+    provider: ChainProvider,
+  ): Promise<boolean> {
+    if (record.solanaLastValidBlockHeight === undefined) return false;
+    let currentHeight: number;
+    try {
+      currentHeight = await provider.getBlockNumber();
+    } catch {
+      return false;
+    }
+    if (!Number.isFinite(currentHeight)) return false;
+    return currentHeight > record.solanaLastValidBlockHeight;
   }
 
   private _getOrThrow(orderId: string): TxStateRecord {
@@ -572,24 +881,17 @@ export class TxStateStore {
     record: TxStateRecord | undefined,
     extra?: Record<string, unknown>,
   ): void {
-    const entry: Record<string, unknown> = {
-      level,
-      msg,
-      ts: new Date().toISOString(),
-      ...extra,
-    };
+    const fields: Record<string, unknown> = { ...extra };
     if (record) {
-      entry.orderId = record.orderId;
-      entry.correlationId = record.correlationId;
-      entry.state = record.state;
-      entry.route = record.route;
+      fields.orderId = record.orderId;
+      fields.correlationId = record.correlationId;
+      fields.state = record.state;
+      fields.route = record.route;
     }
-    const line = JSON.stringify(entry) + '\n';
-    if (level === 'error') process.stderr.write(line);
-    else process.stdout.write(line);
+    getLogger()[level](fields, msg);
 
     // Also stamp correlation context if we're inside one
-    correlationLog(level, msg, entry);
+    correlationLog(level, msg, fields);
   }
 
   // ── Persistence ───────────────────────────────────────────────────────────
@@ -614,14 +916,7 @@ export class TxStateStore {
       writeFileSync(tmp, JSON.stringify(payload), 'utf-8');
       renameSync(tmp, fpath);
     } catch (err) {
-      process.stderr.write(
-        JSON.stringify({
-          level: 'warn',
-          msg: '[tx-state] failed to persist record',
-          orderId: record.orderId,
-          error: err instanceof Error ? err.message : String(err),
-        }) + '\n',
-      );
+      getLogger().warn({ orderId: record.orderId, err: err instanceof Error ? err.message : String(err) }, '[tx-state] failed to persist record');
     }
   }
 
@@ -669,6 +964,11 @@ export class TxStateStore {
 
           // eslint-disable-next-line @typescript-eslint/no-unused-vars
           const { savedAt: _savedAt, ...record } = persisted;
+          // Backfill the structured Solana outcome for records persisted
+          // before #1043 so reconciliation can reason about them.
+          if (record.solanaOutcome === undefined) {
+            record.solanaOutcome = txStateToSolanaOutcome(record.state as TxState);
+          }
           this.records.set(record.orderId, record as TxStateRecord);
         }
       } catch { /* corrupted file — skip */ }

@@ -146,16 +146,62 @@ suite, applied to performance work specifically:
 
 ---
 
+## Full event replay benchmark (issue #1128)
+
+`coordinator/test/replay-benchmark.test.ts` adds the missing replay baseline.
+It generates events from a fixed seed (`mulberry32`, default `20261123`) at two
+documented scales — **small: 200 orders / 600 events** and **large: 2,000
+orders / 6,000 events** — and replays them through the real
+`OrdersRepository` on a fresh SQLite database. Optional Postgres runs use
+`COORDINATOR_DATABASE_URL`.
+
+```bash
+# All scales, SQLite (the documented reproducible command)
+pnpm --filter @wafflefinance/coordinator exec vitest run test/replay-benchmark.test.ts
+
+# One scale / a different fixed seed / Postgres
+REPLAY_BENCH_SCALE=small REPLAY_BENCH_SEED=20261123 \
+  pnpm --filter @wafflefinance/coordinator exec vitest run test/replay-benchmark.test.ts
+REPLAY_BENCH_DB=postgres COORDINATOR_DATABASE_URL=postgres://... \
+  pnpm --filter @wafflefinance/coordinator exec vitest run test/replay-benchmark.test.ts
+```
+
+Each run emits one `[replay-benchmark]` JSON line containing the seed, scale,
+event count, duration, events/second, database write count, cursor start/end,
+heap delta, database engine and machine metadata (Node version, OS, arch, CPU
+count, total memory). Save that line as the baseline when intentionally
+updating performance; a drop below **20 events/s** or a duration above
+**120 s (large) / 30 s (small)** fails the test. Write count and cursor
+movement are exact, so a partial or corrupted replay fails independently of
+timing. These are regression guards, not an SLA — see "Measured baseline"
+above.
+
 ## How to regenerate these numbers
 
 ```bash
 pnpm --filter @wafflefinance/sdk build   # required before any coordinator command
 pnpm --filter @wafflefinance/coordinator exec vitest run test/performance.test.ts
+pnpm --filter @wafflefinance/coordinator exec vitest run test/replay-benchmark.test.ts
 ```
 
+## Retention-aware indexes (#1266)
+
+Added in `coordinator/migrations/016_retention_indexes.sql` (and `schema.sql`):
+
+| Index | Columns | Partial filter | Serves |
+| --- | --- | --- | --- |
+| `idx_orders_stale_cleanup` | `created_at` | `status = 'announced' AND archived_at IS NULL` | `findStaleAnnounced()` — archival candidate scan |
+| `idx_orders_archived` | `archived_at` | `archived_at IS NOT NULL` | Listing/reactivating archived orders |
+| `idx_orders_non_terminal_active` | `updated_at DESC` | `archived_at IS NULL AND status NOT IN (terminal)` | `findNonTerminalSample()` — cache verification sample |
+
+These are partial indexes, so they stay small as the active order table grows.
+A stale-cleanup run at 10k+ orders should remain index-backed (< 100ms per
+batch of 100) thanks to `idx_orders_stale_cleanup`.
+
 Once the target scenarios above are added, the same command (or a
-dedicated `pnpm --filter @wafflefinance/coordinator benchmark` script, if
-one is added) should regenerate the full table in this document. Update
+dedicated `benchmark` script added to `@wafflefinance/coordinator` — see
+`docs/TECHNICAL_DEBT.md` for the backlog item) should regenerate the full
+table in this document. Update
 this file in the same PR that changes anything on the order lifecycle's
 hot path — persistence schema, index definitions, or the reconciler's
 replay logic — so the baseline doesn't silently go stale.

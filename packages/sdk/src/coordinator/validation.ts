@@ -35,6 +35,7 @@ import {
   SUPPORTED_CHAINS,
   isLiveDirection,
 } from "../routes/index.js";
+import { resolveAssetStrict } from "../assets/resolution.js";
 import type { CoordinatorDirection, CoordinatorAnnounceRequest } from "./contract.js";
 import { CoordinatorValidationError } from "./errors.js";
 
@@ -55,6 +56,11 @@ const ZERO_ADDRESS = "0x0000000000000000000000000000000000000000";
  * Re-exported from the route registry (`routes/index.ts`), which is the single
  * source of truth for route identity. Kept as a named export here for the
  * consumers that already import it from `@wafflefinance/sdk`.
+ *
+ * @deprecated Compatibility export. Prefer importing `LIVE_DIRECTION_CHAINS`
+ * from `@wafflefinance/sdk/routes` directly — this symbol is kept here only
+ * for existing consumers and is not removed by this notice. See
+ * `packages/sdk/MIGRATION_NOTES.md`.
  */
 export const DIRECTION_CHAINS: Record<CoordinatorDirection, { src: Chain; dst: Chain }> =
   LIVE_DIRECTION_CHAINS;
@@ -62,6 +68,12 @@ export const DIRECTION_CHAINS: Record<CoordinatorDirection, { src: Chain; dst: C
 /**
  * All four directions the coordinator currently supports.
  * Re-exported from the route registry — see {@link DIRECTION_CHAINS}.
+ *
+ * @deprecated Compatibility export. Prefer `listRoutesForNetwork` /
+ * `isSupportedRoute` from `@wafflefinance/sdk/routes`, which account for
+ * token group and bridge mode rather than direction alone. This symbol is
+ * kept here only for existing consumers and is not removed by this notice.
+ * See `packages/sdk/MIGRATION_NOTES.md`.
  */
 export const SUPPORTED_DIRECTIONS: ReadonlyArray<CoordinatorDirection> = LIVE_ROUTE_DIRECTIONS;
 
@@ -211,16 +223,43 @@ export function validateAnnounceRequest(input: unknown): ValidationResult {
     if (err) issues.push({ field: "dstAddress", message: err });
   }
 
-  // srcAsset
+  // srcAsset — strict resolution: unsupported assets must never fall back to a
+  // native asset during order construction.
   const srcAsset = req["srcAsset"];
   if (typeof srcAsset !== "string" || srcAsset.length === 0) {
     issues.push({ field: "srcAsset", message: "srcAsset is required" });
+  } else if (typeof srcChain === "string" && validChains.includes(srcChain)) {
+    const resolved = resolveAssetStrict(srcChain as Chain, srcAsset);
+    if (!resolved.ok) {
+      issues.push({
+        field: "srcAsset",
+        message: `unsupported srcAsset "${srcAsset}" on chain ${srcChain}: ${resolved.error.message}`,
+      });
+    } else if (resolved.asset.chain !== srcChain) {
+      issues.push({
+        field: "srcAsset",
+        message: `srcAsset "${srcAsset}" resolves to chain ${resolved.asset.chain}, expected ${srcChain}`,
+      });
+    }
   }
 
-  // dstAsset
+  // dstAsset — strict resolution (see srcAsset above).
   const dstAsset = req["dstAsset"];
   if (typeof dstAsset !== "string" || dstAsset.length === 0) {
     issues.push({ field: "dstAsset", message: "dstAsset is required" });
+  } else if (typeof dstChain === "string" && validChains.includes(dstChain)) {
+    const resolved = resolveAssetStrict(dstChain as Chain, dstAsset);
+    if (!resolved.ok) {
+      issues.push({
+        field: "dstAsset",
+        message: `unsupported dstAsset "${dstAsset}" on chain ${dstChain}: ${resolved.error.message}`,
+      });
+    } else if (resolved.asset.chain !== dstChain) {
+      issues.push({
+        field: "dstAsset",
+        message: `dstAsset "${dstAsset}" resolves to chain ${resolved.asset.chain}, expected ${dstChain}`,
+      });
+    }
   }
 
   // srcAmount

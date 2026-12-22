@@ -26,6 +26,32 @@ between three surfaces that are edited independently:
    `.github/*.md`, and the package `README.md` files that describes operational
    or configuration behavior.
 
+## Audit updates since initial audit
+
+### 2026-09-24 — documentation hygiene pass
+
+The following items from the initial audit were closed or partially closed
+during this pass:
+
+- **Finding #2 (phantom workflow files):** All docs that referenced
+  `.github/workflows/release.yml`, `ci.yml`, and `contracts.yml` have been
+  updated with ARCHIVAL NOTICE blocks. `RELEASE_POLICY.md`, `.github/RELEASE_CHECKLIST.md`,
+  and `.github/RELEASE_QUICK_REFERENCE.md` now accurately describe the 4 real
+  workflows. See [docs/DOC_MAP.md](DOC_MAP.md) for the complete doc status map.
+
+- **TD-000 (Solana activation):** Marked ✅ RESOLVED in `docs/TECHNICAL_DEBT.md`
+  as of 2026-07-30. The Solana Anchor HTLC program is deployed on devnet;
+  simulation mode is retained as fallback only.
+
+- **TD-071 (mainnet frontend flows untested):** Closed by `.github/workflows/frontend.yml`,
+  which now runs a two-leg matrix — `testnet-only` and `mainnet-enabled` —
+  on every push and PR touching the frontend, SDK, or config packages. Both
+  legs must be green to merge.
+
+- **Check #3 (doc-to-file links resolve)** and **Check #6 (npm script references
+  in docs):** A `scripts/check-docs-drift.mjs` validator has been implemented
+  and wired into `pnpm validate:docs`. See [Status](#status) below.
+
 ## Known drift found during the initial audit (2026-07-26)
 
 Running the checks below by hand against the current `main` branch surfaced real,
@@ -136,11 +162,10 @@ The repo already has a `pnpm validate` entry point
 not wired into `pnpm validate`.
 
 The intended integration point for this gate is a new `validate:docs` script
-(`scripts/check-docs-drift.mjs`, not yet implemented — see [Status](#status))
-added alongside the others:
+(`scripts/check-docs-drift.mjs`) added alongside the others:
 
 ```jsonc
-// package.json (target shape once implemented)
+// package.json (current shape — validate:docs is now implemented)
 "scripts": {
   "validate:docs": "node scripts/check-docs-drift.mjs",
   "validate": "pnpm validate:manifests && pnpm validate:deps && pnpm validate:docs"
@@ -166,13 +191,160 @@ When you touch any of the following, update the paired surface in the same PR:
 | A health/readiness check (`/health`, `/healthz`, `/readyz`) in any service | `docs/HEALTH_DASHBOARD.md`, `docs/OPERATIONS.md` (Health Check Endpoints table) |
 | A `package.json` script name | Every `*.md` file that tells a contributor to run it (`grep -rn "pnpm <old-name>"` before renaming) |
 | A deployed contract address in `deployments.testnet.json` | `env.example` contract-address section and `docs/OPERATIONS.md` |
+| SDK source under `packages/sdk` (exports, types, chain adapters, dependency/build shape) | A release-note entry classified per the SDK taxonomy (`packages/sdk/RELEASE_NOTE_ENTRY_TEMPLATE.md`), folded into `releases/vX.Y.Z.md` §6 — enforced at release prep by `pnpm validate:sdk-release-notes` |
+| Adding or changing a chain-integration surface (contract, listener, adapter, route, wallet, deployment record) | The matching rows in `docs/NEW_CHAIN_CHECKLIST.md`, including its boundary register for intentionally unsupported components |
 | A CI workflow file under `.github/workflows/` | The docs that describe it (`.github/RELEASE_PROCESS.md`, `.github/RELEASE_QUICK_REFERENCE.md`) — and vice versa: don't describe a workflow you haven't committed |
 
 ## Status
 
-This document is the **specification** for the gate — the check inventory, the
-audit findings that motivate it, and the contributor contract. The automated
-script (`scripts/check-docs-drift.mjs`) and its `pnpm validate:docs` /
-CI wiring are **not yet implemented**; this pass was scoped to documentation
-only. Implementing checks 1–3 and 6 (pure static analysis, no live services)
-against the check table above is the natural next PR.
+### Checks 3 and 6 — implemented (2026-09-24)
+
+`scripts/check-docs-drift.mjs` now implements two of the eight checks from
+the alignment table above:
+
+- **Check 3 (doc-to-file links resolve):** Scans every `*.md` file in the
+  repo for relative markdown links (`[text](path)`) and verifies each target
+  exists on the filesystem. Fails if any link is broken.
+
+- **Check 6 (npm script references in docs):** Scans every `*.md` file for
+  `pnpm <script>`, `pnpm run <script>`, and `pnpm --filter <pkg> <script>`
+  invocations and verifies each referenced script actually exists in the
+  relevant `package.json`. Fails if a doc tells a contributor to run a script
+  that has been renamed or removed.
+
+The script runs via:
+
+```bash
+pnpm validate:docs
+```
+
+And is wired into `pnpm validate`:
+
+```jsonc
+// package.json (current shape)
+"validate": "pnpm validate:manifests && pnpm validate:deps && pnpm validate:docs && pnpm validate:versions && pnpm validate:debt && pnpm validate:examples"
+```
+
+### Technical debt register format check — implemented (2026-11-19)
+
+`scripts/check-debt-register.mjs` validates every `TD-NNN` entry in
+`docs/TECHNICAL_DEBT.md` against the required machine-readable schema.
+
+Format rules enforced:
+
+| Rule | Description |
+|---|---|
+| F1 | Heading must be `### TD-NNN · <title> <tag>` with a valid severity tag (🔴 🟡 🟢 ✅) |
+| F2 | Open entries must have a `Discovered:` field |
+| F3 | Open entries must have a `Location:` field containing a file path |
+| F4 | Open entries must have a `Next steps:` section with at least one numbered item |
+| F5 | Resolved entries must have a `Resolved:` field with an ISO-8601 date |
+| F6 | IDs must be unique |
+| F7 | IDs must follow the `TD-NNN` format |
+
+Non-blocking stale-review warnings:
+
+| Rule | Description |
+|---|---|
+| S1 | 🔴 HIGH items open more than 90 days without resolution |
+| S2 | 🟡 MED items open more than 180 days without resolution |
+| S3 | Resolved entries with no PR/commit reference tracing the implementation change |
+
+Warnings do not fail the check — they are surfaced at the monthly debt review
+(see `docs/TECHNICAL_DEBT_MAINTENANCE.md §M-02`).
+
+The script runs via:
+
+```bash
+pnpm validate:debt
+```
+
+### Dependency graph — implemented (2026-11-19)
+
+`scripts/dep-graph.mjs` generates a deterministic report of all direct
+workspace-to-workspace dependency edges from declared `dependencies`,
+`devDependencies`, and `peerDependencies` in every workspace `package.json`.
+It does not use file-name heuristics — only declared package names.
+
+Usage:
+
+```bash
+# Human-readable text report (stdout)
+pnpm dep-graph
+
+# JSON report
+pnpm dep-graph:json
+
+# Write JSON to file
+node scripts/dep-graph.mjs --format json --out dep-graph.json
+
+# Changed-package comparison: which workspace packages depend on the SDK?
+node scripts/dep-graph.mjs --changed @wafflefinance/sdk
+
+# Multiple changed packages at once
+node scripts/dep-graph.mjs --changed @wafflefinance/sdk,@wafflefinance/config
+```
+
+The changed-package mode is designed for release preparation: given the packages
+modified in this release, it identifies every other workspace package that depends
+on them directly — without relying on a manually maintained list.
+
+The report is intentionally not wired into `pnpm validate` because it is a
+reporting tool, not a failure gate.  It is intended to be run manually during
+release preparation (see `.github/RELEASE_CHECKLIST.md §1`).
+
+### SDK documentation examples type-check — implemented (2026-11-19)
+
+The SDK's `tsconfig.typecheck.json` includes `examples/**/*.ts` alongside
+`src/**/*.ts` and `test/**/*.ts`.  The `typecheck:examples` script in
+`packages/sdk/package.json` runs:
+
+```bash
+pnpm --filter @wafflefinance/sdk typecheck:examples
+# Or from the workspace root:
+pnpm validate:examples
+```
+
+This compiles every file under `packages/sdk/examples/` against the current
+SDK source.  A renamed or removed public symbol in a marked example fails the
+check before the change is published.
+
+The marker convention for distinguishing public API examples (compiled) from
+illustrative prose snippets (not compiled) is documented in
+[`docs/DOC_EXAMPLES.md`](DOC_EXAMPLES.md).
+
+`pnpm validate:examples` is included in the `pnpm validate` chain.
+
+### Checks 1, 2, 4, 5, 7, 8 — not yet automated
+
+The remaining checks (env var coverage/staleness, metric name sync,
+health endpoint sync, package version sync, deployment artifact sync) are
+not yet implemented as automated scripts. They remain in the backlog as the
+natural next PRs after the initial documentation pass. Checks 1 and 2
+(env var coverage) are the highest-priority next items given the 16 missing
+`env.example` entries documented in Finding #1 above.
+
+### CI wiring — Repository Validation workflow
+
+The **Repository Validation** workflow (`.github/workflows/validate.yml`) runs
+`pnpm validate` on every push and pull request, covering the manifest, dep,
+docs, health, and version validators described above — plus a dedicated
+`recovery-exercise` job that runs the deterministic local recovery exercise
+(`pnpm test:recovery`, documented in
+[`e2e/RECOVERY_EXERCISE.md`](../e2e/RECOVERY_EXERCISE.md)).
+
+Two gates documented here remain deliberately outside that workflow because
+they need built artifacts or a git release-tag context:
+`pnpm validate:release-artifacts` (requires `pnpm build`) and
+`pnpm validate:release-notes` / `pnpm validate:sdk-release-notes`
+(release-preparation context — the pending `releases/vX.Y.Z.md`). Run them
+manually during release preparation, exactly as `scripts/verify-release-locally.sh`
+is run.
+
+Every workflow (Repository Validation, Command Contract, Foundry Contracts,
+Frontend, Soroban Contracts, Dependency Review) ends with an informational
+`ci-summary` job that renders package-level results, links to failing logs,
+and states skipped-check reasons (`scripts/ci-summary.mjs`). The summary is
+generated only after all check results are known and preserves the original
+failing exit statuses — it cannot turn a failed required check into a
+successful workflow run.
