@@ -206,11 +206,13 @@ export class SecretService {
     const kekHash = keccak256Hex(buf);
 
     if (shaHash !== order.hashlock && kekHash !== order.hashlock) {
-      // NOTE: log the hashes (not secret) for debugging, but never include
-      // them in the thrown error message returned to the client.
+      // NOTE: log only the order id and the fact of the mismatch. Neither the
+      // submitted preimage, its derived hashes, nor the expected hashlock are
+      // logged or echoed to the client, so a denied request cannot be used to
+      // probe whether a guessed secret value is correct.
       this.log.warn(
-        { publicId, expected: order.hashlock, sha: shaHash, kek: kekHash },
-        "rejected preimage with mismatching hash"
+        { publicId },
+        "rejected preimage with mismatching hashlock"
       );
       throw new InvalidPreimageError("preimage does not match order hashlock");
     }
@@ -321,12 +323,14 @@ export class SecretService {
       }
     }
 
+    // Log the failure without the underlying error message: cipher/decrypt
+    // errors can embed fragments of the stored blob or key material.
     this.log.error(
-      { publicId, err: lastError },
+      { publicId, errName: (lastError as Error | undefined)?.name },
       "SecretService: failed to decrypt stored preimage"
     );
     throw new Error(
-      `failed to decrypt preimage for order ${publicId}: ${(lastError as Error).message}`
+      `failed to decrypt preimage for order ${publicId}`
     );
   }
 
@@ -350,7 +354,7 @@ export class SecretService {
       );
     } catch (err) {
       this.log.warn(
-        { publicId, err },
+        { publicId, errName: (err as Error | undefined)?.name },
         "SecretService: opportunistic key rotation re-encryption skipped"
       );
     }

@@ -20,7 +20,12 @@
 import { useCallback, useRef, useState } from 'react';
 import { Upload, ChevronDown, ChevronUp, AlertCircle, Trash2 } from 'lucide-react';
 import type { Transaction } from '../hooks/useTransactionHistoryCache';
-import { useOrderExportImport, type ImportRow, type RowValidationError } from '../hooks/useOrderExportImport';
+import {
+  useOrderExportImport,
+  MAX_IMPORT_FILE_BYTES,
+  type ImportRow,
+  type RowValidationError,
+} from '../hooks/useOrderExportImport';
 import { DropZone, ParsedPhase, SuccessPhase } from './OrderImportParts';
 
 // ─── Types ────────────────────────────────────────────────────────────────────
@@ -52,6 +57,7 @@ export default function OrderImport({ onMerge }: OrderImportProps) {
     confirmImport,
     isImporting,
     importError,
+    setImportError,
     importedStorageBytes,
     clearImported,
   } = useOrderExportImport();
@@ -70,8 +76,21 @@ export default function OrderImport({ onMerge }: OrderImportProps) {
   }, []);
 
   const handleFile = useCallback(async (file: File) => {
-    setFileName(file.name);
+    // Clear any previous preview so stale rows are never shown alongside a new error.
+    setPreview([]);
+    setValidationErrors([]);
+    setTotalRows(0);
     setPhase('idle');
+    // File names are user-controlled: render as plain text only, never as HTML.
+    setFileName(file.name);
+
+    // Reject oversized files before any read/parse work happens.
+    if (file.size > MAX_IMPORT_FILE_BYTES) {
+      const limitMb = (MAX_IMPORT_FILE_BYTES / (1024 * 1024)).toFixed(1);
+      setImportError(`File is too large. Maximum supported size is ${limitMb} MB.`);
+      return;
+    }
+
     try {
       const result = await parseImportFile(file);
       setPreview(result.preview);
@@ -79,9 +98,10 @@ export default function OrderImport({ onMerge }: OrderImportProps) {
       setTotalRows(result.totalRows);
       setPhase('parsed');
     } catch {
-      // importError from hook is already set; UI renders it from hook state
+      // importError from hook is already set; UI renders it from hook state.
+      // Never log the file contents or the raw error payload.
     }
-  }, [parseImportFile]);
+  }, [parseImportFile, setImportError]);
 
   const handleFileInput = useCallback((e: React.ChangeEvent<HTMLInputElement>) => {
     const file = e.target.files?.[0];
@@ -153,7 +173,7 @@ export default function OrderImport({ onMerge }: OrderImportProps) {
             />
           )}
 
-          {/* Parse error */}
+          {/* Parse error — message comes only from the sanitized validation layer */}
           {importError && (
             <div role="alert"
               className="flex items-start gap-2 rounded-xl border border-red-500/30 bg-red-500/10 px-3 py-2 text-xs text-red-300">
