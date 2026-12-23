@@ -245,6 +245,7 @@ export const SOLANA_IX_CLAIM_FLOW_2 = buildClaimOrderInstruction(PROGRAM_PK, {
   claimer: new PublicKey(SOL_DST),
   orderPda: new PublicKey(SOL_ORDER_PDA_FLOW_2),
   beneficiaryAccount: new PublicKey(SOL_DST),
+  rentRecipient: new PublicKey(SOL_SRC),
   preimageBytes: hex32ToBuffer(PAIR_SOL_TO_ETH.preimage, 'preimage'),
 });
 
@@ -272,6 +273,7 @@ export const SOLANA_IX_CLAIM_FLOW_3 = buildClaimOrderInstruction(PROGRAM_PK, {
   claimer: new PublicKey(SOL_DST),
   orderPda: new PublicKey(SOL_ORDER_PDA_FLOW_3),
   beneficiaryAccount: new PublicKey(SOL_DST),
+  rentRecipient: new PublicKey(SOL_DST),
   preimageBytes: hex32ToBuffer(PAIR_ETH_TO_SOL_USDC.preimage, 'preimage'),
 });
 

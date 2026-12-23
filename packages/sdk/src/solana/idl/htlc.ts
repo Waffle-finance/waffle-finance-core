@@ -37,8 +37,8 @@ export const HTLC_ORDER_DISCRIMINATOR = Buffer.from([
   0x17, 0x4c, 0x3d, 0x91, 0x5f, 0xa8, 0x2b, 0xe1,
 ]);
 
-/** Bump this when the account layout changes. */
-export const IDL_VERSION = 0;
+/** Bump this when the account layout or canonical instruction accounts change. */
+export const IDL_VERSION = 1;
 
 // ── On-chain account layout ────────────────────────────────────────────────
 //
@@ -206,7 +206,8 @@ export const ORDER_SEED = Buffer.from('order');
  *   0  claimer                   signer, writable
  *   1  order_pda                 writable
  *   2  beneficiary_token_account writable
- *   3  system_program            readonly
+ *   3  sender                    writable (rent recipient; must match order.sender)
+ *   4  system_program            readonly
  *
  * refund_order:
  *   0  refunder        signer, writable
@@ -231,6 +232,7 @@ export const CANONICAL_ACCOUNT_ORDERING = {
     { name: 'claimer', signer: true, writable: true },
     { name: 'order_pda', signer: false, writable: true },
     { name: 'beneficiary_token_account', signer: false, writable: true },
+    { name: 'sender', signer: false, writable: true },
     { name: 'system_program', signer: false, writable: false },
   ],
   refundOrder: [
@@ -258,15 +260,12 @@ export const INSTRUCTION_DATA_SIZES = {
 // ── Account lifecycle / closure expectations ───────────────────────────────
 //
 // Both `claim_order` and `refund_order` settle an order and close the
-// HTLCOrder PDA, returning its rent lamports to the designated payer.  The
-// table below encodes which account is closed and where the rent goes so
-// that program tests and SDK assertions agree on the documented behaviour.
+// HTLCOrder PDA. The transaction signer/fee payer does not choose the rent
+// destination: claim returns rent to the recorded sender, and refund returns
+// it to the recorded refund_address.
 //
-//   claim_order   → closes order_pda, rent returned to `payer` (the order
-//                   creator recorded in the account's `sender` field)
+//   claim_order   → closes order_pda, rent returned to `sender`
 //   refund_order  → closes order_pda, rent returned to `refund_address`
-//                   (the account recorded in the order's `refund_address`
-//                   field)
 //
 // Only the order PDA is closed; no other account (mint, beneficiary,
 // refund account, token accounts) is closed by settlement.  Once closed,
@@ -279,7 +278,7 @@ export interface AccountClosureExpectation {
   /** Canonical account name of the PDA that is closed. */
   closedAccount: 'order_pda';
   /** Canonical account name that receives the returned rent lamports. */
-  rentRecipient: 'payer' | 'refund_address';
+  rentRecipient: 'sender' | 'refund_address';
   /** Whether a second settlement against the closed PDA must fail. */
   rejectsReplay: true;
 }
@@ -288,7 +287,7 @@ export const ACCOUNT_CLOSURE_EXPECTATIONS = {
   claimOrder: {
     instruction: 'claimOrder',
     closedAccount: 'order_pda',
-    rentRecipient: 'payer',
+    rentRecipient: 'sender',
     rejectsReplay: true,
   },
   refundOrder: {

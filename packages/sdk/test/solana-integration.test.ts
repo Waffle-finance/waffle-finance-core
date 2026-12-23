@@ -312,10 +312,40 @@ describe("claimEscrow (claimOrder) — happy path", () => {
       claimer: new PublicKey(TOKEN_PROG),
       orderPda: new PublicKey(ATA_PROG),
       beneficiaryAccount: new PublicKey(TOKEN_PROG),
+      rentRecipient: new PublicKey(SYSTEM_PROG),
       preimageBytes: PREIMAGE_BYTES,
     });
     expect(Buffer.from(ix.data.subarray(0, 8))).toEqual(IX_CLAIM_ORDER);
     expect(Buffer.from(ix.data.subarray(8, 40))).toEqual(PREIMAGE_BYTES);
+    expect(ix.keys[3].pubkey.toBase58()).toBe(SYSTEM_PROG);
+    expect(ix.keys[3].pubkey.equals(ix.keys[0].pubkey)).toBe(false);
+  });
+
+  it("sends the close rent to the stored sender when a third party submits the claim", async () => {
+    mockConnection({
+      getAccountInfo: async () => ({
+        data: buildFakeAccountData(),
+        executable: false,
+        lamports: 2_000_000,
+        owner: new PublicKey(PROGRAM_ID),
+        rentEpoch: 0,
+      }),
+    });
+    let signedTransaction: Transaction | undefined;
+    const signer: SolanaSigner = {
+      ...makeSigner(TOKEN_PROG),
+      signTransaction: async (tx) => {
+        signedTransaction = tx;
+        return tx;
+      },
+    };
+    const client = new SolanaHTLCClient({ rpcUrl: "https://api.devnet.solana.com", programId: PROGRAM_ID });
+    const [pda] = PublicKey.findProgramAddressSync([ORDER_SEED, HASHLOCK_BYTES], new PublicKey(PROGRAM_ID));
+
+    await client.claimOrder(pda.toBase58(), PREIMAGE_HEX, signer);
+
+    expect(signedTransaction?.feePayer?.toBase58()).toBe(TOKEN_PROG);
+    expect(signedTransaction?.instructions[0].keys[3].pubkey.toBase58()).toBe(SYSTEM_PROG);
   });
 
   it("beneficiary receives SOL after claim (account status → Claimed)", async () => {
@@ -377,6 +407,33 @@ describe("refundEscrow (refundOrder) — happy path", () => {
 
     const order = await client.getOrder(pda.toBase58());
     expect(order?.status).toBe(OrderStatus.Refunded);
+  });
+
+  it("sends the close rent to the stored refund address when a third party submits the refund", async () => {
+    mockConnection({
+      getAccountInfo: async () => ({
+        data: buildFakeAccountData(),
+        executable: false,
+        lamports: 2_000_000,
+        owner: new PublicKey(PROGRAM_ID),
+        rentEpoch: 0,
+      }),
+    });
+    let signedTransaction: Transaction | undefined;
+    const signer: SolanaSigner = {
+      ...makeSigner(SYSTEM_PROG),
+      signTransaction: async (tx) => {
+        signedTransaction = tx;
+        return tx;
+      },
+    };
+    const client = new SolanaHTLCClient({ rpcUrl: "https://api.devnet.solana.com", programId: PROGRAM_ID });
+    const [pda] = PublicKey.findProgramAddressSync([ORDER_SEED, HASHLOCK_BYTES], new PublicKey(PROGRAM_ID));
+
+    await client.refundOrder(pda.toBase58(), signer);
+
+    expect(signedTransaction?.feePayer?.toBase58()).toBe(SYSTEM_PROG);
+    expect(signedTransaction?.instructions[0].keys[2].pubkey.toBase58()).toBe(ATA_PROG);
   });
 
   it("includes SystemProgram and Clock in refund instruction accounts", () => {

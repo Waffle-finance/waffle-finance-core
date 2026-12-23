@@ -56,6 +56,11 @@ export type {
   AnchorOrderRefundedEvent,
   AnchorHtlcEvent,
 } from './idl/htlc.js';
+export {
+  ACCOUNT_CLOSURE_EXPECTATIONS,
+  getAccountClosureExpectation,
+} from './idl/htlc.js';
+export type { AccountClosureExpectation } from './idl/htlc.js';
 
 // Import shared utilities for hex conversion and U64 LE serialisation.
 import {
@@ -404,6 +409,7 @@ export function buildCreateOrderInstruction(
  *   [signer, writable]  claimer    (beneficiary or authorised claimer)
  *   [writable]          order_pda  (HTLCOrder PDA)
  *   [writable]          beneficiary_token_account (SPL ATA or system account)
+ *   [writable]          sender     (rent recipient recorded in the order)
  *   []                  system_program
  */
 export function buildClaimOrderInstruction(
@@ -412,6 +418,7 @@ export function buildClaimOrderInstruction(
     claimer: PublicKey;
     orderPda: PublicKey;
     beneficiaryAccount: PublicKey;
+    rentRecipient: PublicKey;
     preimageBytes: Buffer;
   }
 ): TransactionInstruction {
@@ -423,6 +430,7 @@ export function buildClaimOrderInstruction(
     { pubkey: input.claimer, isSigner: true, isWritable: true },
     { pubkey: input.orderPda, isSigner: false, isWritable: true },
     { pubkey: input.beneficiaryAccount, isSigner: false, isWritable: true },
+    { pubkey: input.rentRecipient, isSigner: false, isWritable: true },
     { pubkey: SystemProgram.programId, isSigner: false, isWritable: false },
   ];
 
@@ -436,9 +444,9 @@ export function buildClaimOrderInstruction(
  * validates timelock expiry on-chain).
  *
  * Accounts:
- *   [signer, writable]  refunder        (refund_address stored in order)
+ *   [signer, writable]  refunder        (transaction submitter)
  *   [writable]          order_pda       (HTLCOrder PDA)
- *   [writable]          refund_account  (destination for returned lamports/tokens)
+ *   [writable]          refund_account  (stored refund_address and rent recipient)
  *   []                  system_program
  *   []                  clock
  */
@@ -709,6 +717,10 @@ export class SolanaHTLCClient {
     const programPk = this.programPk!;
     const orderPda = new PublicKey(orderId);
     const preimageBytes = hex32ToBuffer(preimage, 'preimage');
+    const order = await this.getOrder(orderId);
+    if (!order) {
+      throw new Error(`Cannot claim order ${orderId}: order account is missing; rent recipient cannot be verified.`);
+    }
 
     // ── Pre-submission account validation (#715) ──────────────────────────
     if (this.validateBeforeSubmit) {
@@ -735,6 +747,7 @@ export class SolanaHTLCClient {
       // for SPL tokens callers should pass the ATA.  We use signer.publicKey
       // as a safe default — downstream code may override via a wrapper.
       beneficiaryAccount: signer.publicKey,
+      rentRecipient: new PublicKey(order.sender),
       preimageBytes,
     });
 
@@ -748,7 +761,8 @@ export class SolanaHTLCClient {
    * exists and has not already been refunded (#715).
    *
    * @param orderId  Base-58 PDA address.
-   * @param signer   Wallet controlling the refund_address stored in the order.
+   * @param signer   Wallet submitting and paying for the refund transaction.
+   *                 Rent is sent separately to the order's recorded refundAddress.
    */
   async refundOrder(orderId: string, signer: SolanaSigner): Promise<TransactionSignature> {
     if (this.simulation) {
@@ -759,6 +773,10 @@ export class SolanaHTLCClient {
 
     const programPk = this.programPk!;
     const orderPda = new PublicKey(orderId);
+    const order = await this.getOrder(orderId);
+    if (!order) {
+      throw new Error(`Cannot refund order ${orderId}: order account is missing; rent recipient cannot be verified.`);
+    }
 
     // ── Pre-submission account validation (#715) ──────────────────────────
     if (this.validateBeforeSubmit) {
@@ -781,7 +799,7 @@ export class SolanaHTLCClient {
     const ix = buildRefundOrderInstruction(programPk, {
       refunder: signer.publicKey,
       orderPda,
-      refundAccount: signer.publicKey,
+      refundAccount: new PublicKey(order.refundAddress),
     });
 
     return this._buildSignSend([ix], signer);

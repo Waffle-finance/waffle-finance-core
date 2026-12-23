@@ -23,6 +23,7 @@ import {
   ORDER_SEED,
   HTLC_ORDER_ACCOUNT_SIZE,
   CANONICAL_ACCOUNT_ORDERING,
+  ACCOUNT_CLOSURE_EXPECTATIONS,
   INSTRUCTION_DATA_SIZES,
   assertIdlCompatibility,
   validateInstructionSchema,
@@ -45,9 +46,9 @@ describe("IDL constants — stability regression guard", () => {
     expect(HTLC_ORDER_DISCRIMINATOR.toString("hex")).toBe("174c3d915fa82be1");
   });
 
-  it("IDL_VERSION is 0 (bump this test when the version is intentionally upgraded)", () => {
+  it("IDL_VERSION is 1 (bump this test when the version is intentionally upgraded)", () => {
     // If this test fails you bumped IDL_VERSION — update this assertion to match.
-    expect(IDL_VERSION).toBe(0);
+    expect(IDL_VERSION).toBe(1);
   });
 
   it("HTLC_ORDER_ACCOUNT_SIZE is exactly 227 bytes", () => {
@@ -128,15 +129,21 @@ describe("CANONICAL_ACCOUNT_ORDERING — stability guard", () => {
     ]);
   });
 
-  it("claimOrder has exactly 4 accounts in canonical order", () => {
-    expect(CANONICAL_ACCOUNT_ORDERING.claimOrder).toHaveLength(4);
+  it("claimOrder has exactly 5 accounts in canonical order", () => {
+    expect(CANONICAL_ACCOUNT_ORDERING.claimOrder).toHaveLength(5);
     const names = CANONICAL_ACCOUNT_ORDERING.claimOrder.map((a) => a.name);
     expect(names).toEqual([
       "claimer",
       "order_pda",
       "beneficiary_token_account",
+      "sender",
       "system_program",
     ]);
+  });
+
+  it("settlement rent destinations are independent of transaction signers", () => {
+    expect(ACCOUNT_CLOSURE_EXPECTATIONS.claimOrder.rentRecipient).toBe("sender");
+    expect(ACCOUNT_CLOSURE_EXPECTATIONS.refundOrder.rentRecipient).toBe("refund_address");
   });
 
   it("refundOrder has exactly 5 accounts in canonical order", () => {
@@ -341,6 +348,7 @@ describe("validateInstructionSchema — claimOrder", () => {
       claimer,
       orderPda,
       beneficiaryAccount: claimer,
+      rentRecipient: new PublicKey(PROGRAM_ID),
       preimageBytes: Buffer.alloc(32, 0xcc),
     });
 
@@ -390,6 +398,7 @@ describe("SDK instruction builders align with IDL schema", () => {
       claimer:            new PublicKey("11111111111111111111111111111111"),
       orderPda:           new PublicKey("TokenkegQfeZyiNwAJbNbGKPFXCWuBvf8Ny8suSzwAh"),
       beneficiaryAccount: new PublicKey("ATokenGPvbdGVxr1b2hvZbsiqW5xWH25efTNsLJe1bJ9"),
+      rentRecipient:      new PublicKey("11111111111111111111111111111111"),
       preimageBytes:      Buffer.alloc(32, 0x01),
     });
     expect(ix.data.length).toBe(INSTRUCTION_DATA_SIZES.claimOrder);

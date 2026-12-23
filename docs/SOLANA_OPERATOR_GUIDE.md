@@ -35,7 +35,7 @@ The WaffleFinance Solana HTLC program enforces the same mathematical atomicity g
 2. **Non-Custodial Atomicity**: The Solana HTLC program holds tokens directly in the Order PDA token account (or lamports directly in the Order PDA for native SOL). Funds can transition to exactly two terminal states:
    - `CLAIMED`: Beneficiary receives tokens/SOL upon presenting the exact SHA256 preimage (`sha256(preimage) == hashlock`) before `Clock::get()?.unix_timestamp >= timelock`.
    - `REFUNDED`: Original payer/creator receives tokens/SOL back after `Clock::get()?.unix_timestamp >= timelock`.
-3. **Rent Reclamation**: When an order account is closed upon successful `claim_order` or `refund_order`, the lamports allocated for account rent exemption (~0.0025 SOL) are automatically returned to the designated payer account.
+3. **Rent Reclamation**: Closing an order PDA returns its rent to a protocol-defined account, not automatically to the wallet that submits or pays transaction fees. `claim_order` returns rent to the order's recorded `sender`; `refund_order` returns it to the recorded `refund_address`. A third-party submitter must not be able to redirect either destination. The SDK derives these writable account metas from the order PDA data. This repository does not contain the Anchor program source, so the deployed program must independently constrain the claim destination to `order.sender` and the refund destination to `order.refund_address`.
 
 ---
 
