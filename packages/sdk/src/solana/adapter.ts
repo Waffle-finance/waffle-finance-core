@@ -211,7 +211,8 @@ export class SolanaHTLCAdapter
    * Reclaim locked tokens after timelock expiry.
    *
    * @param orderId Base-58 PDA address.
-   * @param signer  Signer controlling the refund_address stored in the order.
+   * @param signer  Signer submitting and paying for the refund transaction;
+   *                rent remains directed to the recorded refund_address.
    */
   async refundOrder(orderId: string, signer: SolanaSigner): Promise<HTLCTxResult> {
     try {

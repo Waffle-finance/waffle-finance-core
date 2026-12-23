@@ -251,6 +251,7 @@ describe("buildClaimOrderInstruction", () => {
       claimer,
       orderPda,
       beneficiaryAccount: claimer,
+      rentRecipient: new PublicKey(SYSTEM_PROG),
       preimageBytes,
     });
 
