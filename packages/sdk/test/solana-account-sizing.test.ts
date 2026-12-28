@@ -778,6 +778,6 @@ describe("IDL constants used by the layout", () => {
     // The version byte is the first field, at offset 0 after the discriminator.
     expect(FIELD_OFFSET.version).toBe(0);
     expect(HTLC_ORDER_DISCRIMINATOR).toHaveLength(ANCHOR_DISCRIMINATOR_SIZE);
-    expect(IDL_VERSION).toBe(0);
+    expect(IDL_VERSION).toBe(1);
   });
 });

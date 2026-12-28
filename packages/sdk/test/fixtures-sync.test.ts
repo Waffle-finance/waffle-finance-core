@@ -697,7 +697,7 @@ describe('fixture immutability and identity anchoring', () => {
   it('the IDL version the buffers carry is the one the SDK supports', () => {
     const decoded = deserialiseOrderAccount(SOLANA_ACCOUNT_BUFFER_FLOW_2_ACTIVE, 'x');
     expect(decoded).toBeDefined();
-    expect(IDL_VERSION).toBe(0);
+    expect(IDL_VERSION).toBe(1);
   });
 
   it('the eth_to_sol USDC flow reaches src_locked with a funded ERC-20 source leg', () => {

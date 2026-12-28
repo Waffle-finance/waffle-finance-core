@@ -244,6 +244,9 @@ export {
   type SolanaCreateOrderInput,
   type SolanaOrderData,
   type SolanaSigner,
+  ACCOUNT_CLOSURE_EXPECTATIONS,
+  getAccountClosureExpectation,
+  type AccountClosureExpectation,
 } from "./solana/index.js";
 
 // Solana wallet lifecycle and Phantom provider (#720)
