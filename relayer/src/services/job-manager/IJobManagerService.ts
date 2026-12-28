@@ -3,6 +3,8 @@
  * @description Centralized job scheduling with priority and concurrency control
  */
 
+import type { FaultClass } from '../../utils/retry-engine.js';
+
 // ============================================================================
 // Job Types
 // ============================================================================
@@ -17,13 +19,33 @@ export type JobType =
   | 'batch'
   | 'reconciliation';
 
+export interface JobRetryScope {
+  /** Stable chain/network identifier, such as `ethereum` or `stellar`. */
+  chain: string;
+  /**
+   * Stable provider identifier or endpoint. It is fingerprinted before it is
+   * used in diagnostics, so credentials in an endpoint are never logged.
+   */
+  provider?: string;
+}
+
 export interface Job {
   id: string;
   type: JobType;
   priority: JobPriority;
   status: JobStatus;
   payload: Record<string, unknown>;
+  /** Stable creation time used for age promotion and deterministic queue order. */
   createdAt: number;
+  /** Most recent enqueue time, maintained by the job manager for wait metrics. */
+  queuedAt?: number;
+  retryScope?: JobRetryScope;
+  /** Last classified execution failure, retained for job diagnostics. */
+  failureClass?: FaultClass;
+  /** Failure class currently backing off this job's shared retry scope. */
+  retryScopeFailureClass?: FaultClass;
+  /** Epoch milliseconds when this job's next retry may run. */
+  nextRetryAt?: number;
   startedAt?: number;
   completedAt?: number;
   error?: string;
@@ -236,14 +258,14 @@ export interface IPriorityQueue<T = Job> {
   enqueue(item: T, priority: JobPriority): void;
 
   /**
-   * Dequeue highest priority item
+   * Dequeue the highest-ranked item at the supplied scheduler time.
    */
-  dequeue(): T | undefined;
+  dequeue(nowMs?: number): T | undefined;
 
   /**
-   * Peek at highest priority item
+   * Peek at the highest-ranked item at the supplied scheduler time.
    */
-  peek(): T | undefined;
+  peek(nowMs?: number): T | undefined;
 
   /**
    * Get queue size
@@ -261,9 +283,9 @@ export interface IPriorityQueue<T = Job> {
   getByPriority(priority: JobPriority): T[];
 
   /**
-   * Get all items
+   * Get all items in scheduling order at the supplied scheduler time.
    */
-  getAll(): T[];
+  getAll(nowMs?: number): T[];
 
   /**
    * Remove specific item
