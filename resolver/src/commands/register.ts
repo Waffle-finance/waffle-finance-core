@@ -13,6 +13,7 @@ import { supportsAction } from "@wafflefinance/config";
 import { loadConfig } from "../config.js";
 import { getLogger } from "../logger.js";
 import { retryRpcCall } from "../retry.js";
+import { resolverRpcLimiter } from "../rpc-concurrency.js";
 import { runResolverCommand } from "../command-runner.js";
 import { buildSupportPolicy } from "../support.js";
 import { registrationInfo, registrationChangesTotal } from "../metrics.js";
@@ -145,7 +146,7 @@ export async function registerCommand(amountInput?: string): Promise<void> {
           abi: REGISTRY_ABI,
           functionName: "stakeAsset"
         }),
-      { logger: log }
+      { chain: CHAIN_ETH, logger: log }
     )) as Address;
     const decimals = await retryRpcCall(
       () =>
@@ -154,7 +155,7 @@ export async function registerCommand(amountInput?: string): Promise<void> {
           abi: ERC20_ABI,
           functionName: "decimals"
         }),
-      { logger: log }
+      { chain: CHAIN_ETH, logger: log }
     );
     const symbol = await retryRpcCall(
       () =>
@@ -163,7 +164,7 @@ export async function registerCommand(amountInput?: string): Promise<void> {
           abi: ERC20_ABI,
           functionName: "symbol"
         }),
-      { logger: log }
+      { chain: CHAIN_ETH, logger: log }
     );
 
     const minStake = (await retryRpcCall(
@@ -173,7 +174,7 @@ export async function registerCommand(amountInput?: string): Promise<void> {
           abi: REGISTRY_ABI,
           functionName: "minStake"
         }),
-      { logger: log }
+      { chain: CHAIN_ETH, logger: log }
     )) as bigint;
 
     const stake = amountInput
@@ -185,22 +186,30 @@ export async function registerCommand(amountInput?: string): Promise<void> {
     }
 
     log.info({ stakeAsset, symbol, stake: stake.toString() }, "approving stake transfer");
-    const approveTx = await walletClient.writeContract({
-      address: stakeAsset,
-      abi: ERC20_ABI,
-      functionName: "approve",
-      args: [registry, stake]
-    });
-    await publicClient.waitForTransactionReceipt({ hash: approveTx });
+    const approveTx = await resolverRpcLimiter.run(CHAIN_ETH, "write", () =>
+      walletClient.writeContract({
+        address: stakeAsset,
+        abi: ERC20_ABI,
+        functionName: "approve",
+        args: [registry, stake]
+      })
+    );
+    await resolverRpcLimiter.run(CHAIN_ETH, "read", () =>
+      publicClient.waitForTransactionReceipt({ hash: approveTx })
+    );
 
     log.info({ stake: stake.toString() }, "calling registry.register");
-    const tx = await walletClient.writeContract({
-      address: registry,
-      abi: REGISTRY_ABI,
-      functionName: "register",
-      args: [stake]
-    });
-    const receipt = await publicClient.waitForTransactionReceipt({ hash: tx });
+    const tx = await resolverRpcLimiter.run(CHAIN_ETH, "write", () =>
+      walletClient.writeContract({
+        address: registry,
+        abi: REGISTRY_ABI,
+        functionName: "register",
+        args: [stake]
+      })
+    );
+    const receipt = await resolverRpcLimiter.run(CHAIN_ETH, "read", () =>
+      publicClient.waitForTransactionReceipt({ hash: tx })
+    );
     log.info({ tx, gasUsed: receipt.gasUsed.toString() }, "registered as resolver");
     log.info(`Resolver ${account.address} is now registered with ${stake} ${symbol}.`);
 
@@ -223,7 +232,7 @@ export async function statusCommand(): Promise<void> {
             functionName: "get",
             args: [account.address]
           }),
-        { logger: log }
+        { chain: CHAIN_ETH, logger: log }
       ),
       retryRpcCall(
         () =>
@@ -233,7 +242,7 @@ export async function statusCommand(): Promise<void> {
             functionName: "isActive",
             args: [account.address]
           }),
-        { logger: log }
+        { chain: CHAIN_ETH, logger: log }
       ),
       retryRpcCall(
         () =>
@@ -242,7 +251,7 @@ export async function statusCommand(): Promise<void> {
             abi: REGISTRY_ABI,
             functionName: "minStake"
           }),
-        { logger: log }
+        { chain: CHAIN_ETH, logger: log }
       )
     ]);
     registrationInfo.set(active ? 1 : 0);
@@ -255,12 +264,16 @@ export async function unregisterCommand(): Promise<void> {
   const registry = cfg.ethereum.resolverRegistry as Address;
 
   return runResolverCommand({ operation: "unregister", chain: CHAIN_ETH, log }, async () => {
-    const tx = await walletClient.writeContract({
-      address: registry,
-      abi: REGISTRY_ABI,
-      functionName: "unregister"
-    });
-    await publicClient.waitForTransactionReceipt({ hash: tx });
+    const tx = await resolverRpcLimiter.run(CHAIN_ETH, "write", () =>
+      walletClient.writeContract({
+        address: registry,
+        abi: REGISTRY_ABI,
+        functionName: "unregister"
+      })
+    );
+    await resolverRpcLimiter.run(CHAIN_ETH, "read", () =>
+      publicClient.waitForTransactionReceipt({ hash: tx })
+    );
     log.info({ tx, resolver: account.address }, "unregistered");
 
     registrationInfo.set(0);

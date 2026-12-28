@@ -432,12 +432,47 @@ export const workQueueDepth = new Gauge({
   registers: [registry],
 });
 
+export const rpcInFlight = new Gauge({
+  name: "resolver_rpc_in_flight",
+  help: "RPC operations currently executing by chain and category",
+  labelNames: ["chain", "category"] as const,
+  registers: [registry],
+});
+
+export const rpcQueueDepth = new Gauge({
+  name: "resolver_rpc_queue_depth",
+  help: "RPC operations waiting for a per-chain/category slot",
+  labelNames: ["chain", "category"] as const,
+  registers: [registry],
+});
+
+export const rpcQueueWaitSeconds = new Histogram({
+  name: "resolver_rpc_queue_wait_seconds",
+  help: "Time RPC operations wait for an execution slot",
+  labelNames: ["chain", "category"] as const,
+  buckets: [0.01, 0.05, 0.1, 0.5, 1, 5, 15, 30],
+  registers: [registry],
+});
+
 // ── Registry eligibility (issue #1097) ────────────────────────────────────────
 
 export const orderEligibilityDecisionsTotal = new Counter({
   name: "resolver_order_eligibility_decisions_total",
   help: "Registry-eligibility decisions for order work, by chain, action and result (accepted or a refusal reason)",
   labelNames: ["chain", "action", "result"] as const,
+  registers: [registry],
+});
+
+// ── Candidate processing decisions (issue #1297) ──────────────────────────
+
+/**
+ * Structured candidate outcomes. Labels are intentionally fixed enums and
+ * never contain order identifiers or other unbounded/order-specific values.
+ */
+export const candidateDecisionsTotal = new Counter({
+  name: "resolver_candidate_decisions_total",
+  help: "Resolver candidate outcomes by chain, action, outcome (accepted, deferred, rejected) and safe reason.",
+  labelNames: ["chain", "action", "outcome", "reason"] as const,
   registers: [registry],
 });
 
@@ -573,7 +608,11 @@ export const resolverMetrics = {
   workDeferredTotal,
   workInFlight,
   workQueueDepth,
+  rpcInFlight,
+  rpcQueueDepth,
+  rpcQueueWaitSeconds,
   orderEligibilityDecisionsTotal,
+  candidateDecisionsTotal,
   // chain-client operation health and execution mode (issues #1298, #1299, #1302)
   chainOperationHealth,
   chainOperationProbeDurationSeconds,

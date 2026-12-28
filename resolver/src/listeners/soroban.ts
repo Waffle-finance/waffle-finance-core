@@ -2,6 +2,7 @@ import { rpc } from '@stellar/stellar-sdk';
 import type { Logger } from 'pino';
 import type { ResolverConfig } from '../config.js';
 import { retryRpcCall } from '../retry.js';
+import { resolverRpcLimiter } from '../rpc-concurrency.js';
 import {
   eventsTotal,
   listenerErrorsTotal,
@@ -303,6 +304,7 @@ export class SorobanListener {
     if (this.cursor === undefined) {
       try {
         const latest = await retryRpcCall(() => this.server.getLatestLedger(), {
+          chain: CHAIN,
           logger: this.log,
         });
         startLedger = latest.sequence - 1;
@@ -327,7 +329,11 @@ export class SorobanListener {
       // to the current ledger head.  Wrapping in retryRpcCall would swallow
       // the first throw and retry internally, consuming the mock's recovery
       // return value and bypassing the history-window handling logic.
-      events = await this.server.getEvents(req);
+      events = await resolverRpcLimiter.run(
+        CHAIN,
+        "read",
+        () => this.server.getEvents(req)
+      );
     } catch (err) {
       // ------------------------------------------------------------------
       // History-window overflow: the persisted cursor (or startLedger) is
@@ -340,6 +346,7 @@ export class SorobanListener {
         listenerErrorsTotal.inc({ chain: CHAIN, error_type: 'history_window_overflow' });
 
         const latest = await retryRpcCall(() => this.server.getLatestLedger(), {
+          chain: CHAIN,
           logger: this.log,
         });
         const clampedLedger = latest.sequence - 1;
@@ -371,7 +378,7 @@ export class SorobanListener {
               startLedger: clampedLedger,
               limit: 100,
             }),
-          { logger: this.log }
+          { chain: CHAIN, logger: this.log }
         );
       } else {
         throw err;
