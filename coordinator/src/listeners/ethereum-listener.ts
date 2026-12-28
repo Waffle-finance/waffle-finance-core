@@ -154,7 +154,7 @@ export class EthereumListener {
     void (async () => {
       try {
         const latest = await this.client.getBlockNumber();
-        const rawLastBlock = await this.orders.getLastProcessedBlock("ethereum");
+        const rawLastBlock = await this.orders.getChainCursor("ethereum", this.cfg.ethereum.htlcEscrow);
 
         // ── Reorg detection on restart ──────────────────────────────────────
         // If we have a previously stored high-water mark, verify its block hash

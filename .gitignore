@@ -23,7 +23,6 @@ out/
 
 # OS generated files
 .DS_Store
-.DS_Store?
 ._*
 .Spotlight-V100
 .Trashes
@@ -48,6 +47,10 @@ pids
 # Coverage
 coverage/
 .coverage/
+.nyc_output/
+*.lcov
+
+# Solidity
 *.lcov
 .nyc_output
 
@@ -59,22 +62,41 @@ typechain-types/
 artifacts-zk/
 cache-zk/
 
+# Frontend
 # Vite / Frontend
 .vite/
 .eslintcache
+.next/
+.nuxt/
+.turbo/
+.vercel/
+.netlify/
 
 # Stellar
 .stellar/
 
+# Relayer
+temp/
+tmp/
+
 # Database files
 *.db
-*.sqlite
-*.sqlite3
 *.db-shm
 *.db-wal
+*.sqlite
+*.sqlite3
 wafflefinance.db
 coordinator/oversync.db
 
+# Lockfiles (pnpm is the package manager — keep only pnpm-lock.yaml)
+package-lock.json
+yarn.lock
+
+# Testing
+junit.xml
+html-report/
+blob-reports/
+.vitest-cache/
 # Package manager lockfiles (keep only pnpm)
 package-lock.json
 yarn.lock
@@ -104,7 +126,42 @@ e2e-results/
 playwright-report/
 cypress/videos/
 cypress/screenshots/
+e2e-results/
 
+# Test snapshots and generated test artifacts (never commit these)
+__snapshots__/
+**/__snapshots__/
+*.snap
+*.snap.new
+test_snapshots/
+**/test_snapshots/
+test-snapshots/
+**/test-snapshots/
+snapshots/
+**/snapshots/
+proptest-regressions/
+
+# Cursor / agent local state (runtime, not source)
+.cursor/
+.soroban-cursor/
+.kilo/
+.kilocode/
+
+# Rust
+target/
+*.wasm
+soroban/target/
+
+# Docker
+docker-compose.override.yml
+
+# Misc
+.cache/
+.parcel-cache/
+*.tmp
+*.bak
+*.orig
+AGENTS.md
 # Cursor stores (runtime state — not source)
 .cursor/
 .soroban-cursor/
