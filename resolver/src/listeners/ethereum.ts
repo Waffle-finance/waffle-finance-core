@@ -20,6 +20,7 @@ import {
   sanitizeResolverPayload,
 } from "../logging/sanitizer.js";
 import { recordChainOperationHealth } from "../health.js";
+import { resolverRpcLimiter } from "../rpc-concurrency.js";
 
 const CHAIN = "ethereum";
 
@@ -356,7 +357,12 @@ export class EthereumListener {
 
     let timer: ReturnType<typeof setTimeout> | undefined;
     try {
-      const probe = this.client.getBlockNumber();
+      const probe = resolverRpcLimiter.run(
+        CHAIN,
+        "read",
+        () => this.client.getBlockNumber(),
+        { timeoutMs }
+      );
       const timeout = new Promise<never>((_, reject) => {
         timer = setTimeout(
           () => reject(new Error(`read health probe timed out after ${timeoutMs}ms`)),

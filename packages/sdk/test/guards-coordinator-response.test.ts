@@ -625,3 +625,60 @@ describe('equivalence with the existing pipeline', () => {
     expect([...KNOWN_ORDER_STATUSES].sort()).toEqual([...expected].sort());
   });
 });
+
+// ── Health & readiness compatibility (#1259) ────────────────────────────────
+
+describe('health and readiness guard compatibility', () => {
+  it('accepts /health with missing optional dependency blocks and unknown future fields', () => {
+    const result = validateCoordinatorHealthResponse({
+      schemaVersion: 1,
+      status: 'ok',
+      service: 'wafflefinance-coordinator',
+      version: '0.1.0',
+      uptimeSeconds: 12,
+      timestamp: '2026-01-01T00:00:00.000Z',
+      futureDiagnosticFlag: true,
+    });
+    expect(result.ok).toBe(true);
+  });
+
+  it('accepts /health without schemaVersion (older coordinators) and validates schemaVersion when present', () => {
+    expect(
+      validateCoordinatorHealthResponse({
+        status: 'degraded',
+        service: 'wafflefinance-coordinator',
+        version: '0.1.0',
+        uptimeSeconds: 12,
+        timestamp: '2026-01-01T00:00:00.000Z',
+      }).ok,
+    ).toBe(true);
+
+    expect(
+      validateCoordinatorHealthResponse({
+        schemaVersion: 0,
+        status: 'ok',
+        service: 'wafflefinance-coordinator',
+        version: '0.1.0',
+        uptimeSeconds: 12,
+        timestamp: '2026-01-01T00:00:00.000Z',
+      }).ok,
+    ).toBe(false);
+  });
+
+  it('accepts /readyz with missing optional detail/latencyMs and unknown future fields', () => {
+    const result = validateCoordinatorReadinessResponse({
+      schemaVersion: 1,
+      status: 'ok',
+      mode: 'healthy',
+      degradedServices: [],
+      service: 'wafflefinance-coordinator',
+      version: '0.1.0',
+      uptimeSeconds: 12,
+      timestamp: '2026-01-01T00:00:00.000Z',
+      checks: [{ name: 'database', ok: true, extraCheckField: 'ignored' }],
+      futureEnvelopeField: { nested: 1 },
+    });
+    expect(result.ok).toBe(true);
+  });
+});
+

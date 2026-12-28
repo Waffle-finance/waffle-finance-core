@@ -48,9 +48,12 @@ function harness(eth: RegistryResponse, soroban: RegistryResponse = NOT_CONFIGUR
   const ring = new ResolverKeyRing({ chain: "ethereum", initial: signer("k1"), log });
   const intake = new ResolverOrderIntake({ limiter, gate, keyRings: new Map([["ethereum", ring]]), log });
   const work: string[] = [];
-  const handler = (label: string) => async (s?: ResolverSigner) => {
-    work.push(`${label}@${s?.keyId ?? "none"}`);
-  };
+  const handler = (label: string) => async () => ({
+    validateBeforeSubmit: async () => ({ eligible: true as const }),
+    execute: async (s?: ResolverSigner) => {
+      work.push(`${label}@${s?.keyId ?? "none"}`);
+    },
+  });
   return { monitor, gate, intake, ring, ethProbe, sorobanProbe, work, handler };
 }
 
@@ -197,6 +200,110 @@ describe("registry status changes after an order is accepted", () => {
 });
 
 describe("intake composition", () => {
+  it("does not execute when the order changes during preparation", async () => {
+    const h = harness(ACTIVE);
+    await h.monitor.checkNow();
+    const submit = vi.fn();
+    let orderState = "funded";
+    const handler = async () => {
+      orderState = "claimed";
+      return {
+        validateBeforeSubmit: async () =>
+          orderState === "funded"
+            ? { eligible: true as const }
+            : { eligible: false as const, reason: "order_changed" as const },
+        execute: async () => {
+          submit();
+        },
+      };
+    };
+
+    expect(await h.intake.onOrderCreated("ethereum", "state-changed", handler)).toEqual({
+      status: "skipped",
+      reason: "order_changed",
+    });
+    expect(submit).not.toHaveBeenCalled();
+  });
+
+  it.each([
+    ["unsupported_route", "unsupported_route"],
+    ["insufficient_timelock", "insufficient_timelock"],
+  ] as const)("does not execute when final validation returns %s", async (_label, reason) => {
+    const h = harness(ACTIVE);
+    await h.monitor.checkNow();
+    const submit = vi.fn();
+    const handler = async () => ({
+      validateBeforeSubmit: async () => ({ eligible: false as const, reason }),
+      execute: async () => {
+        submit();
+      },
+    });
+
+    expect(await h.intake.onOrderCreated("ethereum", `final-${reason}`, handler)).toEqual({
+      status: "skipped",
+      reason,
+    });
+    expect(submit).not.toHaveBeenCalled();
+  });
+
+  it("defers without submitting when final state data is unavailable", async () => {
+    const h = harness(ACTIVE);
+    await h.monitor.checkNow();
+    const submit = vi.fn();
+    const handler = async () => ({
+      validateBeforeSubmit: async () => ({
+        eligible: false as const,
+        reason: "state_unavailable" as const,
+      }),
+      execute: async () => {
+        submit();
+      },
+    });
+
+    expect(await h.intake.onOrderCreated("ethereum", "state-unavailable", handler)).toEqual({
+      status: "deferred",
+      reason: "state_unavailable",
+    });
+    expect(submit).not.toHaveBeenCalled();
+  });
+
+  it("revalidates settlements and retains recovery duties when state RPC is unavailable", async () => {
+    const h = harness(ACTIVE);
+    await h.monitor.checkNow();
+    await h.intake.onOrderCreated("ethereum", "recoverable", h.handler("create"));
+    const submit = vi.fn();
+
+    expect(await h.intake.onSettlement("ethereum", "recoverable", "claim", async () => ({
+      validateBeforeSubmit: async () => ({
+        eligible: false as const,
+        reason: "state_unavailable" as const,
+      }),
+      execute: async () => {
+        submit();
+      },
+    }))).toEqual({ status: "deferred", reason: "state_unavailable" });
+    expect(submit).not.toHaveBeenCalled();
+    expect(h.gate.isInFlight("ethereum", "recoverable")).toBe(true);
+  });
+
+  it("records accepted and rejected candidate outcomes", async () => {
+    const h = harness(ACTIVE);
+    await h.monitor.checkNow();
+    await h.intake.onOrderCreated("ethereum", "decision-ok", h.handler("decision-ok"));
+
+    h.ethProbe.set(INACTIVE);
+    await h.monitor.checkNow();
+    await h.intake.onOrderCreated("ethereum", "decision-no", h.handler("decision-no"));
+
+    const metrics = await registry.metrics();
+    expect(metrics).toContain(
+      'resolver_candidate_decisions_total{chain="ethereum",action="order_created",outcome="accepted",reason="eligible"} 1'
+    );
+    expect(metrics).toContain(
+      'resolver_candidate_decisions_total{chain="ethereum",action="order_created",outcome="rejected",reason="not_active"} 1'
+    );
+  });
+
   it("in-flight orders keep their signing key across a rotation", async () => {
     const h = harness(ACTIVE);
     await h.monitor.checkNow();
@@ -222,6 +329,10 @@ describe("intake composition", () => {
     ).rejects.toThrow("rpc down");
     expect(h.gate.isInFlight("ethereum", "F")).toBe(false);
     expect(h.ring.keyFor("F")).toBeUndefined();
+    const metrics = await registry.metrics();
+    expect(metrics).toContain(
+      'resolver_candidate_decisions_total{chain="ethereum",action="order_created",outcome="rejected",reason="handler_error"} 1'
+    );
   });
 
   it("duplicate settlement events run the handler once", async () => {

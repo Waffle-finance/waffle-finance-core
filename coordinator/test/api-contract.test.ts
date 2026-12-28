@@ -218,12 +218,38 @@ const pricesSchema = z.object({
  * Liveness (/healthz) response.
  */
 const livenessSchema = z.object({
+  schemaVersion: z.literal(1),
   status: z.literal("ok"),
   service: z.string(),
   version: z.string(),
   uptimeSeconds: z.number().int().nonnegative(),
   timestamp: z.string(),
-});
+}).passthrough();
+
+/**
+ * Operational health (/health) response.
+ */
+const healthSchema = z.object({
+  schemaVersion: z.literal(1),
+  status: z.enum(["ok", "degraded"]),
+  mode: z.enum(["healthy", "partially_healthy", "degraded"]),
+  degradedServices: z.array(z.string()),
+  service: z.string(),
+  version: z.string(),
+  uptimeSeconds: z.number().int().nonnegative(),
+  timestamp: z.string(),
+  reconciliation: z.object({
+    lastRunAt: z.number().nullable(),
+    lastRunOk: z.boolean().nullable(),
+    eventsReplayed: z.number(),
+  }).nullable(),
+  soroban: z.object({
+    state: z.enum(["connected", "degraded", "stale", "inactive"]),
+    lastPollAgeSeconds: z.number(),
+    lastEventAgeSeconds: z.number(),
+    lastProcessedLedger: z.number(),
+  }).nullable(),
+}).passthrough();
 
 /**
  * Readiness check item.
@@ -233,31 +259,37 @@ const readinessCheckSchema = z.object({
   ok: z.boolean(),
   detail: z.string().optional(),
   latencyMs: z.number().optional(),
-});
+}).passthrough();
 
 /**
  * Readiness (/readyz) response — ok variant.
  */
 const readinessOkSchema = z.object({
+  schemaVersion: z.literal(1),
   status: z.literal("ok"),
+  mode: z.literal("healthy"),
+  degradedServices: z.array(z.string()),
   service: z.string(),
   version: z.string(),
   uptimeSeconds: z.number().int().nonnegative(),
   timestamp: z.string(),
   checks: z.array(readinessCheckSchema),
-});
+}).passthrough();
 
 /**
  * Readiness (/readyz) response — degraded variant.
  */
 const readinessDegradedSchema = z.object({
+  schemaVersion: z.literal(1),
   status: z.literal("degraded"),
   service: z.string(),
   version: z.string(),
-  mode: z.string(),
+  mode: z.enum(["partially_healthy", "degraded"]),
   degradedServices: z.array(z.string()),
+  uptimeSeconds: z.number().int().nonnegative(),
+  timestamp: z.string(),
   checks: z.array(readinessCheckSchema),
-});
+}).passthrough();
 
 // ─────────────────────────────────────────────────────────────────────────────
 // Test-app factory
@@ -493,13 +525,13 @@ describe("GET /api/orders/history — response contract", () => {
     assertShape(validationErrorSchema, res.body, "GET /api/orders/history → 400 (bad address)");
   });
 
-  it("limit is clamped to 200: does not reject, pagination.limit reflects the cap", async () => {
+  it("rejects limit above maximum 200 with validation_error", async () => {
     const app = await freshApp();
     const res = await request(app)
       .get("/api/orders/history")
       .query({ address: VALID_ETH_ADDR, limit: "9999" });
-    expect(res.status).toBe(200);
-    expect((res.body.pagination as { limit: number }).limit).toBeLessThanOrEqual(200);
+    expect(res.status).toBe(400);
+    assertShape(validationErrorSchema, res.body, "GET /api/orders/history → 400 (over limit)");
   });
 });
 
@@ -597,12 +629,60 @@ describe("GET /api/prices — response contract", () => {
 });
 
 describe("GET /healthz — response contract", () => {
-  it("200: body matches liveness schema", async () => {
+  it("200: body matches liveness schema and emits no deprecation headers", async () => {
     const app = await freshApp();
     const res = await request(app).get("/healthz");
     expect(res.status).toBe(200);
     assertShape(livenessSchema, res.body, "GET /healthz → 200");
     expect(res.body.service).toBe("wafflefinance-coordinator");
+    expect(res.headers["deprecation"]).toBeUndefined();
+    expect(res.headers["sunset"]).toBeUndefined();
+  });
+});
+
+describe("GET /health — response contract", () => {
+  it("200 ok: body matches versioned health schema", async () => {
+    const app = await freshApp();
+    const res = await request(app).get("/health");
+    expect(res.status).toBe(200);
+    const parsed = assertShape(healthSchema, res.body, "GET /health → 200 (ok)");
+    expect(parsed.status).toBe("ok");
+    expect(parsed.mode).toBe("healthy");
+    expect(parsed.degradedServices).toEqual([]);
+  });
+
+  it("200 degraded: surfaces operational degradation without failing HTTP status", async () => {
+    const app = await freshApp({
+      getReconciliationStatus: () => ({
+        lastRunAt: 1_700_000_000,
+        lastRunOk: false,
+        eventsReplayed: 1,
+      }),
+    });
+    const res = await request(app).get("/health");
+    expect(res.status).toBe(200);
+    const parsed = assertShape(healthSchema, res.body, "GET /health → 200 (degraded)");
+    expect(parsed.status).toBe("degraded");
+    expect(parsed.degradedServices).toEqual(["reconciliation"]);
+  });
+
+  it("accepts missing optional dependency details and unknown future fields", () => {
+    assertShape(
+      readinessOkSchema,
+      {
+        schemaVersion: 1,
+        status: "ok",
+        mode: "healthy",
+        degradedServices: [],
+        service: "wafflefinance-coordinator",
+        version: "0.1.0",
+        uptimeSeconds: 10,
+        timestamp: "2026-01-01T00:00:00.000Z",
+        checks: [{ name: "database", ok: true }],
+        futureField: { enabled: true },
+      },
+      "forward-compatible /readyz",
+    );
   });
 });
 

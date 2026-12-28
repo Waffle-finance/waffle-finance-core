@@ -14,6 +14,8 @@
  */
 
 import { describe, it, expect } from 'vitest';
+import express from 'express';
+import request from 'supertest';
 import { mkdtempSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { resolve } from 'node:path';
@@ -21,7 +23,7 @@ import type { CoordinatorConfig } from '../src/config.js';
 import { openDatabase } from '../src/persistence/db.js';
 import { createReadinessChecks, deriveStartupPhase, type StartupPhase } from '../src/readiness.js';
 import { evaluateDependencyHealth } from '../src/degraded-mode.js';
-import type { ReadinessCheck } from '../src/server/routes/health.js';
+import { healthRoutes, type ReadinessCheck } from '../src/server/routes/health.js';
 
 // ── Test fixtures ─────────────────────────────────────────────────────────────
 
@@ -169,6 +171,46 @@ describe('evaluateDependencyHealth', () => {
 
     expect(report.overall).toBe('healthy');
     expect(report.degradedServices).toEqual([]);
+  });
+
+  it('ignores synthetic startup_phase check so startup fallback policy only inspects real dependencies', () => {
+    const report = evaluateDependencyHealth([
+      { name: 'startup_phase', ok: false, detail: 'starting' },
+      ...makeChecks(),
+    ]);
+
+    expect(report.overall).toBe('healthy');
+    expect(report.degradedServices).toEqual([]);
+  });
+
+  it('returns 503 on GET /readyz when startup_phase is starting (ok: false) and 200 when pending (ok: true)', async () => {
+    const startingApp = express().use(
+      healthRoutes({
+        getReadinessChecks: () => [
+          { name: 'startup_phase', ok: false, detail: 'starting' },
+          ...makeChecks(),
+        ],
+      }),
+    );
+    const startingRes = await request(startingApp).get('/readyz');
+    expect(startingRes.status).toBe(503);
+    expect(startingRes.body.status).toBe('degraded');
+    expect(startingRes.body.mode).toBe('degraded');
+    expect(startingRes.body.degradedServices).toContain('startup_phase');
+
+    const pendingApp = express().use(
+      healthRoutes({
+        getReadinessChecks: () => [
+          { name: 'startup_phase', ok: true, detail: 'pending' },
+          ...makeChecks(),
+        ],
+      }),
+    );
+    const pendingRes = await request(pendingApp).get('/readyz');
+    expect(pendingRes.status).toBe(200);
+    expect(pendingRes.body.status).toBe('ok');
+    expect(pendingRes.body.mode).toBe('healthy');
+    expect(pendingRes.body.degradedServices).toEqual([]);
   });
 });
 

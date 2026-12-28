@@ -3,11 +3,15 @@ import { createServer } from 'node:http';
 import { test } from 'node:test';
 import { formatReport, runSmokeCheck, safeOrigin } from '../deployment-health-smoke.mjs';
 
-async function stubServer(readyStatus = 'ok', failingCheck = false) {
+async function stubServer(readyStatus = 'ok', failingCheck = false, { useUptimeSeconds = true } = {}) {
   const server = createServer((req, res) => {
     res.setHeader('content-type', 'application/json');
     if (req.url === '/health') {
-      res.end(JSON.stringify({ status: 'ok', uptime: 1000 }));
+      res.end(JSON.stringify({
+        schemaVersion: 1,
+        status: 'ok',
+        ...(useUptimeSeconds ? { uptimeSeconds: 10 } : { uptime: 1000 }),
+      }));
       return;
     }
     if (req.url === '/readyz') {
@@ -16,7 +20,12 @@ async function stubServer(readyStatus = 'ok', failingCheck = false) {
         { name: 'soroban_rpc', ok: true },
       ];
       res.statusCode = failingCheck ? 503 : 200;
-      res.end(JSON.stringify({ status: readyStatus, checks, degradedServices: failingCheck ? ['ethereum_rpc'] : [] }));
+      res.end(JSON.stringify({
+        schemaVersion: 1,
+        status: readyStatus,
+        checks,
+        degradedServices: failingCheck ? ['ethereum_rpc'] : [],
+      }));
       return;
     }
     res.statusCode = 404;
@@ -82,3 +91,24 @@ test('safeOrigin never exposes credentials, paths or query strings', () => {
   assert.equal(safeOrigin('https://user:pass@example.com/v3/key/abc?api_key=secret#frag'), 'https://example.com');
   assert.equal(safeOrigin('not a url'), '<invalid-url>');
 });
+
+test('deployment smoke check accepts both uptime (relayer) and uptimeSeconds (coordinator/resolver)', async () => {
+  const uptimeServer = await stubServer('ok', false, { useUptimeSeconds: false });
+  const uptimeSecondsServer = await stubServer('ok', false, { useUptimeSeconds: true });
+  try {
+    const report = await runSmokeCheck({
+      services: {
+        coordinator: { baseUrl: uptimeSecondsServer.baseUrl },
+        relayer: { baseUrl: uptimeServer.baseUrl },
+        resolver: { baseUrl: uptimeSecondsServer.baseUrl },
+      },
+      timeoutMs: 2000,
+      requiredChains: ['ethereum', 'soroban'],
+    });
+    assert.equal(report.ok, true);
+  } finally {
+    uptimeServer.server.close();
+    uptimeSecondsServer.server.close();
+  }
+});
+
