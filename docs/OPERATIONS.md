@@ -468,9 +468,9 @@ Services must be started in this order:
 
 | Service     | Endpoint                       | Description             |
 | ----------- | ------------------------------ | ----------------------- |
-| Coordinator | `GET /health`                  | Liveness check          |
+| Coordinator | `GET /health`                  | Operational summary (use `/healthz` for liveness, `/readyz` for readiness) |
 | Coordinator | `GET /metrics`                 | Prometheus metrics      |
-| Relayer     | `GET /api/health`              | Service health          |
+| Relayer     | `GET /health`                  | Service health          |
 | Relayer     | `GET /api/debug/chain-monitor` | Chain monitoring status |
 | Resolver    | `GET /health` (on `RESOLVER_HEALTH_PORT`) | Per-chain operation health, mode, and readiness |
 

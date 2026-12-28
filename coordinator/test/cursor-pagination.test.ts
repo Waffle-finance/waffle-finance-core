@@ -5,6 +5,10 @@ import { tmpdir } from "node:os";
 import { openDatabase } from "../src/persistence/db.js";
 import type { AnnounceOrderInput } from "../src/persistence/orders-repo.js";
 import { OrdersRepository } from "../src/persistence/orders-repo.js";
+import {
+  encodeOrderHistoryCursor,
+  InvalidCursorError,
+} from "../src/persistence/pagination-cursor.js";
 
 async function freshDb() {
   const dir = mkdtempSync(resolve(tmpdir(), "wafflefinance-cursor-test-"));
@@ -184,7 +188,21 @@ describe("Cursor-based Pagination", () => {
         
       await expect(
         repo.findByAddressWithCursor(VALID_ETH_ADDR, 10, invalidCursor)
-      ).rejects.toThrow("Invalid cursor format: missing or invalid createdAt/id");
+      ).rejects.toThrow("Invalid cursor");
+    });
+
+    it("rejects reusing a cursor across different address contexts", async () => {
+      await createTestOrders(repo, 3, VALID_ETH_ADDR);
+      const page1 = await repo.findByAddressWithCursor(VALID_ETH_ADDR, 2);
+      expect(page1.nextCursor).not.toBeNull();
+
+      try {
+        await repo.findByAddressWithCursor(OTHER_ETH_ADDR, 2, page1.nextCursor!);
+        expect.unreachable("expected InvalidCursorError");
+      } catch (err) {
+        expect(err).toBeInstanceOf(InvalidCursorError);
+        expect((err as InvalidCursorError).reason).toBe("context_mismatch");
+      }
     });
   });
 
@@ -316,15 +334,17 @@ describe("Cursor-based Pagination", () => {
     it("handles cursor with future timestamp", async () => {
       await createTestOrders(repo, 2, VALID_ETH_ADDR);
       
-      // Create cursor with future timestamp
-      const futureCursor = Buffer.from(JSON.stringify({
-        createdAt: Date.now() + 86400000, // 24 hours in future
-        id: 999999
-      }), 'utf8')
-        .toString('base64')
-        .replace(/\+/g, '-')
-        .replace(/\//g, '_')
-        .replace(/=/g, '');
+      // Create versioned, context-bound cursor with future timestamp
+      const futureCursor = encodeOrderHistoryCursor(
+        {
+          createdAt: Date.now() + 86400000, // 24 hours in future
+          id: 999999
+        },
+        {
+          scope: "orders_history",
+          address: VALID_ETH_ADDR,
+        },
+      );
       
       const result = await repo.findByAddressWithCursor(VALID_ETH_ADDR, 10, futureCursor);
       

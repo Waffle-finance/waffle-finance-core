@@ -8,16 +8,32 @@ Kubernetes probe setup, and monitoring dashboard alerting.
 
 ## Coordinator (`@wafflefinance/coordinator`)
 
-| Endpoint   | Method | Purpose                 | HTTP 200 means         | HTTP 503 means              |
-|-----------|--------|-------------------------|------------------------|-----------------------------|
-| `/healthz` | GET    | Liveness probe          | Process is alive       | Never returns 503           |
-| `/readyz`  | GET    | Readiness probe         | All dependencies OK    | One or more deps degraded   |
-| `/health`  | GET    | Detailed health status  | Service is healthy     | N/A (always 200)            |
+| Endpoint   | Method | Purpose                 | HTTP 200 means                                   | HTTP 503 means              |
+|-----------|--------|-------------------------|--------------------------------------------------|-----------------------------|
+| `/healthz` | GET    | Liveness probe          | Process is alive (never checks external deps)    | Never returns 503           |
+| `/readyz`  | GET    | Readiness probe         | All required deps & startup phase OK             | One or more deps/startup degraded |
+| `/health`  | GET    | Operational summary     | Process alive (`status`: `"ok"` or `"degraded"`) | N/A (always 200)            |
+
+All `/healthz`, `/readyz`, and `/health` responses across coordinator, relayer, and
+resolver carry `"schemaVersion": 1`. Consumers should ignore unknown future fields
+and tolerate omitted optional fields (`detail`, `latencyMs`, `reconciliation`,
+`soroban`).
+
+### Redaction rules
+
+- Static safe error codes are emitted in catch blocks across all three services
+  (`readiness_check_failed`, `health_check_failed`, `probe_failed`,
+  `telemetry_unavailable`). Raw exception messages, DSNs, credentials, and RPC
+  URLs are never echoed.
+- Coordinator `/health` explicitly allow-lists `reconciliation` (`lastRunAt`,
+  `lastRunOk`, `eventsReplayed`) and `soroban` (`state`, `lastPollAgeSeconds`,
+  `lastEventAgeSeconds`, `lastProcessedLedger`).
 
 ### `/readyz` response shape
 
 ```json
 {
+  "schemaVersion": 1,
   "status": "ok" | "degraded",
   "mode": "healthy" | "partially_healthy" | "degraded",
   "degradedServices": ["ethereum_rpc"],

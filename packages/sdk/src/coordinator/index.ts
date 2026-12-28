@@ -24,8 +24,15 @@ export type {
   CoordinatorErrorResponse,
   CoordinatorHealthResponse,
   CoordinatorReadinessResponse,
+  CoordinatorApiDeprecationInfo,
 } from "./contract.js";
-export { isCursorPagination, isCoordinatorError } from "./contract.js";
+export {
+  COORDINATOR_HISTORY_DEFAULT_LIMIT,
+  COORDINATOR_HISTORY_MAX_LIMIT,
+  isCursorPagination,
+  isCoordinatorError,
+  parseDeprecationHeaders,
+} from "./contract.js";
 
 // ── Errors ───────────────────────────────────────────────────────────────────
 export {

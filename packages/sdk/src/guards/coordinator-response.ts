@@ -475,6 +475,24 @@ export function validateCoordinatorHealthResponse(
   requireInteger(input, 'uptimeSeconds', 'health', issues);
   requireString(input, 'timestamp', 'health', issues);
 
+  if ('schemaVersion' in input && input['schemaVersion'] !== undefined) {
+    const sv = input['schemaVersion'];
+    if (typeof sv !== 'number' || !Number.isSafeInteger(sv) || sv < 1) {
+      issues.add('health.schemaVersion', 'must be a positive integer when present');
+    }
+  }
+  if ('mode' in input && input['mode'] !== undefined) {
+    const mode = input['mode'];
+    if (mode !== 'healthy' && mode !== 'partially_healthy' && mode !== 'degraded') {
+      issues.add('health.mode', 'must be "healthy", "partially_healthy", or "degraded" when present');
+    }
+  }
+  if ('degradedServices' in input && input['degradedServices'] !== undefined) {
+    const degraded = input['degradedServices'];
+    if (!Array.isArray(degraded) || degraded.some((d) => typeof d !== 'string')) {
+      issues.add('health.degradedServices', 'must be an array of strings when present');
+    }
+  }
   if ('reconciliation' in input) {
     const rec = input['reconciliation'];
     if (rec === null || rec === undefined) {
@@ -488,6 +506,22 @@ export function validateCoordinatorHealthResponse(
         issues.add('health.reconciliation.lastRunOk', 'must be a boolean or null');
       }
       requireInteger(rec, 'eventsReplayed', 'health.reconciliation', issues);
+    }
+  }
+  if ('soroban' in input) {
+    const soroban = input['soroban'];
+    if (soroban === null || soroban === undefined) {
+      // explicitly nullable — nothing to check
+    } else if (!isRecord(soroban)) {
+      issues.add('health.soroban', 'must be an object or null');
+    } else {
+      const state = soroban['state'];
+      if (state !== 'connected' && state !== 'degraded' && state !== 'stale' && state !== 'inactive') {
+        issues.add('health.soroban.state', 'must be connected, degraded, stale, or inactive');
+      }
+      requireInteger(soroban, 'lastPollAgeSeconds', 'health.soroban', issues);
+      requireInteger(soroban, 'lastEventAgeSeconds', 'health.soroban', issues);
+      requireInteger(soroban, 'lastProcessedLedger', 'health.soroban', issues);
     }
   }
 
@@ -507,6 +541,24 @@ export function validateCoordinatorReadinessResponse(
   }
   if (input['status'] !== 'ok' && input['status'] !== 'degraded') {
     issues.add('readyz.status', 'must be "ok" or "degraded"');
+  }
+  if ('schemaVersion' in input && input['schemaVersion'] !== undefined) {
+    const sv = input['schemaVersion'];
+    if (typeof sv !== 'number' || !Number.isSafeInteger(sv) || sv < 1) {
+      issues.add('readyz.schemaVersion', 'must be a positive integer when present');
+    }
+  }
+  if ('mode' in input && input['mode'] !== undefined) {
+    const mode = input['mode'];
+    if (mode !== 'healthy' && mode !== 'partially_healthy' && mode !== 'degraded') {
+      issues.add('readyz.mode', 'must be "healthy", "partially_healthy", or "degraded" when present');
+    }
+  }
+  if ('degradedServices' in input && input['degradedServices'] !== undefined) {
+    const degraded = input['degradedServices'];
+    if (!Array.isArray(degraded) || degraded.some((d) => typeof d !== 'string')) {
+      issues.add('readyz.degradedServices', 'must be an array of strings when present');
+    }
   }
   requireString(input, 'service', 'readyz', issues);
   requireString(input, 'version', 'readyz', issues);
@@ -553,7 +605,10 @@ export function validateCoordinatorReadinessResponse(
  * Structurally identical to `contract.ts`'s `CoordinatorHealthResponse`.
  */
 export interface CoordinatorHealthResponseLike {
+  schemaVersion?: number;
   status: 'ok' | 'degraded';
+  mode?: 'healthy' | 'partially_healthy' | 'degraded';
+  degradedServices?: string[];
   service: string;
   version: string;
   uptimeSeconds: number;
@@ -562,6 +617,12 @@ export interface CoordinatorHealthResponseLike {
     lastRunAt: number | null;
     lastRunOk: boolean | null;
     eventsReplayed: number;
+  } | null;
+  soroban?: {
+    state: 'connected' | 'degraded' | 'stale' | 'inactive';
+    lastPollAgeSeconds: number;
+    lastEventAgeSeconds: number;
+    lastProcessedLedger: number;
   } | null;
 }
 

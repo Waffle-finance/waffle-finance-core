@@ -355,9 +355,12 @@ export {
   // transforms
   toOrder,
   toOrders,
-  // type guards
+  // type guards & diagnostics
+  COORDINATOR_HISTORY_DEFAULT_LIMIT,
+  COORDINATOR_HISTORY_MAX_LIMIT,
   isCursorPagination,
   isCoordinatorError,
+  parseDeprecationHeaders,
   // errors
   CoordinatorError,
   CoordinatorApiError,
@@ -381,6 +384,7 @@ export type {
   CoordinatorErrorResponse,
   CoordinatorHealthResponse,
   CoordinatorReadinessResponse,
+  CoordinatorApiDeprecationInfo,
   // client options
   CoordinatorClientOptions,
   GetHistoryOptions,

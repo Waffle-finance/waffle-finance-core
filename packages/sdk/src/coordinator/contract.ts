@@ -106,6 +106,12 @@ export interface CoordinatorOrder {
   updatedAt: number;
 }
 
+/** Default page size for GET /api/orders/history (mirrors coordinator PAGINATION_POLICY.ordersHistory). */
+export const COORDINATOR_HISTORY_DEFAULT_LIMIT = 50;
+
+/** Maximum page size accepted by GET /api/orders/history (mirrors coordinator PAGINATION_POLICY.ordersHistory). */
+export const COORDINATOR_HISTORY_MAX_LIMIT = 200;
+
 /** Pagination metadata for offset-based history (legacy). */
 export interface CoordinatorOffsetPagination {
   limit: number;
@@ -152,7 +158,11 @@ export interface CoordinatorErrorResponse {
 
 /** Response for GET /health. */
 export interface CoordinatorHealthResponse {
+  /** Schema contract version (e.g. `1`). Optional for backward compatibility with older coordinators. */
+  schemaVersion?: number;
   status: "ok" | "degraded";
+  mode?: "healthy" | "partially_healthy" | "degraded";
+  degradedServices?: string[];
   service: string;
   version: string;
   uptimeSeconds: number;
@@ -162,11 +172,21 @@ export interface CoordinatorHealthResponse {
     lastRunOk: boolean | null;
     eventsReplayed: number;
   } | null;
+  soroban?: {
+    state: "connected" | "degraded" | "stale" | "inactive";
+    lastPollAgeSeconds: number;
+    lastEventAgeSeconds: number;
+    lastProcessedLedger: number;
+  } | null;
 }
 
 /** Response for GET /readyz. */
 export interface CoordinatorReadinessResponse {
+  /** Schema contract version (e.g. `1`). Optional for backward compatibility with older coordinators. */
+  schemaVersion?: number;
   status: "ok" | "degraded";
+  mode?: "healthy" | "partially_healthy" | "degraded";
+  degradedServices?: string[];
   service: string;
   version: string;
   uptimeSeconds: number;
@@ -238,6 +258,95 @@ export function isCursorPagination(
   p: CoordinatorOffsetPagination | CoordinatorCursorPagination
 ): p is CoordinatorCursorPagination {
   return "nextCursor" in p;
+}
+
+/** Machine-readable deprecation and sunset metadata extracted from coordinator response headers. */
+export interface CoordinatorApiDeprecationInfo {
+  method: string;
+  path: string;
+  status: number;
+  apiVersion?: string;
+  /** Raw `Deprecation` header value (e.g. `"@1767225600"` or `"true"`). */
+  deprecation?: string;
+  /** Parsed deprecation timestamp when `Deprecation` is an `@<unix-seconds>` or HTTP-date value. */
+  deprecatedAt?: Date | null;
+  /** Raw `Sunset` header value (RFC 8594 HTTP-date). */
+  sunset?: string;
+  /** Parsed sunset timestamp when `Sunset` is a valid date. */
+  sunsetAt?: Date | null;
+  /** Parsed RFC 8288 `Link` relations relevant to deprecation. */
+  links?: {
+    deprecation?: string;
+    successorVersion?: string;
+  };
+  /** Human-readable warning from `X-Api-Warning`. */
+  warning?: string;
+  /** Legacy coordinator `X-Api-Deprecated` header value. */
+  legacyDeprecated?: string;
+}
+
+function parseHttpOrUnixDate(raw: string | null): Date | null {
+  if (!raw) return null;
+  const trimmed = raw.trim();
+  if (!trimmed) return null;
+  if (trimmed.startsWith("@")) {
+    const seconds = Number(trimmed.slice(1));
+    if (Number.isFinite(seconds)) {
+      const date = new Date(seconds * 1000);
+      return Number.isNaN(date.getTime()) ? null : date;
+    }
+    return null;
+  }
+  const ms = Date.parse(trimmed);
+  return Number.isFinite(ms) ? new Date(ms) : null;
+}
+
+function parseDeprecationLinks(raw: string | null): { deprecation?: string; successorVersion?: string } | undefined {
+  if (!raw) return undefined;
+  const links: { deprecation?: string; successorVersion?: string } = {};
+  for (const part of raw.split(",")) {
+    const match = /<([^>]+)>\s*;\s*rel="?([^";,\s]+)"?/i.exec(part.trim());
+    if (!match) continue;
+    const url = match[1];
+    const rel = match[2]?.toLowerCase();
+    if (rel === "deprecation") links.deprecation = url;
+    else if (rel === "successor-version") links.successorVersion = url;
+  }
+  return links.deprecation || links.successorVersion ? links : undefined;
+}
+
+/**
+ * Parse deprecation/sunset metadata from HTTP response headers.
+ * Returns `null` when no deprecation metadata is present (active endpoints).
+ */
+export function parseDeprecationHeaders(
+  headers: Headers | undefined,
+  context: { method: string; path: string; status: number },
+): CoordinatorApiDeprecationInfo | null {
+  if (!headers) return null;
+
+  const deprecation = headers.get("Deprecation") ?? undefined;
+  const sunset = headers.get("Sunset") ?? undefined;
+  const legacyDeprecated = headers.get("X-Api-Deprecated") ?? undefined;
+  const warning = headers.get("X-Api-Warning") ?? undefined;
+  const apiVersion = headers.get("X-API-Version") ?? undefined;
+  const links = parseDeprecationLinks(headers.get("Link"));
+
+  if (!deprecation && !sunset && !legacyDeprecated && !warning && !links) {
+    return null;
+  }
+
+  return {
+    method: context.method,
+    path: context.path,
+    status: context.status,
+    ...(apiVersion ? { apiVersion } : {}),
+    ...(deprecation ? { deprecation, deprecatedAt: parseHttpOrUnixDate(deprecation) } : {}),
+    ...(sunset ? { sunset, sunsetAt: parseHttpOrUnixDate(sunset) } : {}),
+    ...(links ? { links } : {}),
+    ...(warning ? { warning } : {}),
+    ...(legacyDeprecated ? { legacyDeprecated } : {}),
+  };
 }
 
 /** True when the response is an error envelope. */

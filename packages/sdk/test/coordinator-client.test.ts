@@ -281,3 +281,120 @@ describe("CoordinatorClient — health/readiness pass-through", () => {
     expect(result.checks[0]?.ok).toBe(false);
   });
 });
+
+describe("CoordinatorClient — pagination limit enforcement", () => {
+  it.each([0, -1, 1.5, 201, Number.NaN])("rejects invalid limit=%s locally without calling fetch", async (limit) => {
+    const fetcher = vi.fn();
+    const c = client(fetcher as unknown as typeof fetch);
+
+    await expect(
+      c.getHistory({ address: ETH_ADDR, limit }),
+    ).rejects.toBeInstanceOf(CoordinatorValidationError);
+    expect(fetcher).not.toHaveBeenCalled();
+  });
+
+  it.each([1, 200])("accepts boundary limit=%s", async (limit) => {
+    const fetcher = vi.fn().mockResolvedValue(
+      jsonResponse(200, { transactions: [], pagination: { limit, offset: 0, count: 0 } }),
+    );
+    const c = client(fetcher as unknown as typeof fetch);
+
+    await c.getHistory({ address: ETH_ADDR, limit });
+    expect(fetcher).toHaveBeenCalledTimes(1);
+    const [url] = fetcher.mock.calls[0]!;
+    expect(new URL(String(url)).searchParams.get("limit")).toBe(String(limit));
+  });
+});
+
+describe("CoordinatorClient — deprecation diagnostics", () => {
+  it("does not invoke onDeprecation for active responses without deprecation headers", async () => {
+    const onDeprecation = vi.fn();
+    const fetcher = vi.fn().mockResolvedValue(
+      new Response(JSON.stringify(announcedOrder()), {
+        status: 200,
+        headers: { "content-type": "application/json", "X-API-Version": "v1" },
+      }),
+    );
+    const c = new CoordinatorClient({
+      baseUrl: "https://coordinator.example",
+      fetcher: fetcher as unknown as typeof fetch,
+      onDeprecation,
+    });
+
+    const order = await c.getOrder("wf_x");
+    expect(order).not.toBeNull();
+    expect(onDeprecation).not.toHaveBeenCalled();
+  });
+
+  it("surfaces deprecation and sunset metadata without failing valid 2xx responses", async () => {
+    const onDeprecation = vi.fn();
+    const sunsetDate = "Wed, 01 Jul 2026 00:00:00 GMT";
+    const order = announcedOrder();
+    const fetcher = vi.fn().mockResolvedValue(
+      new Response(JSON.stringify(order), {
+        status: 200,
+        headers: {
+          "content-type": "application/json",
+          "X-API-Version": "v1",
+          Deprecation: "@1767225600",
+          Sunset: sunsetDate,
+          Link: '<https://docs.example/deprecations/v1>; rel="deprecation", </api/v2/orders>; rel="successor-version"',
+          "X-Api-Warning": "Migrate to v2",
+          "X-Api-Deprecated": "2026-07-01T00:00:00.000Z",
+        },
+      }),
+    );
+    const c = new CoordinatorClient({
+      baseUrl: "https://coordinator.example",
+      fetcher: fetcher as unknown as typeof fetch,
+      onDeprecation,
+    });
+
+    const result = await c.getOrder(order.id);
+    expect(result?.id).toBe(order.id);
+    expect(onDeprecation).toHaveBeenCalledTimes(1);
+    const info = onDeprecation.mock.calls[0]![0];
+    expect(info).toMatchObject({
+      method: "GET",
+      status: 200,
+      apiVersion: "v1",
+      deprecation: "@1767225600",
+      sunset: sunsetDate,
+      warning: "Migrate to v2",
+      legacyDeprecated: "2026-07-01T00:00:00.000Z",
+      links: {
+        deprecation: "https://docs.example/deprecations/v1",
+        successorVersion: "/api/v2/orders",
+      },
+    });
+    expect(info.deprecatedAt?.toISOString()).toBe("2026-01-01T00:00:00.000Z");
+    expect(info.sunsetAt?.toUTCString()).toBe(sunsetDate);
+  });
+
+  it("does not fail valid requests when deprecation header dates are malformed or callback throws", async () => {
+    const onDeprecation = vi.fn(() => {
+      throw new Error("diagnostic sink failure");
+    });
+    const fetcher = vi.fn().mockResolvedValue(
+      new Response(JSON.stringify(errorEnvelope()), {
+        status: 404,
+        headers: {
+          "content-type": "application/json",
+          Deprecation: "@not-a-timestamp",
+          Sunset: "not-a-date",
+        },
+      }),
+    );
+    const c = new CoordinatorClient({
+      baseUrl: "https://coordinator.example",
+      fetcher: fetcher as unknown as typeof fetch,
+      onDeprecation,
+    });
+
+    await expect(c.getOrder("wf_missing")).resolves.toBeNull();
+    expect(onDeprecation).toHaveBeenCalledTimes(1);
+    expect(onDeprecation.mock.calls[0]![0].deprecatedAt).toBeNull();
+    expect(onDeprecation.mock.calls[0]![0].sunsetAt).toBeNull();
+  });
+});
+

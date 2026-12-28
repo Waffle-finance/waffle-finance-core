@@ -7,10 +7,10 @@ services:
 - `GET /dashboard/liveness` checks whether each process is reachable.
 - `GET /dashboard/readiness` checks dependency readiness across services.
 
-Each service exposes the same basic contract:
+Each service exposes the same versioned base contract (`"schemaVersion": 1`):
 
-- `GET /health` returns an operator summary. It is `healthy`, `degraded`, or
-  `unhealthy`.
+- `GET /health` returns an operator summary (coordinator: `ok` or `degraded`;
+  relayer/resolver: `healthy`, `degraded`, `stopping`, or `unhealthy`).
 - `GET /healthz` returns process liveness. It does not fail because a database,
   RPC, or listener dependency is down.
 - `GET /readyz` returns dependency checks and uses HTTP 503 when the service is

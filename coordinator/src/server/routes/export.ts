@@ -21,6 +21,7 @@ import { validationError, notFoundError, orderValidationError } from "../errors.
 import { setOrderId } from "../../request-context.js";
 import { loadOperatorKeys, requireRole } from "../middleware/auth.js";
 import { classifiedExpensiveRouteLimiter } from "../middleware/expensive-route-limits.js";
+import { PAGINATION_POLICY, optionalPageSizeSchema } from "../../validation/pagination.js";
 
 /** Supported download formats for the user-facing export endpoint. */
 export type ExportFormat = "json" | "csv";
@@ -126,7 +127,10 @@ const exportOrderSchema = z.object({
 
 /** Validation schema for bulk export filter requests. */
 const exportFiltersSchema = z.object({
-  orderIds: z.array(z.string().trim().min(1)).min(1).optional(),
+  orderIds: z.array(z.string().trim().min(1)).min(1).max(
+    PAGINATION_POLICY.orderExport.maxSize,
+    `orderIds must not exceed ${PAGINATION_POLICY.orderExport.maxSize} entries`,
+  ).optional(),
   status: z.enum([
     "announced",
     "src_locked",
@@ -144,7 +148,7 @@ const exportFiltersSchema = z.object({
   updatedAfter: z.coerce.number().int().nonnegative().optional(),
   updatedBefore: z.coerce.number().int().nonnegative().optional(),
   includeArchived: z.coerce.boolean().optional(),
-  limit: z.coerce.number().int().positive().max(1000).optional(),
+  limit: optionalPageSizeSchema(PAGINATION_POLICY.orderExport),
 }).refine(
   (data) => data.createdAfter === undefined || data.createdBefore === undefined || data.createdAfter <= data.createdBefore,
   {
@@ -205,10 +209,19 @@ const downloadQuerySchema = z.object({
   orderIds: z
     .string()
     .optional()
-    .transform((v) =>
-      v ? v.split(",").map((s) => s.trim()).filter(Boolean) : undefined
-    ),
-  limit: z.coerce.number().int().positive().max(1000).optional(),
+    .transform((v, ctx) => {
+      if (!v) return undefined;
+      const ids = v.split(",").map((s) => s.trim()).filter(Boolean);
+      if (ids.length > PAGINATION_POLICY.orderExport.maxSize) {
+        ctx.addIssue({
+          code: z.ZodIssueCode.custom,
+          message: `orderIds must not exceed ${PAGINATION_POLICY.orderExport.maxSize} entries`,
+        });
+        return z.NEVER;
+      }
+      return ids;
+    }),
+  limit: optionalPageSizeSchema(PAGINATION_POLICY.orderExport),
   /** Optional address to scope the download to a specific wallet */
   address: z.string().optional(),
 }).refine(
@@ -345,7 +358,7 @@ export function exportRoutes(exportService: OrderExportService, log?: Logger): R
         status: status && status !== "all" ? (status as Exclude<typeof status, "all">) : undefined,
         createdAfter: startDate,
         createdBefore: endDate,
-        limit: limit ?? 500,
+        limit: limit ?? PAGINATION_POLICY.orderExport.defaultSize,
       };
 
       const result = await exportService.exportOrders(filters);

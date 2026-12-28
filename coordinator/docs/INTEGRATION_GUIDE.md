@@ -152,7 +152,7 @@ Returns the serialized order including:
 | Parameter | Description |
 |------------|-------------|
 | address | Required wallet address |
-| limit | Maximum results (default 50, max 200) |
+| limit | Maximum results (default 50, max 200; invalid or out-of-range values return HTTP 400) |
 | cursor | Cursor-based pagination token |
 | offset | Legacy offset pagination |
 
@@ -459,7 +459,7 @@ Applications should use the `retryable` field to determine whether an operation 
 | `order_validation_error` | Business rule violation | Verify chain direction, amounts, and order state. |
 | `not_found` | Unknown order ID | Confirm the order was announced successfully. |
 | `not_revealed` | Secret has not yet been published | Retry after the destination claim has completed. |
-| `invalid_cursor` | Invalid or expired pagination cursor | Restart pagination without the cursor. |
+| `invalid_cursor` | Invalid, expired, unsupported-version, or context-mismatched pagination cursor | Restart pagination without the cursor (do not reuse a cursor after changing filters or ordering). |
 | HTTP 429 | Rate limit exceeded | Retry later or configure a trusted resolver API key where appropriate. |
 | HTTP 503 | Coordinator not ready | Wait until the readiness endpoint reports a healthy status. |
 

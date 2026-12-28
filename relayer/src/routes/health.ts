@@ -54,7 +54,11 @@ function getRelayerRpcConfig(): { ethRpcUrl: string; stellarHorizonUrl: string }
 // Types
 // ---------------------------------------------------------------------------
 
+/** Stable schema version emitted by relayer health, liveness, and readiness endpoints. */
+export const HEALTH_SCHEMA_VERSION = 1;
+
 export interface HealthStatus {
+  schemaVersion?: number;
   status: 'healthy' | 'degraded' | 'unhealthy';
   timestamp: number;
   uptime: number;
@@ -250,6 +254,7 @@ function basePayload(startedAt: number) {
   const monitor = getMonitor();
   const metrics = monitor.getMetrics();
   return {
+    schemaVersion: HEALTH_SCHEMA_VERSION,
     service: 'wafflefinance-relayer',
     version: metrics.version ?? process.env.npm_package_version ?? '0.1.0',
     uptime: metrics.uptime,
@@ -542,8 +547,9 @@ export function healthRouter(): Router {
         ...basePayload(startedAt),
         checks,
       });
-    } catch (err: unknown) {
+    } catch {
       res.status(503).json({
+        schemaVersion: HEALTH_SCHEMA_VERSION,
         status: 'degraded',
         service: 'wafflefinance-relayer',
         timestamp: Date.now(),
@@ -553,7 +559,7 @@ export function healthRouter(): Router {
           {
             name: 'readiness',
             ok: false,
-            detail: err instanceof Error ? err.message : 'readiness_check_failed',
+            detail: 'readiness_check_failed',
           },
         ],
       });
@@ -569,6 +575,7 @@ export function healthRouter(): Router {
       const status = monitor.getSystemStatus();
 
       const body: HealthStatus = {
+        schemaVersion: HEALTH_SCHEMA_VERSION,
         status,
         timestamp: Date.now(),
         uptime: metrics.uptime,
@@ -582,14 +589,15 @@ export function healthRouter(): Router {
 
       const httpStatus = status === 'unhealthy' ? 503 : 200;
       res.status(httpStatus).json(body);
-    } catch (err: unknown) {
+    } catch {
       res.status(503).json({
+        schemaVersion: HEALTH_SCHEMA_VERSION,
         status: 'unhealthy',
         timestamp: Date.now(),
         uptime: 0,
         version: 'unknown',
         services: [],
-        error: err instanceof Error ? err.message : String(err),
+        error: 'health_check_failed',
       });
     }
   });

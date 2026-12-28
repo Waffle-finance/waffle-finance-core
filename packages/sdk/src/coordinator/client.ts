@@ -40,8 +40,13 @@ import type {
   CoordinatorRevealResponse,
   CoordinatorHealthResponse,
   CoordinatorReadinessResponse,
+  CoordinatorApiDeprecationInfo,
 } from "./contract.js";
-import { isCoordinatorError } from "./contract.js";
+import {
+  isCoordinatorError,
+  COORDINATOR_HISTORY_MAX_LIMIT,
+  parseDeprecationHeaders,
+} from "./contract.js";
 import {
   CoordinatorApiError,
   CoordinatorNetworkError,
@@ -76,12 +81,19 @@ export interface CoordinatorClientOptions {
    * When set it is included as `Authorization: Bearer <token>`.
    */
   operatorKey?: string;
+
+  /**
+   * Optional diagnostic callback invoked whenever a coordinator response
+   * includes machine-readable deprecation or sunset metadata. Never fails an
+   * otherwise valid request.
+   */
+  onDeprecation?: (info: CoordinatorApiDeprecationInfo) => void;
 }
 
 export interface GetHistoryOptions {
   /** Wallet address to query (Ethereum, Stellar, or Solana). */
   address: string;
-  /** Max records per page. Defaults to 50, capped at 200 by the coordinator. */
+  /** Max records per page. Defaults to 50; must be an integer between 1 and 200. */
   limit?: number;
   /** Cursor from a previous response for cursor-based pagination. */
   cursor?: string;
@@ -96,12 +108,14 @@ export class CoordinatorClient {
   private readonly fetcher: typeof fetch;
   private readonly timeoutMs: number | undefined;
   private readonly operatorKey: string | undefined;
+  private readonly onDeprecation: ((info: CoordinatorApiDeprecationInfo) => void) | undefined;
 
   constructor(options: CoordinatorClientOptions) {
     this.baseUrl = options.baseUrl.replace(/\/$/, "");
     this.fetcher = options.fetcher ?? globalThis.fetch;
     this.timeoutMs = options.timeoutMs;
     this.operatorKey = options.operatorKey;
+    this.onDeprecation = options.onDeprecation;
   }
 
   // ── Orders ──────────────────────────────────────────────────────────────
@@ -145,6 +159,19 @@ export class CoordinatorClient {
   async getHistory(options: GetHistoryOptions): Promise<CoordinatorHistoryResponse> {
     if (!options.address) {
       throw new CoordinatorValidationError("address is required", "address");
+    }
+    if (options.limit !== undefined) {
+      if (
+        typeof options.limit !== "number" ||
+        !Number.isSafeInteger(options.limit) ||
+        options.limit < 1 ||
+        options.limit > COORDINATOR_HISTORY_MAX_LIMIT
+      ) {
+        throw new CoordinatorValidationError(
+          `limit must be an integer between 1 and ${COORDINATOR_HISTORY_MAX_LIMIT} (got ${String(options.limit)})`,
+          "limit",
+        );
+      }
     }
 
     const params = new URLSearchParams({ address: options.address });
@@ -249,6 +276,12 @@ export class CoordinatorClient {
       );
     }
 
+    this.emitDeprecationDiagnostic(response.headers, {
+      method,
+      path,
+      status: response.status,
+    });
+
     let parsed: unknown;
     try {
       parsed = await response.json();
@@ -279,6 +312,21 @@ export class CoordinatorClient {
     }
 
     return parsed as T;
+  }
+
+  private emitDeprecationDiagnostic(
+    headers: Headers | undefined,
+    context: { method: string; path: string; status: number },
+  ): void {
+    if (!this.onDeprecation) return;
+    try {
+      const info = parseDeprecationHeaders(headers, context);
+      if (info) {
+        this.onDeprecation(info);
+      }
+    } catch {
+      // Deprecation diagnostics must never turn a valid request into a failure.
+    }
   }
 
   private get<T>(path: string, opts: { notFoundValue?: T } = {}): Promise<T> {

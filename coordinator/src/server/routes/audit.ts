@@ -22,7 +22,7 @@
  *
  * Query params for GET /api/audit/export:
  *   Same filters as above, plus:
- *   pageSize     Batch size used while streaming (default 500)
+ *   pageSize     Batch size used while streaming (default 500, max 1000)
  */
 
 import { Router, type Request, type Response } from "express";
@@ -36,6 +36,7 @@ import { loadOperatorKeys, requireRole } from "../middleware/auth.js";
 import type { OrdersRepository } from "../../persistence/orders-repo.js";
 import { AUDIT_EVENT_TYPES, type AuditEventType } from "../../audit/audit-log.js";
 import { validationError } from "../errors.js";
+import { PAGINATION_POLICY, parsePageSize } from "../../validation/pagination.js";
 import { loadOperatorKeys, requireRole } from "../middleware/auth.js";
 
 // ─── Helpers ──────────────────────────────────────────────────────────────────
@@ -72,20 +73,6 @@ function parseIntParam(val: unknown, paramName: string, defaultVal: number, max?
   }
 
   return max !== undefined ? Math.min(n, max) : n;
-}
-
-/**
- * Parse a query param as a strictly positive integer (used for `limit`,
- * where zero or negative values must never reach the repository layer).
- * Delegates format validation to {@link parseIntParam} and additionally
- * rejects nonpositive results.
- */
-function parsePositiveIntParam(val: unknown, paramName: string, defaultVal: number, max?: number): number {
-  const n = parseIntParam(val, paramName, defaultVal, max);
-  if (n <= 0) {
-    throw new InvalidQueryParamError(paramName, String(val ?? n));
-  }
-  return n;
 }
 
 /**
@@ -146,7 +133,12 @@ export function auditRoutes(
    */
   router.get('/audit', async (req: Request, res: Response): Promise<void> => {
     try {
-      const limit = parsePositiveIntParam(req.query['limit'], 'limit', 100, 1000);
+      const limitResult = parsePageSize(req.query['limit'], PAGINATION_POLICY.auditQuery);
+      if (!limitResult.ok) {
+        res.status(400).json({ error: 'bad_request', message: limitResult.message });
+        return;
+      }
+      const limit = limitResult.value;
       const afterId = req.query['afterId'] !== undefined
         ? parseIntParam(req.query['afterId'], 'afterId', 0)
         : undefined;
@@ -329,7 +321,12 @@ export function auditRoutes(
    */
   router.get('/audit/tail', async (req: Request, res: Response): Promise<void> => {
     try {
-      const n = parsePositiveIntParam(req.query['n'], 'n', 50, 500);
+      const nResult = parsePageSize(req.query['n'], PAGINATION_POLICY.auditTail);
+      if (!nResult.ok) {
+        res.status(400).json({ error: 'bad_request', message: nResult.message });
+        return;
+      }
+      const n = nResult.value;
       const entries = await repo.tail(n);
       res.json({ entries, count: entries.length });
     } catch (err) {
@@ -413,7 +410,12 @@ export function auditRoutes(
         ? req.query['orderId']
         : undefined;
       const eventTypes = parseEventTypes(req.query['eventTypes']);
-      const pageSize = parsePositiveIntParam(req.query['pageSize'], 'pageSize', 500, 2000);
+      const pageSizeResult = parsePageSize(req.query['pageSize'], PAGINATION_POLICY.auditExport);
+      if (!pageSizeResult.ok) {
+        res.status(400).json({ error: 'bad_request', message: pageSizeResult.message });
+        return;
+      }
+      const pageSize = pageSizeResult.value;
 
       res.setHeader('Content-Type', 'application/x-ndjson');
       res.setHeader('Transfer-Encoding', 'chunked');
