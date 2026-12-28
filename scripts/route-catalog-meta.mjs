@@ -153,6 +153,15 @@ export const ROUTES = [
   },
   {
     service: 'coordinator',
+    method: 'GET',
+    path: '/api/orders/:id/recovery-context',
+    auth: 'rate-limited',
+    health: 'none',
+    summary: 'Fetch an allowlisted order recovery snapshot without secrets or persistence metadata.',
+    sourceRef: 'coordinator/src/server/routes/orders.ts',
+  },
+  {
+    service: 'coordinator',
     method: 'POST',
     path: '/api/orders/:id/src-locked',
     auth: 'operator',

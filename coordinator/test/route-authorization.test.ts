@@ -55,6 +55,17 @@ const OPERATOR_ROUTES = [
 ] as const;
 
 describe("coordinator route authorization matrix", () => {
+  it("keeps recovery context available as a rate-limited user read", async () => {
+    expect(
+      policyForRoute("GET", "/api/orders/:id/recovery-context")?.principal
+    ).toBe("user");
+    const response = await request(fixture()).get(
+      "/api/orders/id-1/recovery-context"
+    );
+    expect(response.status).toBe(404);
+    expect(response.body.error).toBe("not_found");
+  });
+
   it("does not let a conditional validator bypass authorization", async () => {
     const response = await request(fixture())
       .get("/api/export/orders/id-1")

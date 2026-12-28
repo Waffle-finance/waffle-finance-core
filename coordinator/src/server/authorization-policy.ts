@@ -38,6 +38,7 @@ export const ROUTE_AUTHORIZATION_MATRIX: readonly AuthorizationPolicyEntry[] = [
   policy("POST /api/orders/announce", "user", "intentional public order entry point"),
   policy("GET /api/orders/history", "user", "caller-supplied address history"),
   policy("GET /api/orders/:id", "user", "order status, redacted by service"),
+  policy("GET /api/orders/:id/recovery-context", "user", "allowlisted public recovery snapshot"),
   policy("GET /api/orders/:id/events", "user", "SSE stream of redacted status events"),
   policy("POST /api/secrets/reveal", "user", "resolver/user preimage submission"),
   policy("GET /api/secrets/:publicId", "user", "caller-facing secret retrieval"),
