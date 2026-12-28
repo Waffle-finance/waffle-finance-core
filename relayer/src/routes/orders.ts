@@ -2,7 +2,7 @@
  * @fileoverview Order management and swap processing routes for the relayer.
  */
 
-import { Router, type Request, type Response } from 'express';
+import { Router, type Request, type Response, type RequestHandler } from 'express';
 import { ethers } from 'ethers';
 import { resolveEthereumRpcUrl, type SupportPolicy } from '@wafflefinance/config';
 import { getLogger } from '../logger.js';
@@ -67,6 +67,7 @@ import {
   markVisitorPresent,
 } from '../utils/site-presence.js';
 import { needsChainMonitoring } from '../utils/order-poll-utils.js';
+import type { SignerReadinessService } from '../signer-readiness.js';
 
 const logger = getLogger().child({ component: 'orders-router' });
 
@@ -159,11 +160,27 @@ export interface OrdersRouterOptions {
   activeOrders: Map<string, Record<string, unknown>>;
   orchestrator: OrchestratorHandle;
   storeActiveOrder: (orderId: string, data: Record<string, unknown>) => Promise<void>;
+  signerReadiness: SignerReadinessService;
 }
 
 export function ordersRouter(options: OrdersRouterOptions): Router {
   const router = Router();
   const { relayerConfig: RELAYER_CONFIG, defaultNetworkMode: DEFAULT_NETWORK_MODE, supportPolicy, activeOrders, orchestrator, storeActiveOrder } = options;
+  const requireSignerReadiness: RequestHandler = async (_req, res, next) => {
+    const readiness = await options.signerReadiness.refresh();
+    if (readiness.status === 'ready') {
+      return next();
+    }
+    return res.status(503).json({
+      error: 'signer_readiness_degraded',
+      checks: readiness.checks.map(({ chain, name, status, code }) => ({
+        chain,
+        name,
+        status,
+        code,
+      })),
+    });
+  };
 
   router.post('/api/wake', (_req: Request, res: Response) => { markVisitorPresent(); res.status(204).end(); });
   router.get('/api/wake', (_req: Request, res: Response) => { markVisitorPresent(); res.status(204).end(); });
@@ -220,7 +237,7 @@ export function ordersRouter(options: OrdersRouterOptions): Router {
     }
   });
 
-  router.post('/api/orders/create', async (req: Request, res: Response) => {
+  router.post('/api/orders/create', requireSignerReadiness, async (req: Request, res: Response) => {
     try {
       const { fromChain, toChain, fromToken, toToken, amount, ethAddress, stellarAddress, direction, exchangeRate, network, networkMode } = req.body as Record<string, string>;
 
@@ -348,7 +365,7 @@ export function ordersRouter(options: OrdersRouterOptions): Router {
     }
   });
 
-  router.post('/api/orders/process', async (req: Request, res: Response) => {
+  router.post('/api/orders/process', requireSignerReadiness, async (req: Request, res: Response) => {
     try {
       const { orderId, txHash, stellarTxHash, stellarAddress, ethAddress } = req.body as Record<string, string>;
       if (!orderId) return res.status(400).json({ error: 'Order ID is required' });
@@ -508,7 +525,7 @@ export function ordersRouter(options: OrdersRouterOptions): Router {
     }
   });
 
-  router.post('/api/orders/xlm-to-eth', async (req: Request, res: Response) => {
+  router.post('/api/orders/xlm-to-eth', requireSignerReadiness, async (req: Request, res: Response) => {
     try {
       const { orderId, stellarTxHash, stellarAddress, ethAddress, networkMode } = req.body as Record<string, string>;
       const reqNet = networkMode ?? (req.query.network as string) ?? DEFAULT_NETWORK_MODE;
@@ -666,7 +683,7 @@ export function ordersRouter(options: OrdersRouterOptions): Router {
     }
   });
 
-  router.post('/api/orders/manual-refund', async (req: Request, res: Response) => {
+  router.post('/api/orders/manual-refund', requireSignerReadiness, async (req: Request, res: Response) => {
     try {
       const { stellarTxHash, stellarAddress, networkMode, orderId: bodyOrderId } = req.body as Record<string, string>;
       if (!stellarTxHash || !stellarAddress) return res.status(400).json({ error: 'Missing required fields: stellarTxHash, stellarAddress' });

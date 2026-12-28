@@ -68,9 +68,10 @@ describe('GET /healthz — liveness', () => {
     expect(res.body.service).toBe('wafflefinance-relayer');
   });
 
-  it('includes uptime, version, and timestamp fields', async () => {
+  it('includes schemaVersion, uptime, version, and timestamp fields', async () => {
     const app = makeApp();
     const res = await supertest(app).get('/healthz');
+    expect(res.body.schemaVersion).toBe(1);
     expect(typeof res.body.uptime).toBe('number');
     expect(typeof res.body.version).toBe('string');
     expect(typeof res.body.timestamp).toBe('number');

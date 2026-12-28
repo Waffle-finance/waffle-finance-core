@@ -46,6 +46,7 @@ import {
   workInFlight,
   workQueueDepth,
   workRejectedTotal,
+  candidateDecisionsTotal,
 } from "./metrics.js";
 
 export interface WorkKey {
@@ -132,15 +133,18 @@ export class ResolverWorkLimiter {
       this.prune(dedupKey);
 
       if (this.inFlight.has(dedupKey)) {
+        candidateDecisionsTotal.inc({ chain: key.chain, action: key.action, outcome: "deferred", reason: "in_flight" });
         return Promise.resolve(this.dedup(key, "in_flight"));
       }
       const done = this.completedAt.get(dedupKey);
       if (done !== undefined && this.now() - done < this.dedupTtlMs) {
+        candidateDecisionsTotal.inc({ chain: key.chain, action: key.action, outcome: "deferred", reason: "recently_completed" });
         return Promise.resolve(this.dedup(key, "recently_completed"));
       }
       const history = this.attempts.get(dedupKey) ?? [];
       if (history.length >= this.maxAttempts) {
         workRejectedTotal.inc({ chain: key.chain, reason: "order_budget_exhausted" });
+        candidateDecisionsTotal.inc({ chain: key.chain, action: key.action, outcome: "rejected", reason: "order_budget_exhausted" });
         this.log?.warn(
           { ...key, attempts: history.length, windowMs: this.attemptWindowMs },
           "order attempt budget exhausted — dropping repeated work"
@@ -153,6 +157,7 @@ export class ResolverWorkLimiter {
     const mustQueue = slots.active >= this.maxConcurrent;
     if (mustQueue && slots.queue.length >= this.maxQueued) {
       workRejectedTotal.inc({ chain: key.chain, reason: "queue_full" });
+      candidateDecisionsTotal.inc({ chain: key.chain, action: key.action, outcome: "rejected", reason: "queue_full" });
       this.log?.warn({ ...key, queued: slots.queue.length }, "work queue full — rejecting work");
       return Promise.resolve({ status: "rejected", reason: "queue_full" });
     }
@@ -190,6 +195,7 @@ export class ResolverWorkLimiter {
       };
 
       if (mustQueue) {
+        candidateDecisionsTotal.inc({ chain: key.chain, action: key.action, outcome: "deferred", reason: "capacity_wait" });
         const entry = { priority: this.priority.has(key.action), start };
         if (entry.priority) {
           // Insert after any priority work already waiting, ahead of the rest.

@@ -36,6 +36,7 @@ import { Address as StellarAddress, Contract, Keypair, TransactionBuilder, rpc, 
 import type { Logger } from "pino";
 import type { ResolverConfig } from "./config.js";
 import { registrationInfo, registrationChangesTotal, resolverLifecycleState } from "./metrics.js";
+import { resolverRpcLimiter } from "./rpc-concurrency.js";
 
 // ── Lifecycle model ──────────────────────────────────────────────────────────
 
@@ -156,17 +157,21 @@ export async function fetchEvmRegistryInfo(cfg: ResolverConfig, _log: Logger): P
   const client = createPublicClient({ transport: http(rpcUrl) });
 
   const [info, minStake] = await Promise.all([
-    client.readContract({
-      address: resolverRegistry as EvmAddress,
-      abi: EVM_REGISTRY_READ_ABI,
-      functionName: "get",
-      args: [address],
-    }),
-    client.readContract({
-      address: resolverRegistry as EvmAddress,
-      abi: EVM_REGISTRY_READ_ABI,
-      functionName: "minStake",
-    }),
+    resolverRpcLimiter.run("ethereum", "read", () =>
+      client.readContract({
+        address: resolverRegistry as EvmAddress,
+        abi: EVM_REGISTRY_READ_ABI,
+        functionName: "get",
+        args: [address],
+      })
+    ),
+    resolverRpcLimiter.run("ethereum", "read", () =>
+      client.readContract({
+        address: resolverRegistry as EvmAddress,
+        abi: EVM_REGISTRY_READ_ABI,
+        functionName: "minStake",
+      })
+    ),
   ]);
 
   const raw = info as unknown as {
@@ -234,8 +239,12 @@ export async function fetchSorobanRegistryInfo(cfg: ResolverConfig, log: Logger)
   const resolverScVal = new StellarAddress(publicKey).toScVal();
 
   const [infoNative, minStakeNative] = await Promise.all([
-    simulateSorobanRead(server, publicKey, networkPassphrase, resolverRegistry, "get", [resolverScVal]),
-    simulateSorobanRead(server, publicKey, networkPassphrase, resolverRegistry, "min_stake", []),
+    resolverRpcLimiter.run("soroban", "read", () =>
+      simulateSorobanRead(server, publicKey, networkPassphrase, resolverRegistry, "get", [resolverScVal])
+    ),
+    resolverRpcLimiter.run("soroban", "read", () =>
+      simulateSorobanRead(server, publicKey, networkPassphrase, resolverRegistry, "min_stake", [])
+    ),
   ]);
 
   const minStake = toBigIntSafe(minStakeNative as bigint | number | string, "minStake");

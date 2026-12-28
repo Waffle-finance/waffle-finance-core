@@ -29,6 +29,7 @@ import { Router } from 'express';
 import type { Request, Response } from 'express';
 import { getMonitor } from '../services/monitoring.js';
 import { getCoordinatorClient } from '../services/coordinator-client.js';
+import type { SignerReadinessService } from '../signer-readiness.js';
 
 // ---------------------------------------------------------------------------
 // Config accessor — reads RPC URLs directly from environment variables so
@@ -54,7 +55,11 @@ function getRelayerRpcConfig(): { ethRpcUrl: string; stellarHorizonUrl: string }
 // Types
 // ---------------------------------------------------------------------------
 
+/** Stable schema version emitted by relayer health, liveness, and readiness endpoints. */
+export const HEALTH_SCHEMA_VERSION = 1;
+
 export interface HealthStatus {
+  schemaVersion?: number;
   status: 'healthy' | 'degraded' | 'unhealthy';
   timestamp: number;
   uptime: number;
@@ -95,7 +100,9 @@ export type DependencyKind = 'rpc_connectivity' | 'order_processing';
  * Maps a readiness check name to its dependency kind.
  */
 function dependencyKindFor(name: string): DependencyKind {
-  return name === 'coordinator' ? 'order_processing' : 'rpc_connectivity';
+  return name === 'coordinator' || name.startsWith('signer_')
+    ? 'order_processing'
+    : 'rpc_connectivity';
 }
 
 // ---------------------------------------------------------------------------
@@ -250,6 +257,7 @@ function basePayload(startedAt: number) {
   const monitor = getMonitor();
   const metrics = monitor.getMetrics();
   return {
+    schemaVersion: HEALTH_SCHEMA_VERSION,
     service: 'wafflefinance-relayer',
     version: metrics.version ?? process.env.npm_package_version ?? '0.1.0',
     uptime: metrics.uptime,
@@ -513,7 +521,7 @@ async function buildReadinessChecks(
 // Router
 // ---------------------------------------------------------------------------
 
-export function healthRouter(): Router {
+export function healthRouter(signerReadiness?: SignerReadinessService): Router {
   const router = Router();
   const startedAt = Date.now();
   // Per-router probe registry: persists across requests so a later /readyz
@@ -534,6 +542,17 @@ export function healthRouter(): Router {
   router.get('/readyz', async (_req: Request, res: Response) => {
     try {
       const checks = await buildReadinessChecks(probeRegistry);
+      if (signerReadiness) {
+        const snapshot = await signerReadiness.refresh();
+        for (const signerCheck of snapshot.checks) {
+          checks.push({
+            name: `signer_${signerCheck.chain}_${signerCheck.name}`,
+            ok: signerCheck.status === 'ready' || signerCheck.status === 'not_required',
+            detail: signerCheck.code,
+            kind: 'order_processing',
+          });
+        }
+      }
       // A "disabled_placeholder" check is ok=true but is not required for
       // overall readiness — only genuinely configured dependencies matter.
       const ok = checks.every((c) => c.ok);
@@ -542,8 +561,9 @@ export function healthRouter(): Router {
         ...basePayload(startedAt),
         checks,
       });
-    } catch (err: unknown) {
+    } catch {
       res.status(503).json({
+        schemaVersion: HEALTH_SCHEMA_VERSION,
         status: 'degraded',
         service: 'wafflefinance-relayer',
         timestamp: Date.now(),
@@ -553,7 +573,7 @@ export function healthRouter(): Router {
           {
             name: 'readiness',
             ok: false,
-            detail: err instanceof Error ? err.message : 'readiness_check_failed',
+            detail: 'readiness_check_failed',
           },
         ],
       });
@@ -569,6 +589,7 @@ export function healthRouter(): Router {
       const status = monitor.getSystemStatus();
 
       const body: HealthStatus = {
+        schemaVersion: HEALTH_SCHEMA_VERSION,
         status,
         timestamp: Date.now(),
         uptime: metrics.uptime,
@@ -582,14 +603,15 @@ export function healthRouter(): Router {
 
       const httpStatus = status === 'unhealthy' ? 503 : 200;
       res.status(httpStatus).json(body);
-    } catch (err: unknown) {
+    } catch {
       res.status(503).json({
+        schemaVersion: HEALTH_SCHEMA_VERSION,
         status: 'unhealthy',
         timestamp: Date.now(),
         uptime: 0,
         version: 'unknown',
         services: [],
-        error: err instanceof Error ? err.message : String(err),
+        error: 'health_check_failed',
       });
     }
   });

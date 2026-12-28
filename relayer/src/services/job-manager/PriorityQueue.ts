@@ -4,6 +4,7 @@
  */
 
 import type { IPriorityQueue, Job, JobPriority } from './IJobManagerService.js';
+import { compareJobsForScheduling } from './priority-policy.js';
 
 // ============================================================================
 // Priority Queue
@@ -34,28 +35,26 @@ export class PriorityQueue<T extends Job> implements IPriorityQueue<T> {
   /**
    * Dequeue highest priority item
    */
-  dequeue(): T | undefined {
-    for (let p = 0; p <= 3; p++) {
-      const queue = this.queues.get(p as JobPriority);
-      if (queue && queue.length > 0) {
-        this.sizeCount--;
-        return queue.shift();
-      }
-    }
-    return undefined;
+  dequeue(nowMs = Date.now()): T | undefined {
+    const item = this.peek(nowMs);
+    if (!item || !this.removeItem(item)) return undefined;
+    return item;
   }
 
   /**
    * Peek at highest priority item
    */
-  peek(): T | undefined {
-    for (let p = 0; p <= 3; p++) {
-      const queue = this.queues.get(p as JobPriority);
-      if (queue && queue.length > 0) {
-        return queue[0];
-      }
-    }
-    return undefined;
+  peek(nowMs = Date.now()): T | undefined {
+    return this.getAll(nowMs)[0];
+  }
+
+  /**
+   * Dequeue the highest-ranked item that can currently run.
+   */
+  dequeueEligible(canRun: (item: T) => boolean, nowMs = Date.now()): T | undefined {
+    const item = this.getAll(nowMs).find(canRun);
+    if (!item || !this.removeItem(item)) return undefined;
+    return item;
   }
 
   /**
@@ -76,18 +75,18 @@ export class PriorityQueue<T extends Job> implements IPriorityQueue<T> {
    * Get items by priority
    */
   getByPriority(priority: JobPriority): T[] {
-    return [...(this.queues.get(priority) || [])];
+    return [...(this.queues.get(priority) || [])].sort(compareQueueAge);
   }
 
   /**
    * Get all items
    */
-  getAll(): T[] {
+  getAll(nowMs = Date.now()): T[] {
     const all: T[] = [];
     for (let p = 0; p <= 3; p++) {
       all.push(...(this.queues.get(p as JobPriority) || []));
     }
-    return all;
+    return all.sort((a, b) => compareJobsForScheduling(a, b, nowMs));
   }
 
   /**
@@ -103,6 +102,18 @@ export class PriorityQueue<T extends Job> implements IPriorityQueue<T> {
           this.sizeCount--;
           return true;
         }
+      }
+    }
+    return false;
+  }
+
+  private removeItem(item: T): boolean {
+    for (const queue of this.queues.values()) {
+      const index = queue.indexOf(item);
+      if (index !== -1) {
+        queue.splice(index, 1);
+        this.sizeCount--;
+        return true;
       }
     }
     return false;
@@ -130,4 +141,9 @@ export class PriorityQueue<T extends Job> implements IPriorityQueue<T> {
       3: this.queues.get(3)?.length || 0,
     };
   }
+}
+
+function compareQueueAge(a: Job, b: Job): number {
+  if (a.createdAt !== b.createdAt) return a.createdAt < b.createdAt ? -1 : 1;
+  return a.id < b.id ? -1 : a.id > b.id ? 1 : 0;
 }

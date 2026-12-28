@@ -9,6 +9,8 @@ import {
   type SorobanCheckpoint,
   type SorobanRecoveryMarker
 } from "../persistence/orders-repo.js";
+import { canTransition, isTerminal } from "../state-machine/order-machine.js";
+import { utcNowSeconds } from "../persistence/utc-now.js";
 import {
   canTransition,
   isTerminal,
@@ -247,7 +249,10 @@ export class OrderService {
   }
 
   history(address: string, limit?: number, offset?: number): Promise<OrderRow[]> {
-    const finalLimit = Math.min(Math.max(limit ?? 50, 1), 200);
+    const finalLimit = Math.min(
+      Math.max(limit ?? PAGINATION_POLICY.ordersHistory.defaultSize, 1),
+      PAGINATION_POLICY.ordersHistory.maxSize,
+    );
     const finalOffset = Math.max(offset ?? 0, 0);
 
     // Use cache for offset-based pages as well by encoding offset into the cursor string
@@ -271,9 +276,13 @@ export class OrderService {
    * Get order history for an address using cursor-based pagination.
    * More efficient and consistent than offset pagination for large datasets.
    */
-  async historyWithCursor(address: string, limit = 50, cursor?: string): Promise<OrderHistoryResult> {
+  async historyWithCursor(
+    address: string,
+    limit: number = PAGINATION_POLICY.ordersHistory.defaultSize,
+    cursor?: string,
+  ): Promise<OrderHistoryResult> {
     // Enforce sane limits at service boundary
-    const finalLimit = Math.min(Math.max(limit, 1), 200);
+    const finalLimit = Math.min(Math.max(limit, 1), PAGINATION_POLICY.ordersHistory.maxSize);
 
     // Check cache first (cache key uses finalLimit)
     const cached = this.historyCache.get(address, finalLimit, cursor);
@@ -647,6 +656,8 @@ export class OrderService {
     return this.repo.getLastProcessedBlock(chain);
   }
 
+  async getChainCursor(chain: Chain, source = ""): Promise<number> {
+    return this.repo.getChainCursor(chain, source);
   /**
    * #734: claim an event's idempotence key in the durable ledger.
    *
@@ -677,8 +688,8 @@ export class OrderService {
     return this.repo.getChainCursor(chain);
   }
 
-  async setChainCursor(chain: Chain, position: number): Promise<void> {
-    return this.repo.setChainCursor(chain, position);
+  async setChainCursor(chain: Chain, position: number, source = ""): Promise<void> {
+    return this.repo.setChainCursor(chain, position, source);
   }
 
   async advanceOrderLedgerCursor(
@@ -693,7 +704,7 @@ export class OrderService {
   }
 
   async getReconciliationCursorState(limit = 200): Promise<{
-    chainCursors: Array<{ chain: Chain; position: number; updatedAt: number }>;
+    chainCursors: Array<{ chain: Chain; source: string; position: number; updatedAt: number }>;
     orderCursors: Array<{
       publicId: string;
       status: string;
@@ -764,7 +775,7 @@ export class OrderService {
    * Returns the number of orders successfully transitioned to `expired`.
    */
   async expireStaleOrders(nowSeconds?: number): Promise<number> {
-    const now = nowSeconds ?? Math.floor(Date.now() / 1000);
+    const now = nowSeconds ?? utcNowSeconds();
     const candidates = await this.repo.findExpiredCandidates(now);
     let count = 0;
     for (const order of candidates) {

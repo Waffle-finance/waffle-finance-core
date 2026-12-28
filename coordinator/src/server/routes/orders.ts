@@ -19,23 +19,12 @@ import { LIMITS } from "../middleware/payload-limits.js";
 import type { AbuseDetector } from "../middleware/abuse-detection.js";
 import { validationError, orderValidationError, conflictError, notFoundError, invalidCursorError } from "../errors.js";
 import { getRequestId, setOrderId } from "../../request-context.js";
-import { createHash } from "node:crypto";
-
-/// Strictly parse a query-string integer parameter. Returns `undefined` when
-/// `raw` is omitted so the caller can fall back to a default, but rejects any
-/// value that isn't a plain finite integer — `NaN`, decimals, and text with a
-/// numeric prefix/suffix ("12junk") all fail rather than silently coercing
-/// (e.g. via `Number(...)`) into `NaN` or a truncated value that could reach
-/// persistence.
-function parseStrictQueryInt(raw: unknown): number | undefined | null {
-  if (raw === undefined) return undefined;
-  const str = Array.isArray(raw) ? raw[0] : raw;
-  if (typeof str !== "string" || str.trim() === "") return undefined;
-  if (!/^-?\d+$/.test(str.trim())) return null;
-  const n = Number(str.trim());
-  if (!Number.isFinite(n) || !Number.isInteger(n)) return null;
-  return n;
-}
+import { InvalidCursorError } from "../../persistence/pagination-cursor.js";
+import {
+  PAGINATION_POLICY,
+  parsePageSize,
+  parseStrictNonNegativeInt,
+} from "../../validation/pagination.js";
 
 function serialiseOrder(order: OrderRow | null, requestId?: string | null) {
   if (!order) return null;
@@ -212,12 +201,12 @@ export function ordersRoutes(orders: OrderService, log?: Logger, abuseDetector?:
     }
     const address = parsedAddress.data;
 
-    const rawLimit = parseStrictQueryInt(req.query.limit);
-    if (rawLimit === null) {
-      res.status(400).json(validationError([], "limit must be a valid integer"));
+    const limitResult = parsePageSize(req.query.limit, PAGINATION_POLICY.ordersHistory);
+    if (!limitResult.ok) {
+      res.status(400).json(validationError([], limitResult.message));
       return;
     }
-    const limit = rawLimit !== undefined ? Math.min(Math.max(rawLimit, 1), 200) : 50;
+    const limit = limitResult.value;
 
     // Support both cursor-based (preferred) and offset-based (legacy) pagination
     const cursorParam = req.query.cursor as string | undefined;
@@ -229,7 +218,12 @@ export function ordersRoutes(orders: OrderService, log?: Logger, abuseDetector?:
         return;
       }
     }
-    const offset = req.query.offset !== undefined ? Math.max(Number(req.query.offset), 0) : undefined;
+    const offsetResult = parseStrictNonNegativeInt(req.query.offset, "offset");
+    if (!offsetResult.ok) {
+      res.status(400).json(validationError([], offsetResult.message));
+      return;
+    }
+    const offset = offsetResult.value;
 
     try {
       // Use cursor pagination if cursor is provided, otherwise use offset (legacy default)
@@ -276,7 +270,21 @@ export function ordersRoutes(orders: OrderService, log?: Logger, abuseDetector?:
         res.json(payload);
       }
     } catch (err) {
-      // Handle invalid cursor gracefully
+      // Handle invalid or context-mismatched cursor gracefully
+      if (err instanceof InvalidCursorError) {
+        if (err.reason === "context_mismatch") {
+          res.status(400).json(
+            invalidCursorError("Cursor does not match the current query filters or ordering"),
+          );
+        } else if (err.reason === "unsupported_version") {
+          res.status(400).json(
+            invalidCursorError("Cursor format version is no longer supported; restart pagination without a cursor"),
+          );
+        } else {
+          res.status(400).json(invalidCursorError());
+        }
+        return;
+      }
       if (err instanceof Error && err.message.includes('Invalid cursor')) {
         res.status(400).json(invalidCursorError());
         return;

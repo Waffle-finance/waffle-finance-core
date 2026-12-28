@@ -309,14 +309,18 @@ export async function runCommand(): Promise<void> {
 
   /** Route an order event through the intake layers (limiter → eligibility → key ring). */
   const tracked = (meta: OperationMeta & { orderId: string }, fn: () => void): void => {
+    const observerHandler = async () => ({
+      validateBeforeSubmit: async () => ({ eligible: true as const }),
+      execute: fn,
+    });
     const run = (): Promise<IntakeResult> => {
       switch (meta.action) {
         case "order_created":
-          return intake.onOrderCreated(meta.chain, meta.orderId, fn);
+          return intake.onOrderCreated(meta.chain, meta.orderId, observerHandler);
         case "order_claimed":
-          return intake.onSettlement(meta.chain, meta.orderId, "claim", fn);
+          return intake.onSettlement(meta.chain, meta.orderId, "claim", observerHandler);
         case "order_refunded":
-          return intake.onSettlement(meta.chain, meta.orderId, "refund", fn);
+          return intake.onSettlement(meta.chain, meta.orderId, "refund", observerHandler);
         default:
           return Promise.resolve(fn()).then(() => ({ status: "processed" as const }));
       }

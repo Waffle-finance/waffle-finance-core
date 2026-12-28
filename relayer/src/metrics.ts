@@ -720,12 +720,35 @@ export const orderQueueDepthByDirection = new Gauge({
   registers: [registry],
 });
 
+// ---------------------------------------------------------------------------
+// Recovery stage-timeout counters
+// ---------------------------------------------------------------------------
+
+/**
+ * Total stage timeouts per recovery stage and outcome category.
+ *
+ * `stage` matches the `RecoveryStage` type from RecoveryStageBudgets.ts:
+ *   state_lookup | fee_estimation | tx_preparation | broadcast | confirmation | full_attempt
+ *
+ * `outcome` is either:
+ *   transient  — pre-broadcast stage timed out; safe to retry with backoff
+ *   ambiguous  — post-broadcast stage timed out; tx may be in-flight;
+ *                do NOT submit a new transaction; hand off to reconciliation
+ */
+export const recoveryStageTimeoutsTotal = new Counter({
+  name: 'relayer_recovery_stage_timeouts_total',
+  help: 'Total recovery stage timeouts by stage and outcome category',
+  labelNames: ['stage', 'outcome'] as const,
+  registers: [registry],
+});
+
 /** Refund + recovery + rpc metrics bundle — useful for test assertions. */
 export const refundAndRecoveryMetrics = {
   refundLatency: refundLatencySeconds,
   recoveryTime: recoveryTimeSeconds,
   rpcErrors: rpcErrorsTotal,
   queueDepthByDirection: orderQueueDepthByDirection,
+  stageTimeouts: recoveryStageTimeoutsTotal,
 } as const;
 
 // ---------------------------------------------------------------------------
