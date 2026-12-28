@@ -51,6 +51,7 @@ import {
   CoordinatorApiError,
   CoordinatorNetworkError,
   CoordinatorParseError,
+  CoordinatorTimeoutError,
   CoordinatorValidationError,
 } from "./errors.js";
 import { assertValidAnnounceRequest } from "./validation.js";
@@ -71,8 +72,9 @@ export interface CoordinatorClientOptions {
   fetcher?: typeof fetch;
 
   /**
-   * Optional default request timeout in milliseconds.
-   * When omitted, no timeout is applied.
+   * Request deadline in milliseconds. Defaults to 60 seconds, above the
+   * coordinator's maximum request-body plus handler budget. Overrides must be
+   * between 1 ms and 120 seconds.
    */
   timeoutMs?: number;
 
@@ -90,6 +92,9 @@ export interface CoordinatorClientOptions {
   onDeprecation?: (info: CoordinatorApiDeprecationInfo) => void;
 }
 
+const DEFAULT_TIMEOUT_MS = 60_000;
+const MAX_TIMEOUT_MS = 120_000;
+
 export interface GetHistoryOptions {
   /** Wallet address to query (Ethereum, Stellar, or Solana). */
   address: string;
@@ -106,14 +111,21 @@ export interface GetHistoryOptions {
 export class CoordinatorClient {
   private readonly baseUrl: string;
   private readonly fetcher: typeof fetch;
-  private readonly timeoutMs: number | undefined;
+  private readonly timeoutMs: number;
   private readonly operatorKey: string | undefined;
   private readonly onDeprecation: ((info: CoordinatorApiDeprecationInfo) => void) | undefined;
 
   constructor(options: CoordinatorClientOptions) {
     this.baseUrl = options.baseUrl.replace(/\/$/, "");
     this.fetcher = options.fetcher ?? globalThis.fetch;
-    this.timeoutMs = options.timeoutMs;
+    this.timeoutMs = options.timeoutMs ?? DEFAULT_TIMEOUT_MS;
+    if (
+      !Number.isInteger(this.timeoutMs) ||
+      this.timeoutMs < 1 ||
+      this.timeoutMs > MAX_TIMEOUT_MS
+    ) {
+      throw new RangeError(`timeoutMs must be an integer between 1 and ${MAX_TIMEOUT_MS}`);
+    }
     this.operatorKey = options.operatorKey;
     this.onDeprecation = options.onDeprecation;
   }
@@ -139,14 +151,33 @@ export class CoordinatorClient {
    * Get a single order by public ID (GET /api/orders/:id).
    *
    * Returns null when the coordinator returns 404.
+   * Revalidates a previously returned order with its ETag and reuses the
+   * cached order body when the coordinator responds with 304.
    * Throws `CoordinatorApiError` for other 4xx/5xx responses.
    */
   async getOrder(publicId: string): Promise<CoordinatorOrder | null> {
     if (!publicId) {
       throw new CoordinatorValidationError("publicId is required", "publicId");
     }
-    return this.get<CoordinatorOrder | null>(`/api/orders/${encodeURIComponent(publicId)}`, {
+    const path = `/api/orders/${encodeURIComponent(publicId)}`;
+    const cached = this.orderSnapshots.get(publicId);
+    return this.get<CoordinatorOrder | null>(path, {
       notFoundValue: null,
+      ...(cached
+        ? {
+            headers: { "If-None-Match": cached.etag },
+            notModifiedValue: cached.order,
+          }
+        : {}),
+      onResponse: (response, body) => {
+        const etag = response.headers.get("etag");
+        if (etag && response.status === 200 && body) {
+          this.orderSnapshots.set(publicId, { etag, order: body });
+        } else {
+          this.orderSnapshots.delete(publicId);
+        }
+      },
+      onNotFound: () => this.orderSnapshots.delete(publicId),
     });
   }
 
@@ -155,6 +186,7 @@ export class CoordinatorClient {
    *
    * Supports both cursor-based (preferred) and offset-based (legacy) pagination.
    * Pass `cursor` from the previous `pagination.nextCursor` to get the next page.
+   * Reuses the cached page when its ETag is still current.
    */
   async getHistory(options: GetHistoryOptions): Promise<CoordinatorHistoryResponse> {
     if (!options.address) {
@@ -179,7 +211,27 @@ export class CoordinatorClient {
     if (options.cursor !== undefined) params.set("cursor", options.cursor);
     else if (options.offset !== undefined) params.set("offset", String(options.offset));
 
-    return this.get<CoordinatorHistoryResponse>(`/api/orders/history?${params.toString()}`);
+    const path = `/api/orders/history?${params.toString()}`;
+    const cached = this.historySnapshots.get(path);
+    return this.get<CoordinatorHistoryResponse>(path, {
+      ...(cached
+        ? {
+            headers: { "If-None-Match": cached.etag },
+            notModifiedValue: cached.history,
+          }
+        : {}),
+      onResponse: (response, body) => {
+        const etag = response.headers.get("etag");
+        if (etag && response.status === 200) {
+          this.historySnapshots.set(path, {
+            etag,
+            history: body,
+          });
+        } else {
+          this.historySnapshots.delete(path);
+        }
+      },
+    });
   }
 
   // ── Secrets ──────────────────────────────────────────────────────────────
@@ -249,7 +301,6 @@ export class CoordinatorClient {
   }
 
   private buildSignal(): AbortSignal | undefined {
-    if (!this.timeoutMs) return undefined;
     return AbortSignal.timeout(this.timeoutMs);
   }
 
@@ -257,22 +308,56 @@ export class CoordinatorClient {
     method: "GET" | "POST",
     path: string,
     body?: unknown,
-    opts: { notFoundValue?: T } = {}
+    opts: {
+      notFoundValue?: T;
+      notModifiedValue?: T;
+      headers?: Record<string, string>;
+      onResponse?: (response: Response, body: T) => void;
+      onNotFound?: () => void;
+    } = {}
   ): Promise<T> {
     const url = `${this.baseUrl}${path}`;
+    const signal = this.buildSignal();
     let response: Response;
 
     try {
       response = await this.fetcher(url, {
         method,
-        headers: this.buildHeaders(),
+        headers: this.buildHeaders(opts.headers),
         body: body !== undefined ? JSON.stringify(body) : undefined,
-        signal: this.buildSignal(),
+        signal,
       });
     } catch (err) {
+      if (signal?.aborted) {
+        const outcomeUnknown = method === "POST";
+        const mutationNotice = outcomeUnknown
+          ? " The mutation may have committed; reconcile its current state before retrying."
+          : "";
+        throw new CoordinatorTimeoutError(
+          `Request to ${url} exceeded the ${this.timeoutMs} ms client deadline.${mutationNotice}`,
+          err,
+          outcomeUnknown,
+        );
+      }
+      const outcomeUnknown = method === "POST";
+      const mutationNotice = outcomeUnknown
+        ? " The mutation outcome may be unknown; reconcile its current state before retrying."
+        : "";
       throw new CoordinatorNetworkError(
-        `Network request to ${url} failed: ${(err as Error).message}`,
-        err
+        `Network request to ${url} failed: ${(err as Error).message}.${mutationNotice}`,
+        err,
+        outcomeUnknown,
+      );
+    }
+
+    if (response.status === 304) {
+      if ("notModifiedValue" in opts) {
+        return opts.notModifiedValue as T;
+      }
+      throw new CoordinatorApiError(
+        304,
+        "not_modified",
+        "Coordinator returned not modified without a cached response"
       );
     }
 
@@ -294,6 +379,7 @@ export class CoordinatorClient {
 
     if (!response.ok) {
       if (response.status === 404 && "notFoundValue" in opts) {
+        opts.onNotFound?.();
         return opts.notFoundValue as T;
       }
       if (isCoordinatorError(parsed)) {
@@ -311,6 +397,7 @@ export class CoordinatorClient {
       );
     }
 
+    opts.onResponse?.(response, parsed as T);
     return parsed as T;
   }
 

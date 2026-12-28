@@ -55,6 +55,14 @@ const OPERATOR_ROUTES = [
 ] as const;
 
 describe("coordinator route authorization matrix", () => {
+  it("does not let a conditional validator bypass authorization", async () => {
+    const response = await request(fixture())
+      .get("/api/export/orders/id-1")
+      .set("If-None-Match", '"cached-export"');
+
+    expect(response.status).toBe(401);
+  });
+
   for (const route of OPERATOR_ROUTES) {
     const [method, path] = route.split(" ") as [string, string];
     const send = (app: express.Express) => {

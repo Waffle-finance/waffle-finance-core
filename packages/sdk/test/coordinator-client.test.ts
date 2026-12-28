@@ -16,6 +16,7 @@ import {
   CoordinatorApiError,
   CoordinatorNetworkError,
   CoordinatorParseError,
+  CoordinatorTimeoutError,
   CoordinatorValidationError,
 } from "../src/coordinator/errors.js";
 import {
@@ -122,6 +123,45 @@ describe("CoordinatorClient — announceOrder", () => {
 
     expect(err).toBeInstanceOf(CoordinatorNetworkError);
     expect(err.message).toContain("fetch failed");
+    expect(err.operationOutcomeUnknown).toBe(true);
+  });
+
+  it("marks an aborted mutation as timed out with an unknown outcome", async () => {
+    const fetcher = vi.fn((_url: RequestInfo | URL, init?: RequestInit) =>
+      new Promise<Response>((_resolve, reject) => {
+        init?.signal?.addEventListener(
+          "abort",
+          () => reject(init.signal?.reason),
+          { once: true },
+        );
+      })
+    );
+    const c = client(fetcher as unknown as typeof fetch, { timeoutMs: 5 });
+
+    const err = await c.announceOrder(VALID_ANNOUNCE).catch((error) => error);
+
+    expect(err).toBeInstanceOf(CoordinatorTimeoutError);
+    expect(err.operationOutcomeUnknown).toBe(true);
+    expect(err.message).toContain("reconcile its current state");
+  });
+
+  it("marks the server's ambiguous mutation timeout as unknown", async () => {
+    const fetcher = vi.fn().mockResolvedValue(
+      jsonResponse(504, {
+        error: "mutation_outcome_unknown",
+        message: "The mutation may still have committed",
+        retryable: false,
+        outcome: "unknown",
+      })
+    );
+    const c = client(fetcher as unknown as typeof fetch);
+
+    const err = await c.announceOrder(VALID_ANNOUNCE).catch((error) => error);
+
+    expect(err).toBeInstanceOf(CoordinatorApiError);
+    expect(err.code).toBe("mutation_outcome_unknown");
+    expect(err.operationOutcomeUnknown).toBe(true);
+    expect(err.retryable).toBe(false);
   });
 
   it("includes an operator bearer token when configured", async () => {
@@ -143,6 +183,27 @@ describe("CoordinatorClient — getOrder", () => {
 
     const result = await c.getOrder(order.id);
     expect(result?.status).toBe("src_locked");
+  });
+
+  it("reuses the cached order on 304 without parsing an empty body", async () => {
+    const order = partialSrcLockedOrder();
+    const fetcher = vi
+      .fn()
+      .mockResolvedValueOnce(
+        new Response(JSON.stringify(order), {
+          status: 200,
+          headers: { "content-type": "application/json", etag: 'W/"order-v1"' },
+        })
+      )
+      .mockResolvedValueOnce(new Response(null, { status: 304 }));
+    const c = client(fetcher as unknown as typeof fetch);
+
+    const initial = await c.getOrder(order.id);
+    const unchanged = await c.getOrder(order.id);
+
+    expect(unchanged).toBe(initial);
+    const [, init] = fetcher.mock.calls[1]!;
+    expect((init.headers as Record<string, string>)["If-None-Match"]).toBe('W/"order-v1"');
   });
 
   it("returns null on 404 instead of throwing", async () => {
@@ -172,6 +233,27 @@ describe("CoordinatorClient — getOrder", () => {
 });
 
 describe("CoordinatorClient — getHistory", () => {
+  it("reuses cached history on 304 without parsing an empty body", async () => {
+    const page = mixedChainHistoryPage();
+    const fetcher = vi
+      .fn()
+      .mockResolvedValueOnce(
+        new Response(JSON.stringify(page), {
+          status: 200,
+          headers: { "content-type": "application/json", etag: '"history-v1"' },
+        })
+      )
+      .mockResolvedValueOnce(new Response(null, { status: 304 }));
+    const c = client(fetcher as unknown as typeof fetch);
+
+    const initial = await c.getHistory({ address: ETH_ADDR });
+    const unchanged = await c.getHistory({ address: ETH_ADDR });
+
+    expect(unchanged).toBe(initial);
+    const [, init] = fetcher.mock.calls[1]!;
+    expect((init.headers as Record<string, string>)["If-None-Match"]).toBe('"history-v1"');
+  });
+
   it("builds query params for cursor pagination and returns a mixed-chain page", async () => {
     const page = mixedChainHistoryPage();
     const fetcher = vi.fn().mockResolvedValue(jsonResponse(200, page));
